@@ -14,12 +14,14 @@ interface HomeTemplateCardProps {
 function getHoverBorder(kind: DocKind): string {
   if (kind === 'doc') return 'hover:border-[#1A73E8] focus-visible:border-[#1A73E8]';
   if (kind === 'sheet') return 'hover:border-[#0F9D58] focus-visible:border-[#0F9D58]';
+  if (kind === 'form') return 'hover:border-[#673AB7] focus-visible:border-[#673AB7]';
   return 'hover:border-[#F4B400] focus-visible:border-[#E37400]';
 }
 
 function getSelectedBorder(kind: DocKind): string {
   if (kind === 'doc') return 'border-[#1A73E8] ring-1 ring-[#1A73E8]';
   if (kind === 'sheet') return 'border-[#0F9D58] ring-1 ring-[#0F9D58]';
+  if (kind === 'form') return 'border-[#673AB7] ring-1 ring-[#673AB7]';
   return 'border-[#E37400] ring-1 ring-[#E37400]';
 }
 
@@ -368,6 +370,83 @@ function MiniPreviewArt({ template, aspect }: { template: TemplateItem; aspect: 
         </div>
       );
 
+    case 'form-contact':
+      return (
+        <div className="w-full h-full bg-[#F0EBF8] p-2.5 flex flex-col gap-1.5 overflow-hidden text-left">
+          <div className="bg-white rounded-[3px] border-t-[4px] border-t-[#673AB7] p-2 space-y-1">
+            <div className="text-[7.5px] font-display font-semibold text-[#202124] truncate">Contact Info</div>
+            <div className="h-[2px] w-3/4 bg-[#DADCE0] rounded-full" />
+          </div>
+          <div className="bg-white rounded-[3px] p-2 space-y-1.5 flex-1">
+            <div className="h-[2px] w-1/2 bg-[#5F6368]/60 rounded-full" />
+            <div className="h-px w-full bg-[#DADCE0]" />
+            <div className="h-[2px] w-2/5 bg-[#5F6368]/60 rounded-full pt-0.5" />
+            <div className="h-px w-full bg-[#DADCE0]" />
+          </div>
+        </div>
+      );
+
+    case 'form-rsvp':
+      return (
+        <div className="w-full h-full bg-[#E0F2F1] p-2.5 flex flex-col gap-1.5 overflow-hidden text-left">
+          <div className="h-5 rounded-[3px] bg-gradient-to-r from-[#00796B] to-[#26A69A] flex items-center px-2">
+            <span className="text-[7px] font-display font-semibold text-white truncate">Event RSVP</span>
+          </div>
+          <div className="bg-white rounded-[3px] p-2 space-y-1.5 flex-1">
+            <div className="flex items-center gap-1.5">
+              <div className="w-2 h-2 rounded-full border border-[#009688] flex items-center justify-center">
+                <div className="w-1 h-1 rounded-full bg-[#009688]" />
+              </div>
+              <div className="h-[2px] w-2/3 bg-[#DADCE0] rounded-full" />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <div className="w-2 h-2 rounded-full border border-[#9AA0A6]" />
+              <div className="h-[2px] w-1/2 bg-[#E8EAED] rounded-full" />
+            </div>
+          </div>
+        </div>
+      );
+
+    case 'form-feedback':
+      return (
+        <div className="w-full h-full bg-[#ECEFF8] p-2.5 flex flex-col gap-1.5 overflow-hidden text-left">
+          <div className="bg-white rounded-[3px] border-t-[4px] border-t-[#3F51B5] p-2">
+            <div className="text-[7px] font-display font-semibold text-[#202124] truncate">Customer Feedback</div>
+          </div>
+          <div className="bg-white rounded-[3px] p-2 flex-1 flex flex-col justify-between">
+            <div className="flex justify-between items-center gap-1">
+              {[1, 2, 3, 4, 5].map((n) => (
+                <div key={n} className="flex flex-col items-center gap-0.5">
+                  <span className="text-[5px] text-[#5F6368] tabular-nums">{n}</span>
+                  <div className={`w-2 h-2 rounded-full border ${n === 5 ? 'border-[#3F51B5] bg-[#3F51B5]/30' : 'border-[#9AA0A6]'}`} />
+                </div>
+              ))}
+            </div>
+            <div className="h-[2px] w-3/4 bg-[#E8EAED] rounded-full" />
+          </div>
+        </div>
+      );
+
+    case 'form-quiz':
+      return (
+        <div className="w-full h-full bg-[#F0EBF8] p-2.5 flex flex-col gap-1.5 overflow-hidden text-left">
+          <div className="bg-white rounded-[3px] border-t-[4px] border-t-[#673AB7] p-2 flex items-center justify-between">
+            <span className="text-[7.5px] font-display font-semibold text-[#202124]">Pop Quiz</span>
+            <span className="text-[5.5px] font-mono font-semibold text-[#673AB7]">30 pts</span>
+          </div>
+          <div className="bg-white rounded-[3px] p-2 space-y-1.5 flex-1">
+            <div className="flex items-center gap-1.5">
+              <div className="w-2 h-2 rounded-full bg-[#1E8E3E]" />
+              <div className="h-[2px] w-3/5 bg-[#CEEAD6] rounded-full" />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <div className="w-2 h-2 rounded-full border border-[#9AA0A6]" />
+              <div className="h-[2px] w-1/2 bg-[#E8EAED] rounded-full" />
+            </div>
+          </div>
+        </div>
+      );
+
     default:
       return (
         <div className="w-full h-full bg-white flex items-center justify-center">
@@ -392,7 +471,9 @@ export function HomeTemplateCard({
       ? t('blankDoc')
       : template.kind === 'sheet'
         ? t('blankSheet')
-        : t('blankSlide')
+        : template.kind === 'form'
+          ? t('blankForm')
+          : t('blankSlide')
     : template.name;
 
   const aspectClass =

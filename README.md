@@ -21,6 +21,9 @@ See `server/README.md` for configuration, architecture and the shared backend co
 
 ## TODO
 
-- **Enrich the template library:** Add more professionally designed Docs, Sheets, and Slides templates and richer thumbnail previews across all categories (resumes, letters, proposals, budgets, trackers, and pitch decks).
+- **Enrich the template library:** Add more professionally designed Docs, Sheets, Slides, and Forms templates and richer thumbnail previews across all categories (resumes, letters, proposals, budgets, trackers, pitch decks, surveys, and quizzes).
 - **Integrate external Drive repository:** Connect the standalone Drive app (separate repository) into this workspace to replace the `Drive — Coming soon` entry in the navigation drawer and app launcher with live cross-app file browsing and folder picking.
-
+- **Forms follow-ups:** File upload questions (with server-side size/MIME validation and private storage), email notifications on new submissions, and embeddable iframe snippet generation.
+- **Docs feature gaps:** Document tabs within one file, enhanced pageless mode, Smart Canvas `@`-building blocks (meeting notes, roadmaps, dropdown chips), suggestion/track-changes mode, citations/bibliography, voice typing, and document comparison.
+- **Sheets feature gaps:** `QUERY` language, pivot tables, slicers, named filter views, sparklines, sheet/range protection, macros/scripting, and smart fill/data cleanup tools.
+- **Slides feature gaps:** Master slide/layout editor, object & transition animations, audience Q&A, live captions, laser pointer, and embedded video/audio playback controls.

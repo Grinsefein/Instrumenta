@@ -8,6 +8,8 @@ const DocsEditor = lazy(() => import('./pages/DocsEditor'));
 const SheetsEditor = lazy(() => import('./pages/SheetsEditor'));
 const SlidesEditor = lazy(() => import('./pages/SlidesEditor'));
 const PresentMode = lazy(() => import('./pages/PresentMode'));
+const FormsEditor = lazy(() => import('./pages/FormsEditor'));
+const FormRespondentView = lazy(() => import('./pages/FormRespondentView'));
 
 function EditorFallback() {
   return (
@@ -87,8 +89,34 @@ export default function App() {
       );
     }
 
+    const formViewMatch = /^\/forms\/([^/]+)\/view$/.exec(pathname);
+    if (formViewMatch) {
+      return (
+        <Suspense fallback={<EditorFallback />}>
+          <FormRespondentView docId={decodeURIComponent(formViewMatch[1])} onNavigate={navigate} />
+        </Suspense>
+      );
+    }
+
+    const formMatch = /^\/forms\/([^/]+)$/.exec(pathname);
+    if (formMatch) {
+      return (
+        <Suspense fallback={<EditorFallback />}>
+          <FormsEditor docId={decodeURIComponent(formMatch[1])} onNavigate={navigate} />
+        </Suspense>
+      );
+    }
+
     const initialSection =
-      pathname === '/docs' ? 'doc' : pathname === '/sheets' ? 'sheet' : pathname === '/slides' ? 'slide' : 'all';
+      pathname === '/docs'
+        ? 'doc'
+        : pathname === '/sheets'
+          ? 'sheet'
+          : pathname === '/slides'
+            ? 'slide'
+            : pathname === '/forms'
+              ? 'form'
+              : 'all';
 
     return <HomeHub initialSection={initialSection} onNavigate={navigate} />;
   };

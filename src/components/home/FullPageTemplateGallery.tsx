@@ -39,6 +39,7 @@ const SECTION_LABELS: Record<string, string> = {
   planning: 'Planning & proposals',
   finance: 'Financial budgets',
   deck: 'Presentations & pitch decks',
+  form: 'Forms & quizzes',
 };
 
 export function FullPageTemplateGallery({
@@ -67,7 +68,7 @@ export function FullPageTemplateGallery({
 
   const effectiveKind: DocKind = kindFilter === 'all' ? 'doc' : kindFilter;
   const aspect: 'portrait' | 'sheet' | 'slide' =
-    kindFilter === 'sheet' ? 'sheet' : kindFilter === 'slide' ? 'slide' : 'portrait';
+    kindFilter === 'sheet' || kindFilter === 'form' ? 'sheet' : kindFilter === 'slide' ? 'slide' : 'portrait';
 
   const scopedTemplates = useMemo(() => {
     if (kindFilter === 'all') return WORKSPACE_TEMPLATES;
@@ -93,7 +94,7 @@ export function FullPageTemplateGallery({
   }, [scopedTemplates, blankTemplate]);
 
   const groupedSections = useMemo(() => {
-    const order = ['resume', 'planning', 'finance', 'deck'] as const;
+    const order = ['resume', 'planning', 'finance', 'deck', 'form'] as const;
     return order
       .map((cat) => ({
         key: cat,
@@ -133,7 +134,7 @@ export function FullPageTemplateGallery({
         {/* Clean app tabs when opened from All files */}
         {activeApp === 'all' && (
           <div className="flex items-center gap-1 overflow-x-auto thin-scrollbar">
-            {(['all', 'doc', 'sheet', 'slide'] as const).map((k) => {
+            {(['all', 'doc', 'sheet', 'slide', 'form'] as const).map((k) => {
               const active = kindFilter === k;
               const label =
                 k === 'all'
@@ -142,7 +143,9 @@ export function FullPageTemplateGallery({
                     ? t('navDocs')
                     : k === 'sheet'
                       ? t('navSheets')
-                      : t('navSlides');
+                      : k === 'form'
+                        ? t('navForms')
+                        : t('navSlides');
               return (
                 <button
                   key={k}
@@ -150,7 +153,9 @@ export function FullPageTemplateGallery({
                   onClick={() => setKindFilter(k)}
                   className={`px-3.5 py-1.5 rounded-full text-[13px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                     active
-                      ? 'bg-[#E8F0FE] text-[#1967D2]'
+                      ? k === 'form'
+                        ? 'bg-[#F0EBF8] text-[#673AB7]'
+                        : 'bg-[#E8F0FE] text-[#1967D2]'
                       : 'text-[#5F6368] hover:bg-[#F1F3F4] hover:text-[#202124]'
                   }`}
                 >
@@ -197,7 +202,7 @@ export function FullPageTemplateGallery({
                   <HomeTemplateCard
                     key={tpl.id}
                     template={tpl}
-                    aspect={tpl.kind === 'sheet' ? 'sheet' : tpl.kind === 'slide' ? 'slide' : 'portrait'}
+                    aspect={tpl.kind === 'sheet' || tpl.kind === 'form' ? 'sheet' : tpl.kind === 'slide' ? 'slide' : 'portrait'}
                     disabled={Boolean(busyId)}
                     onClick={() => onSelect(tpl)}
                     testId={`gallery-card-${tpl.id}`}

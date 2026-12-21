@@ -175,7 +175,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   };
 
   const activeApp: 'all' | DocKind =
-    filter === 'doc' || filter === 'sheet' || filter === 'slide' ? filter : initialSection;
+    filter === 'doc' || filter === 'sheet' || filter === 'slide' || filter === 'form' ? filter : initialSection;
 
   const visibleDocs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -188,6 +188,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         if (filter === 'doc' && d.kind !== 'doc') return false;
         if (filter === 'sheet' && d.kind !== 'sheet') return false;
         if (filter === 'slide' && d.kind !== 'slide') return false;
+        if (filter === 'form' && d.kind !== 'form') return false;
         if (filter === 'starred' && !d.starred) return false;
         if (filter === 'shared' && d.ownerEmail.toLowerCase() === myEmail) return false;
       }
@@ -233,11 +234,11 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   }, [visibleDocs, t]);
 
   const stripAspect: 'portrait' | 'sheet' | 'slide' =
-    filter === 'sheet' ? 'sheet' : filter === 'slide' ? 'slide' : 'portrait';
+    filter === 'sheet' || filter === 'form' ? 'sheet' : filter === 'slide' ? 'slide' : 'portrait';
 
   const stripTemplates = useMemo(() => {
     const recentIds = readRecentTemplateIds();
-    if (filter === 'doc' || filter === 'sheet' || filter === 'slide') {
+    if (filter === 'doc' || filter === 'sheet' || filter === 'slide' || filter === 'form') {
       const pool = WORKSPACE_TEMPLATES.filter((tpl) => tpl.kind === filter);
       const blank = pool.find((tpl) => tpl.category === 'blank');
       const matched = recentIds
@@ -252,9 +253,9 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
       WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'doc-blank')!,
       WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'sheet-blank')!,
       WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'slide-blank')!,
+      WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'form-blank')!,
       WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'doc-resume')!,
-      WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'doc-brief')!,
-      WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'doc-notes')!,
+      WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'form-quiz')!,
     ].filter(Boolean);
   }, [filter]);
 
@@ -262,7 +263,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     setCreatingTemplateId(template.id);
     try {
       const fallbackTitle = template.name.startsWith('Blank')
-        ? `Untitled ${template.kind === 'doc' ? 'document' : template.kind === 'sheet' ? 'spreadsheet' : 'presentation'}`
+        ? `Untitled ${template.kind === 'doc' ? 'document' : template.kind === 'sheet' ? 'spreadsheet' : template.kind === 'form' ? 'form' : 'presentation'}`
         : template.name;
       const res = await apiFetch('/api/docs', {
         method: 'POST',
@@ -465,7 +466,9 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         ? t('navSheets')
         : activeApp === 'slide'
           ? t('navSlides')
-          : t('navAll');
+          : activeApp === 'form'
+            ? t('navForms')
+            : t('navAll');
 
   const startNewLabel =
     filter === 'doc'
@@ -474,7 +477,9 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         ? t('startNewSheet')
         : filter === 'slide'
           ? t('startNewSlide')
-          : t('startNewFile');
+          : filter === 'form'
+            ? t('startNewForm')
+            : t('startNewFile');
 
   const sectionTitle =
     filter === 'doc'
@@ -483,13 +488,15 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         ? t('recentSheets')
         : filter === 'slide'
           ? t('recentSlides')
-          : filter === 'starred'
-            ? t('navStarred')
-            : filter === 'shared'
-              ? t('navShared')
-              : filter === 'trash'
-                ? t('navTrash')
-                : t('recentFiles');
+          : filter === 'form'
+            ? t('recentForms')
+            : filter === 'starred'
+              ? t('navStarred')
+              : filter === 'shared'
+                ? t('navShared')
+                : filter === 'trash'
+                  ? t('navTrash')
+                  : t('recentFiles');
 
   const ownerLabel =
     ownerFilter === 'me'
@@ -507,11 +514,9 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
       : 'flex sm:grid overflow-x-auto sm:overflow-visible thin-scrollbar pb-1 sm:pb-0 -mx-4 px-4 sm:mx-0 sm:px-0 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3.5 sm:gap-5 [&>button]:w-[172px] sm:[&>button]:w-auto';
 
   const cardGridClass =
-    filter === 'slide'
+    filter === 'slide' || filter === 'sheet' || filter === 'form'
       ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5'
-      : filter === 'sheet'
-        ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5'
-        : 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4 sm:gap-5';
+      : 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4 sm:gap-5';
 
   const renderToolbarControls = () => (
     <div className="flex items-center gap-1 sm:gap-2 shrink-0">
@@ -830,6 +835,18 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                   </button>
                   <button
                     type="button"
+                    data-testid="launcher-forms-button"
+                    onClick={() => {
+                      setLauncherOpen(false);
+                      handleNavigateApp('form');
+                    }}
+                    className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-[#F0EBF8] cursor-pointer"
+                  >
+                    <KindGlyph kind="form" className="w-8 h-8" />
+                    <span className="text-[12px] text-[#202124]">{t('navForms')}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setLauncherOpen(false);
                       handleDriveComingSoon();
@@ -1143,14 +1160,18 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                   ? t('noFilesMatch')
                   : filter === 'slide'
                     ? t('noPresentationsYet')
-                    : t('noFilesYet')}
+                    : filter === 'form'
+                      ? t('noFormsYet')
+                      : t('noFilesYet')}
               </p>
               <p className="text-[14px] text-[#5F6368]">
                 {filter === 'trash'
                   ? t('emptyTrashHint')
                   : filter === 'slide'
                     ? t('noPresentationsHint')
-                    : t('emptyCreateHint')}
+                    : filter === 'form'
+                      ? t('noFormsHint')
+                      : t('emptyCreateHint')}
               </p>
             </div>
           ) : viewMode === 'grid' ? (
@@ -1159,7 +1180,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                 const previewAspect =
                   filter === 'slide'
                     ? 'aspect-[16/9]'
-                    : filter === 'sheet'
+                    : filter === 'sheet' || filter === 'form'
                       ? 'aspect-[16/10]'
                       : 'aspect-[3/4]';
                 return (
@@ -1177,11 +1198,13 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                     className={`group rounded-[4px] border border-[#DFE1E5] bg-white overflow-hidden transition-colors flex flex-col ${
                       doc.trashed
                         ? 'opacity-75'
-                        : filter === 'sheet'
+                        : doc.kind === 'sheet'
                           ? 'hover:border-[#0F9D58] cursor-pointer'
-                          : filter === 'slide'
+                          : doc.kind === 'slide'
                             ? 'hover:border-[#E37400] cursor-pointer'
-                            : 'hover:border-[#1A73E8] cursor-pointer'
+                            : doc.kind === 'form'
+                              ? 'hover:border-[#673AB7] cursor-pointer'
+                              : 'hover:border-[#1A73E8] cursor-pointer'
                     }`}
                   >
                     <div className={`w-full ${previewAspect} overflow-hidden bg-[#F8F9FA]`}>

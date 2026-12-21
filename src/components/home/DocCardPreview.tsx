@@ -70,6 +70,36 @@ export function DocCardPreview({ doc }: { doc: DocMeta }) {
     );
   }
 
+  if (doc.kind === 'form') {
+    const count = doc.responseCount ?? 0;
+    return (
+      <div className="w-full h-full bg-[#F0EBF8] p-3 flex flex-col gap-2 overflow-hidden select-none">
+        <div className="bg-white rounded-[4px] border border-[#E1D8F1] border-t-[5px] border-t-[#673AB7] p-2.5 flex flex-col gap-1">
+          <div className="text-[10px] font-display font-semibold text-[#202124] leading-snug line-clamp-1">
+            {doc.title}
+          </div>
+          <div className="h-[2.5px] w-3/4 bg-[#E0E0E0] rounded-full" />
+        </div>
+        <div className="bg-white rounded-[4px] border border-[#E1D8F1] p-2.5 flex flex-col gap-2 flex-1">
+          {[0, 1, 2].map((idx) => (
+            <div key={idx} className="flex items-center gap-2">
+              <div
+                className={`w-2.5 h-2.5 rounded-full border shrink-0 ${
+                  idx === 0 ? 'border-[#673AB7] bg-[#673AB7]/25' : 'border-[#9AA0A6]'
+                }`}
+              />
+              <div className={`h-[3px] rounded-full ${idx === 0 ? 'w-3/4 bg-[#DADCE0]' : 'w-1/2 bg-[#E8EAED]'}`} />
+            </div>
+          ))}
+          <div className="mt-auto pt-1 flex items-center justify-between text-[7.5px] font-medium text-[#673AB7] tabular-nums">
+            <span>{count} {count === 1 ? 'response' : 'responses'}</span>
+            {doc.linkedSheetId && <span className="text-[#137333]">Sheet linked</span>}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // Portrait Docs paper preview matching image_128fb779.png
   const lineWidths = [
     'w-full',

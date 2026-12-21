@@ -21,6 +21,19 @@ export function KindGlyph({ kind, className = 'w-6 h-6' }: { kind: DocKind; clas
       </svg>
     );
   }
+  if (kind === 'form') {
+    return (
+      <svg viewBox="0 0 28 28" className={className} fill="none" aria-hidden="true">
+        <rect x="4" y="2" width="20" height="24" rx="3" fill="#673AB7" />
+        <circle cx="9.2" cy="9.8" r="1.4" fill="#FFFFFF" />
+        <rect x="12.2" y="8.9" width="8" height="1.8" rx="0.9" fill="#FFFFFF" />
+        <circle cx="9.2" cy="14" r="1.4" fill="#FFFFFF" />
+        <rect x="12.2" y="13.1" width="8" height="1.8" rx="0.9" fill="#FFFFFF" />
+        <circle cx="9.2" cy="18.2" r="1.4" fill="#FFFFFF" />
+        <rect x="12.2" y="17.3" width="8" height="1.8" rx="0.9" fill="#FFFFFF" />
+      </svg>
+    );
+  }
   return (
     <svg viewBox="0 0 28 28" className={className} fill="none" aria-hidden="true">
       <rect x="4" y="2" width="20" height="24" rx="3" fill="#E37400" />
@@ -89,5 +102,6 @@ export function formatOpenedDate(ts: number): string {
 export function kindLabel(kind: DocKind): string {
   if (kind === 'doc') return 'Doc';
   if (kind === 'sheet') return 'Sheet';
+  if (kind === 'form') return 'Form';
   return 'Slide deck';
 }

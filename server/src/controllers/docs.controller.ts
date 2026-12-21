@@ -55,7 +55,7 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
 
     let docs = store.listDocs();
     if (!includeTrashed) docs = docs.filter((d) => !d.trashed);
-    if (kind && ['doc', 'sheet', 'slide'].includes(kind)) {
+    if (kind && ['doc', 'sheet', 'slide', 'form'].includes(kind)) {
       docs = docs.filter((d) => d.kind === kind);
     }
     if (search) {
@@ -68,7 +68,7 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
 
   app.post('/api/docs', (req, res) => {
     const { kind, title, templateId } = req.body ?? {};
-    if (!['doc', 'sheet', 'slide'].includes(kind)) {
+    if (!['doc', 'sheet', 'slide', 'form'].includes(kind)) {
       res.status(400).json({ error: 'Invalid document kind' });
       return;
     }

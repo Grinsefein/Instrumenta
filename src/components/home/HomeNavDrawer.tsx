@@ -12,7 +12,7 @@ import type { DocKind } from '../../lib/types';
 import { DriveGlyph, KindGlyph, WorkdeskMark } from '../AppIcons';
 import { useI18n } from '../../lib/i18n';
 
-export type HomeFilter = 'all' | 'doc' | 'sheet' | 'slide' | 'starred' | 'shared' | 'trash';
+export type HomeFilter = 'all' | 'doc' | 'sheet' | 'slide' | 'form' | 'starred' | 'shared' | 'trash';
 
 interface HomeNavDrawerProps {
   open: boolean;
@@ -62,13 +62,16 @@ export function HomeNavDrawer({
         ? t('navSheets')
         : activeApp === 'slide'
           ? t('navSlides')
-          : t('navAll');
+          : activeApp === 'form'
+            ? t('navForms')
+            : t('navAll');
 
   const appActiveClass = (app: 'all' | DocKind) => {
     if (activeFilter !== app) return 'text-[#202124] hover:bg-[#F1F3F4]';
     if (app === 'doc') return 'bg-[#E8F0FE] text-[#1967D2] font-medium';
     if (app === 'sheet') return 'bg-[#E6F4EA] text-[#137333] font-medium';
     if (app === 'slide') return 'bg-[#FEF7E0] text-[#B06000] font-medium';
+    if (app === 'form') return 'bg-[#F0EBF8] text-[#673AB7] font-medium';
     return 'bg-[#E8F0FE] text-[#1967D2] font-medium';
   };
 
@@ -161,6 +164,19 @@ export function HomeNavDrawer({
             >
               <KindGlyph kind="slide" className="w-5 h-5 shrink-0" />
               <span className="truncate">{t('navSlides')}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="drawer-link-form"
+              onClick={() => {
+                onNavigateApp('form');
+                onClose();
+              }}
+              className={`w-full min-h-[40px] flex items-center gap-4 px-3 rounded-r-full rounded-l-full text-[14px] transition-colors cursor-pointer ${appActiveClass('form')}`}
+            >
+              <KindGlyph kind="form" className="w-5 h-5 shrink-0" />
+              <span className="truncate">{t('navForms')}</span>
             </button>
           </div>
 

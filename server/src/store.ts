@@ -17,6 +17,13 @@ import type {
 import { DOC_TEMPLATE_HTML } from '../../src/lib/templates.ts';
 import { SLIDE_THEMES, createLayoutElements, uid } from '../../src/lib/slides/themes.ts';
 import { isValidDocId } from '../../src/lib/security/sanitize.ts';
+import { buildSeedFormDefinition } from '../../src/lib/forms/templates.ts';
+import {
+  buildSheetHeaders,
+  buildSheetRowFromResponse,
+  createSchemaSnapshot,
+} from '../../src/lib/forms/engine.ts';
+import type { FormDefinition, FormResponse } from '../../src/lib/forms/types.ts';
 
 export interface WorkspaceStoreOptions {
   dataDir?: string;
@@ -45,6 +52,8 @@ interface PersistedDatabase {
   doc_update: StoredUpdate[];
   doc_snapshot: StoredSnapshot[];
   comment_thread: Record<string, CommentThread>;
+  form_definition: Record<string, FormDefinition>;
+  form_response: Record<string, FormResponse[]>;
 }
 
 const DEFAULT_DB: PersistedDatabase = {
@@ -54,6 +63,8 @@ const DEFAULT_DB: PersistedDatabase = {
   doc_update: [],
   doc_snapshot: [],
   comment_thread: {},
+  form_definition: {},
+  form_response: {},
 };
 
 function ensureDir(dirPath: string) {
@@ -1548,6 +1559,8 @@ export class WorkspaceStore {
           doc_update: Array.isArray(parsed.doc_update) ? parsed.doc_update : [],
           doc_snapshot: Array.isArray(parsed.doc_snapshot) ? parsed.doc_snapshot : [],
           comment_thread: parsed.comment_thread ?? {},
+          form_definition: parsed.form_definition ?? {},
+          form_response: parsed.form_response ?? {},
         };
       }
     } catch (err) {
@@ -1640,11 +1653,63 @@ export class WorkspaceStore {
       ],
     });
 
+    const feedbackForm = this.createDoc({
+      id: 'product-feedback-survey',
+      kind: 'form',
+      title: 'Product Feedback Survey',
+      ownerName: 'Paul Rheinert',
+      ownerEmail: 'paul@workdesk.app',
+      templateId: 'form-feedback',
+      starred: true,
+    });
+    const feedbackDef = this.getFormDefinition(feedbackForm.id);
+    if (feedbackDef) {
+      this.addFormResponse(feedbackForm.id, {
+        id: 'resp_seed_1',
+        formId: feedbackForm.id,
+        submittedAt: Date.now() - 3600000 * 5,
+        schemaVersion: feedbackDef.schemaVersion,
+        schemaSnapshot: createSchemaSnapshot(feedbackDef),
+        answers: {
+          q_nps: '5',
+          q_grid: { Docs: 'Great', Sheets: 'Great', Slides: 'Good', Forms: 'Great' },
+          q_features: { Editing: ['Desktop', 'Mobile'], Sharing: ['Desktop'], Exporting: ['Desktop'] },
+          q_improve: 'Keep adding fast keyboard shortcuts across the suite.',
+        },
+      });
+      this.addFormResponse(feedbackForm.id, {
+        id: 'resp_seed_2',
+        formId: feedbackForm.id,
+        submittedAt: Date.now() - 3600000 * 2,
+        schemaVersion: feedbackDef.schemaVersion,
+        schemaSnapshot: createSchemaSnapshot(feedbackDef),
+        answers: {
+          q_nps: '4',
+          q_grid: { Docs: 'Good', Sheets: 'Great', Slides: 'Good', Forms: 'Good' },
+          q_features: { Editing: ['Desktop'], Sharing: ['Desktop', 'Mobile'] },
+          q_improve: 'Live Sheets syncing for form responses is super helpful.',
+        },
+      });
+    }
+
     this.flushToDisk();
   }
 
   listDocs(): DocMeta[] {
-    return Object.values(this.db.doc_meta).sort((a, b) => b.updatedAt - a.updatedAt);
+    return Object.values(this.db.doc_meta)
+      .map((meta) => {
+        if (meta.kind === 'form') {
+          const def = this.db.form_definition[meta.id];
+          const responses = this.db.form_response[meta.id] ?? [];
+          return {
+            ...meta,
+            responseCount: responses.length,
+            linkedSheetId: def?.linkedSheetId ?? null,
+          };
+        }
+        return meta;
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
   getDocMeta(id: string): DocMeta | null {
@@ -1702,6 +1767,12 @@ export class WorkspaceStore {
       seedSheetWorkbook(ydoc, input.templateId ?? 'sheet-blank');
     } else if (input.kind === 'slide') {
       seedSlidesDeck(ydoc, input.templateId ?? 'slide-blank');
+    } else if (input.kind === 'form') {
+      const formDef = buildSeedFormDefinition(id, input.templateId ?? 'form-blank');
+      this.db.form_definition[id] = formDef;
+      this.db.form_response[id] = [];
+      meta.responseCount = 0;
+      meta.linkedSheetId = null;
     }
 
     this.db.doc_meta[id] = meta;
@@ -1726,6 +1797,8 @@ export class WorkspaceStore {
   deleteDocPermanent(id: string): boolean {
     if (!this.db.doc_meta[id]) return false;
     delete this.db.doc_meta[id];
+    delete this.db.form_definition[id];
+    delete this.db.form_response[id];
     this.db.doc_update = this.db.doc_update.filter((u) => u.docId !== id);
     this.db.doc_snapshot = this.db.doc_snapshot.filter((s) => s.docId !== id);
     for (const [tid, thread] of Object.entries(this.db.comment_thread)) {
@@ -1767,6 +1840,20 @@ export class WorkspaceStore {
     };
     const copyDoc = new Y.Doc();
     Y.applyUpdate(copyDoc, Y.encodeStateAsUpdate(sourceDoc));
+    if (sourceMeta.kind === 'form') {
+      const srcDef = this.getFormDefinition(id);
+      if (srcDef) {
+        this.db.form_definition[newId] = {
+          ...structuredClone(srcDef),
+          docId: newId,
+          linkedSheetId: null,
+          updatedAt: now,
+        };
+        this.db.form_response[newId] = [];
+        copyMeta.responseCount = 0;
+        copyMeta.linkedSheetId = null;
+      }
+    }
     this.db.doc_meta[newId] = copyMeta;
     this.liveDocs.set(newId, copyDoc);
     this.saveSnapshot(newId, 'Duplicated version', actorName);
@@ -2028,5 +2115,242 @@ export class WorkspaceStore {
     thread.status = status;
     this.schedulePersist();
     return thread;
+  }
+
+  // --- Forms ---
+  getFormDefinition(docId: string): FormDefinition | null {
+    const meta = this.getDocMeta(docId);
+    if (!meta || meta.kind !== 'form') return null;
+    if (!this.db.form_definition[docId]) {
+      this.db.form_definition[docId] = buildSeedFormDefinition(docId, meta.templateId ?? 'form-blank');
+      this.db.form_response[docId] = this.db.form_response[docId] ?? [];
+      this.schedulePersist();
+    }
+    return this.db.form_definition[docId];
+  }
+
+  saveFormDefinition(docId: string, def: FormDefinition, title?: string): FormDefinition | null {
+    const meta = this.getDocMeta(docId);
+    if (!meta || meta.kind !== 'form') return null;
+    const prev = this.db.form_definition[docId];
+    const next: FormDefinition = {
+      ...def,
+      docId,
+      schemaVersion: (prev?.schemaVersion ?? 0) + 1,
+      linkedSheetId: prev?.linkedSheetId ?? def.linkedSheetId ?? null,
+      updatedAt: Date.now(),
+    };
+    this.db.form_definition[docId] = next;
+    if (typeof title === 'string' && title.trim()) {
+      meta.title = title.trim().slice(0, 140);
+    }
+    meta.updatedAt = next.updatedAt;
+    meta.linkedSheetId = next.linkedSheetId ?? null;
+    meta.responseCount = (this.db.form_response[docId] ?? []).length;
+    this.schedulePersist();
+    return next;
+  }
+
+  listFormResponses(docId: string): FormResponse[] {
+    return (this.db.form_response[docId] ?? []).slice().sort((a, b) => b.submittedAt - a.submittedAt);
+  }
+
+  getFormResponse(docId: string, responseId: string): FormResponse | null {
+    const list = this.db.form_response[docId] ?? [];
+    return list.find((r) => r.id === responseId) ?? null;
+  }
+
+  addFormResponse(docId: string, response: FormResponse): FormResponse | null {
+    const meta = this.getDocMeta(docId);
+    if (!meta || meta.kind !== 'form') return null;
+    if (!this.db.form_response[docId]) this.db.form_response[docId] = [];
+    this.db.form_response[docId].push(response);
+    meta.responseCount = this.db.form_response[docId].length;
+    meta.updatedAt = Date.now();
+    this.schedulePersist();
+
+    const def = this.db.form_definition[docId];
+    if (def?.linkedSheetId) {
+      this.appendResponseToLinkedSheet(def, response);
+    }
+    return response;
+  }
+
+  updateFormResponse(docId: string, response: FormResponse): FormResponse | null {
+    const list = this.db.form_response[docId];
+    if (!list) return null;
+    const idx = list.findIndex((r) => r.id === response.id);
+    if (idx < 0) return null;
+    list[idx] = response;
+    this.schedulePersist();
+    const def = this.db.form_definition[docId];
+    if (def?.linkedSheetId) {
+      this.rebuildLinkedSheet(def);
+    }
+    return response;
+  }
+
+  deleteFormResponse(docId: string, responseId: string): boolean {
+    const list = this.db.form_response[docId];
+    if (!list) return false;
+    const idx = list.findIndex((r) => r.id === responseId);
+    if (idx < 0) return false;
+    list.splice(idx, 1);
+    const meta = this.getDocMeta(docId);
+    if (meta) {
+      meta.responseCount = list.length;
+      meta.updatedAt = Date.now();
+    }
+    this.schedulePersist();
+    const def = this.db.form_definition[docId];
+    if (def?.linkedSheetId) {
+      this.rebuildLinkedSheet(def);
+    }
+    return true;
+  }
+
+  releaseFormGrades(docId: string): number {
+    const list = this.db.form_response[docId] ?? [];
+    let count = 0;
+    for (const r of list) {
+      if (r.grading && !r.grading.released) {
+        r.grading.released = true;
+        count++;
+      }
+    }
+    if (count > 0) this.schedulePersist();
+    return count;
+  }
+
+  hasRespondentSubmitted(docId: string, identifierHash: string): boolean {
+    if (!identifierHash) return false;
+    const list = this.db.form_response[docId] ?? [];
+    return list.some((r) => r.respondentTokenHash === identifierHash);
+  }
+
+  linkFormToSheet(
+    formId: string,
+    ownerName: string,
+    ownerEmail: string,
+  ): { sheetId: string; created: boolean } | null {
+    const meta = this.getDocMeta(formId);
+    const def = this.getFormDefinition(formId);
+    if (!meta || !def) return null;
+
+    if (def.linkedSheetId && this.getDocMeta(def.linkedSheetId)) {
+      this.rebuildLinkedSheet(def);
+      return { sheetId: def.linkedSheetId, created: false };
+    }
+
+    const sheetMeta = this.createDoc({
+      kind: 'sheet',
+      title: `${meta.title} (Responses)`,
+      ownerName,
+      ownerEmail,
+      templateId: 'sheet-blank',
+    });
+
+    def.linkedSheetId = sheetMeta.id;
+    meta.linkedSheetId = sheetMeta.id;
+    this.rebuildLinkedSheet(def);
+    this.schedulePersist();
+    return { sheetId: sheetMeta.id, created: true };
+  }
+
+  private ensureResponsesSheetTab(sheetDoc: Y.Doc): string {
+    const sheetsArr = sheetDoc.getArray<SheetMeta>('sheets');
+    const existing = sheetsArr.toArray().find((s) => s.id === 'form_responses' || s.name === 'Form Responses');
+    if (existing) return existing.id;
+
+    // Reuse default blank s1 by renaming it if empty, otherwise push a new tab
+    const first = sheetsArr.get(0);
+    const cellsMap = sheetDoc.getMap<Y.Map<unknown>>('cells');
+    if (first && sheetsArr.length === 1 && (!cellsMap.get(first.id) || cellsMap.get(first.id)!.size === 0)) {
+      const renamed: SheetMeta = {
+        ...first,
+        name: 'Form Responses',
+        color: '#673AB7',
+        frozenRows: 1,
+      };
+      sheetsArr.delete(0, 1);
+      sheetsArr.insert(0, [renamed]);
+      return renamed.id;
+    }
+
+    const tab: SheetMeta = {
+      id: 'form_responses',
+      name: 'Form Responses',
+      color: '#673AB7',
+      rowCount: 1000,
+      colCount: 26,
+      frozenRows: 1,
+      frozenCols: 0,
+      colWidths: { 0: 170 },
+      rowHeights: {},
+    };
+    sheetsArr.push([tab]);
+    return tab.id;
+  }
+
+  private appendResponseToLinkedSheet(def: FormDefinition, response: FormResponse): void {
+    const sheetId = def.linkedSheetId;
+    if (!sheetId || !this.getDocMeta(sheetId)) return;
+    const sheetDoc = this.getYDoc(sheetId);
+    const headers = buildSheetHeaders(def);
+    const rowValues = buildSheetRowFromResponse(def, response);
+
+    sheetDoc.transact(() => {
+      const tabId = this.ensureResponsesSheetTab(sheetDoc);
+      const cellsRoot = sheetDoc.getMap<Y.Map<unknown>>('cells');
+      let tabCells = cellsRoot.get(tabId);
+      if (!tabCells) {
+        tabCells = new Y.Map<unknown>();
+        cellsRoot.set(tabId, tabCells);
+      }
+
+      // Refresh headers on row 0
+      headers.forEach((h, c) => {
+        tabCells!.set(`0:${c}`, { value: h, style: { bold: true, bg: '#F0EBF8', color: '#4A2591' } });
+      });
+
+      // Find next empty row index
+      let maxRow = 0;
+      tabCells.forEach((_, key) => {
+        const rowNum = Number(key.split(':')[0]);
+        if (Number.isFinite(rowNum) && rowNum > maxRow) maxRow = rowNum;
+      });
+      const targetRow = maxRow + 1;
+      rowValues.forEach((val, c) => {
+        tabCells!.set(`${targetRow}:${c}`, { value: val });
+      });
+    }, 'forms-sync');
+
+    this.saveSnapshot(sheetId, null, 'Forms sync');
+  }
+
+  private rebuildLinkedSheet(def: FormDefinition): void {
+    const sheetId = def.linkedSheetId;
+    if (!sheetId || !this.getDocMeta(sheetId)) return;
+    const sheetDoc = this.getYDoc(sheetId);
+    const headers = buildSheetHeaders(def);
+    const responses = (this.db.form_response[def.docId] ?? []).slice().sort((a, b) => a.submittedAt - b.submittedAt);
+
+    sheetDoc.transact(() => {
+      const tabId = this.ensureResponsesSheetTab(sheetDoc);
+      const cellsRoot = sheetDoc.getMap<Y.Map<unknown>>('cells');
+      const tabCells = new Y.Map<unknown>();
+      headers.forEach((h, c) => {
+        tabCells.set(`0:${c}`, { value: h, style: { bold: true, bg: '#F0EBF8', color: '#4A2591' } });
+      });
+      responses.forEach((resp, rIdx) => {
+        const rowVals = buildSheetRowFromResponse(def, resp);
+        rowVals.forEach((val, c) => {
+          tabCells.set(`${rIdx + 1}:${c}`, { value: val });
+        });
+      });
+      cellsRoot.set(tabId, tabCells);
+    }, 'forms-sync');
+
+    this.saveSnapshot(sheetId, null, 'Forms sync');
   }
 }

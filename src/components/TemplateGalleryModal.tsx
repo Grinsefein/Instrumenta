@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   ArrowRight,
   Check,
+  ClipboardList,
   FileText,
   Loader2,
   Plus,
@@ -30,6 +31,7 @@ const APP_ACCENT: Record<DocKind, { main: string; soft: string; ink: string }> =
   doc: { main: '#0B57D0', soft: '#D3E3FD', ink: '#0842A0' },
   sheet: { main: '#137333', soft: '#CEEAD6', ink: '#0D5524' },
   slide: { main: '#C2591A', soft: '#FEEFC3', ink: '#8F3E0D' },
+  form: { main: '#673AB7', soft: '#F0EBF8', ink: '#4A148C' },
 };
 
 const KIND_FILTERS: { key: 'all' | DocKind; label: string; icon?: typeof FileText }[] = [
@@ -37,6 +39,7 @@ const KIND_FILTERS: { key: 'all' | DocKind; label: string; icon?: typeof FileTex
   { key: 'doc', label: 'Docs', icon: FileText },
   { key: 'sheet', label: 'Sheets', icon: Table2 },
   { key: 'slide', label: 'Slides', icon: Presentation },
+  { key: 'form', label: 'Forms', icon: ClipboardList },
 ];
 
 const CATEGORY_TABS: { key: TemplateCategory; label: string }[] = [
@@ -44,6 +47,7 @@ const CATEGORY_TABS: { key: TemplateCategory; label: string }[] = [
   { key: 'resume', label: 'Resumes & letters' },
   { key: 'finance', label: 'Financial budgets' },
   { key: 'deck', label: 'Pitch decks' },
+  { key: 'form', label: 'Forms & quizzes' },
   { key: 'planning', label: 'Planning & ops' },
   { key: 'blank', label: 'Blank starters' },
 ];
@@ -54,7 +58,9 @@ function defaultTitleForTemplate(tpl: TemplateItem): string {
       ? 'Untitled document'
       : tpl.kind === 'sheet'
         ? 'Untitled spreadsheet'
-        : 'Untitled presentation';
+        : tpl.kind === 'form'
+          ? 'Untitled form'
+          : 'Untitled presentation';
   }
   return tpl.name;
 }
@@ -62,6 +68,7 @@ function defaultTitleForTemplate(tpl: TemplateItem): string {
 function createActionLabel(kind: DocKind): string {
   if (kind === 'doc') return 'Create document';
   if (kind === 'sheet') return 'Create spreadsheet';
+  if (kind === 'form') return 'Create form';
   return 'Create presentation';
 }
 
@@ -478,6 +485,66 @@ export function TemplatePreview({ template, size = 'card' }: { template: Templat
         </div>
       );
 
+    case 'form-contact':
+    case 'form-rsvp':
+    case 'form-feedback':
+    case 'form-quiz': {
+      const bandColor =
+        template.previewVariant === 'form-rsvp'
+          ? 'bg-[#00796B]'
+          : template.previewVariant === 'form-feedback'
+            ? 'bg-[#1976D2]'
+            : template.previewVariant === 'form-quiz'
+              ? 'bg-[#4527A0]'
+              : 'bg-[#673AB7]';
+      return (
+        <div className={`${frameClass} bg-[#F0EBF8] p-2.5 flex justify-center`}>
+          <div className="w-[78%] h-full bg-white rounded-md border border-[#DADCE0] overflow-hidden flex flex-col">
+            <div className={`h-2 w-full ${bandColor}`} />
+            <div className="p-2 space-y-1.5 flex-1">
+              <div className="text-[7px] font-semibold text-slate-900 truncate leading-none">
+                {template.name}
+              </div>
+              <div className="h-[2px] w-4/5 bg-slate-200 rounded-full" />
+              <div className="pt-1 space-y-1">
+                {template.previewVariant === 'form-feedback' ? (
+                  <div className="flex items-center gap-1 pt-0.5">
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <span
+                        key={n}
+                        className={`w-3 h-3 rounded-full text-[5px] flex items-center justify-center border ${
+                          n === 5 ? 'bg-[#1976D2] border-[#1976D2] text-white' : 'border-slate-300 text-slate-500'
+                        }`}
+                      >
+                        {n}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-1">
+                      <span className="w-2 h-2 rounded-full border border-[#673AB7]" />
+                      <span className="h-[2.5px] w-14 bg-slate-200 rounded-full" />
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <span className="w-2 h-2 rounded-full border border-slate-300" />
+                      <span className="h-[2.5px] w-11 bg-slate-200 rounded-full" />
+                    </div>
+                  </>
+                )}
+              </div>
+              {template.previewVariant === 'form-quiz' && (
+                <div className="mt-auto pt-1 flex items-center justify-between text-[5.5px] font-medium text-[#4527A0]">
+                  <span>Auto-graded</span>
+                  <span>30 pts</span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     case 'blank':
     default:
       return (
@@ -528,11 +595,13 @@ export function TemplateGalleryModal({
         ? 'sheet-budget'
         : initialKind === 'slide' || initialCategory === 'deck'
           ? 'slide-series-a'
-          : initialCategory === 'planning'
-            ? 'doc-brief'
-            : initialCategory === 'blank'
-              ? 'doc-blank'
-              : 'doc-resume';
+          : initialKind === 'form' || initialCategory === 'form'
+            ? 'form-feedback'
+            : initialCategory === 'planning'
+              ? 'doc-brief'
+              : initialCategory === 'blank'
+                ? 'doc-blank'
+                : 'doc-resume';
     setSelectedId(fallback);
     const tpl = WORKSPACE_TEMPLATES.find((item) => item.id === fallback);
     if (tpl) setCustomTitle(defaultTitleForTemplate(tpl));
@@ -666,7 +735,7 @@ export function TemplateGalleryModal({
               {t('templateGallery')}
             </h2>
             <p className="text-xs text-[#5F6368] mt-0.5">
-              Start a new Doc, Sheet, or Slide with real structure, formulas, and slide layouts.
+              Start a new Doc, Sheet, Slide, or Form with real structure, formulas, layouts, and branching.
             </p>
           </div>
 

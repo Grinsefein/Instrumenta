@@ -1,4 +1,4 @@
-export type DocKind = 'doc' | 'sheet' | 'slide';
+export type DocKind = 'doc' | 'sheet' | 'slide' | 'form';
 
 export type DocRole = 'owner' | 'editor' | 'commenter' | 'viewer';
 
@@ -24,6 +24,8 @@ export interface DocMeta {
   updateCount: number;
   schemaVersion: number;
   templateId?: string;
+  responseCount?: number;
+  linkedSheetId?: string | null;
 }
 
 export interface DocSnapshot {
@@ -214,7 +216,7 @@ export interface SyncStatus {
   error: string | null;
 }
 
-export type TemplateCategory = 'all' | 'resume' | 'finance' | 'deck' | 'planning' | 'blank';
+export type TemplateCategory = 'all' | 'resume' | 'finance' | 'deck' | 'planning' | 'form' | 'blank';
 
 export interface TemplateItem {
   id: string;
@@ -226,6 +228,6 @@ export interface TemplateItem {
   accent: string;
   metaSummary: string;
   highlights: string[];
-  previewVariant: 'blank' | 'resume' | 'resume-modern' | 'cover-letter' | 'brief' | 'notes' | 'spec' | 'budget' | 'pnl' | 'personal' | 'pipeline' | 'schedule' | 'series-a' | 'overview' | 'review' | 'proposal' | 'roadmap';
+  previewVariant: 'blank' | 'resume' | 'resume-modern' | 'cover-letter' | 'brief' | 'notes' | 'spec' | 'budget' | 'pnl' | 'personal' | 'pipeline' | 'schedule' | 'series-a' | 'overview' | 'review' | 'proposal' | 'roadmap' | 'form-contact' | 'form-rsvp' | 'form-feedback' | 'form-quiz';
   featured?: boolean;
 }

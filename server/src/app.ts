@@ -18,6 +18,7 @@ import { loadConfig, type AppConfig } from './config.ts';
 import { WorkspaceStore } from './store.ts';
 import { registerAndroidBundleRoutes } from './controllers/bundles.controller.ts';
 import { registerDocsRoutes } from './controllers/docs.controller.ts';
+import { registerFormsRoutes } from './controllers/forms.controller.ts';
 
 export interface CreateAppOptions {
   config?: AppConfig;
@@ -84,6 +85,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     users,
     closeRoom: (docId) => roomCloser(docId),
   });
+  registerFormsRoutes(app, { store, users });
 
   if (options.finalize !== false) {
     app.use(apiNotFoundHandler);
