@@ -339,6 +339,23 @@
 .wd-tr-zoom { animation: wd-zoom-in var(--wd-tr-dur, 450ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
 .wd-tr-dissolve { animation: wd-dissolve-in var(--wd-tr-dur, 500ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
 
+@keyframes m3-pop-in {
+  from { opacity: 0; transform: scale(0.94) translateY(-4px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+@keyframes m3-sheet-up {
+  from { opacity: 0.4; transform: translateY(28px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes m3-scrim-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.animate-m3-pop { animation: m3-pop-in 180ms cubic-bezier(0.2, 0.9, 0.25, 1) both; }
+.animate-m3-sheet-up { animation: m3-sheet-up 240ms cubic-bezier(0.2, 0.9, 0.25, 1) both; }
+.animate-m3-scrim { animation: m3-scrim-in 160ms ease-out both; }
+
 /* Reduced motion */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

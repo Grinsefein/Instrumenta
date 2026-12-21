@@ -17,6 +17,7 @@ import { KindGlyph, formatRelativeTime } from './AppIcons';
 import { getInitials } from '../lib/userProfile';
 import { LanguageSwitcher, useI18n } from '../lib/i18n';
 import { CompanionRail, type CompanionTool } from './CompanionRail';
+import { OfflineCacheSheet } from './expressive/OfflineCacheSheet';
 
 export interface MenuDefinition {
   label: string;
@@ -112,6 +113,7 @@ export function EditorShell({
   const [titleDraft, setTitleDraft] = useState(meta.title);
   const [openMenuIdx, setOpenMenuIdx] = useState<number | null>(null);
   const [localCompanion, setLocalCompanion] = useState<CompanionTool | null>(null);
+  const [offlineSheetOpen, setOfflineSheetOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   const activeCompanion = companionTool !== undefined ? companionTool : localCompanion;
@@ -233,7 +235,8 @@ export function EditorShell({
                 {/* Real Cloud Sync State */}
                 <button
                   type="button"
-                  onClick={onToggleOffline}
+                  data-testid="open-offline-sheet"
+                  onClick={() => setOfflineSheetOpen(true)}
                   title={
                     syncStatus.offlineMode
                       ? t('offlineBanner')
@@ -357,7 +360,7 @@ export function EditorShell({
 
             <button
               type="button"
-              onClick={onToggleOffline}
+              onClick={() => setOfflineSheetOpen(true)}
               aria-label={syncStatus.offlineMode ? t('reconnectNow') : t('offline')}
               className="sm:hidden p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5]"
             >
@@ -451,6 +454,16 @@ export function EditorShell({
           accentColor={accent.primary}
         />
       </div>
+
+      <OfflineCacheSheet
+        open={offlineSheetOpen}
+        onClose={() => setOfflineSheetOpen(false)}
+        meta={meta}
+        syncStatus={syncStatus}
+        accent={accent.primary}
+        accentTint={accent.tint}
+        onToggleOffline={onToggleOffline}
+      />
     </div>
   );
 }

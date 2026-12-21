@@ -15,12 +15,14 @@ import {
   Users,
   FolderOpen,
   LayoutTemplate,
+  Smartphone,
   X,
 } from 'lucide-react';
 import type { DocKind, DocMeta, TemplateCategory, TemplateItem, UserProfile } from '../lib/types';
 import { WORKSPACE_TEMPLATES } from '../lib/templates';
 import { KindGlyph, WorkdeskMark, formatRelativeTime, kindLabel } from '../components/AppIcons';
 import { TemplateGalleryModal, TemplatePreview } from '../components/TemplateGalleryModal';
+import { AndroidAppsModal } from '../components/expressive/AndroidAppsModal';
 import { getInitials, getLocalUserProfile, saveLocalUserProfile, pickColor } from '../lib/userProfile';
 import { importDocFile, importSheetFile } from '../lib/export/exporters';
 import { LanguageSwitcher, useI18n } from '../lib/i18n';
@@ -43,6 +45,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const [galleryOpen, setGalleryOpen] = useState(false);
+  const [androidModalOpen, setAndroidModalOpen] = useState(false);
   const [galleryCategory, setGalleryCategory] = useState<TemplateCategory>('all');
   const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -433,9 +436,23 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
             })}
           </nav>
 
-          <div className="pt-3 border-t border-[#E1E3E1] px-3 text-xs text-[#5F6368]">
-            <div className="tabular-nums font-medium">{docs.filter((d) => !d.trashed).length} {t('activeFiles')}</div>
-            <div className="mt-0.5">{t('offlineReady')}</div>
+          <div className="space-y-2.5 pt-3 border-t border-[#E1E3E1]">
+            <button
+              type="button"
+              data-testid="open-android-apps"
+              onClick={() => setAndroidModalOpen(true)}
+              className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl bg-[#EDF2FA] hover:bg-[#DCE7F9] text-[#0B57D0] text-xs font-semibold transition-colors text-left cursor-pointer"
+            >
+              <Smartphone className="w-4 h-4 shrink-0" />
+              <div className="min-w-0">
+                <div className="truncate">Android Apps</div>
+                <div className="text-[10px] font-normal text-[#3C567E] truncate">Scripta · Rationes · Demonstratio</div>
+              </div>
+            </button>
+            <div className="px-3 text-xs text-[#5F6368]">
+              <div className="tabular-nums font-medium">{docs.filter((d) => !d.trashed).length} {t('activeFiles')}</div>
+              <div className="mt-0.5">{t('offlineReady')}</div>
+            </div>
           </div>
         </aside>
 
@@ -456,6 +473,14 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                 {key === 'all' ? t('navAll') : key === 'doc' ? t('navDocs') : key === 'sheet' ? t('navSheets') : key === 'slide' ? t('navSlides') : t('navStarred')}
               </button>
             ))}
+            <button
+              type="button"
+              onClick={() => setAndroidModalOpen(true)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-full whitespace-nowrap shrink-0 bg-[#EDF2FA] text-[#0B57D0]"
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              <span>Android</span>
+            </button>
           </div>
 
           <div className="max-w-6xl mx-auto px-4 sm:px-8 py-6 space-y-8">
@@ -789,6 +814,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         onClose={() => setGalleryOpen(false)}
         onSelect={createFromTemplate}
       />
+      <AndroidAppsModal open={androidModalOpen} onClose={() => setAndroidModalOpen(false)} />
     </div>
   );
 }

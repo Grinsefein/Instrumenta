@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useCallback, useMemo, type ReactNode } from 'react';
 import { Globe } from 'lucide-react';
+import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
 
 export type LocaleCode = 'de' | 'en' | 'es' | 'fr';
 
@@ -791,21 +792,19 @@ export function useI18n() {
 export function LanguageSwitcher({ compact = false }: { compact?: boolean }) {
   const { locale, setLocale, t } = useI18n();
   return (
-    <label className="inline-flex items-center gap-1 text-xs text-[#444746] bg-[#F0F4F9] hover:bg-[#E1E7F0] rounded-full px-2.5 py-1 transition-colors cursor-pointer shrink-0">
-      <Globe className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-      <span className="sr-only">{t('language')}</span>
-      <select
-        aria-label={t('language')}
-        value={locale}
-        onChange={(e) => setLocale(e.target.value as LocaleCode)}
-        className={`bg-transparent font-medium outline-none cursor-pointer ${compact ? 'text-[11px]' : 'text-xs'}`}
-      >
-        {LOCALE_OPTIONS.map((opt) => (
-          <option key={opt.code} value={opt.code}>
-            {compact ? opt.short : `${opt.short} · ${opt.label}`}
-          </option>
-        ))}
-      </select>
-    </label>
+    <ExpressiveSelect<LocaleCode>
+      value={locale}
+      onChange={setLocale}
+      label={t('language')}
+      ariaLabel={t('language')}
+      compact={compact}
+      placement="bottom-end"
+      leadingIcon={<Globe className="w-3.5 h-3.5 shrink-0 text-[#444746]" aria-hidden="true" />}
+      options={LOCALE_OPTIONS.map((opt) => ({
+        value: opt.code,
+        label: `${opt.short} · ${opt.label}`,
+        shortLabel: opt.short,
+      }))}
+    />
   );
 }

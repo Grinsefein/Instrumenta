@@ -38,6 +38,11 @@ import { ShareDialog } from '../components/ShareDialog';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
 import { useI18n } from '../lib/i18n';
+import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
+import { ExpressiveColorPicker } from '../components/expressive/ExpressiveColorPicker';
+import { ExpressiveSlider } from '../components/expressive/ExpressiveSlider';
+import { useSnackbar } from '../components/expressive/SnackbarProvider';
+import { MobileFloatingToolbar } from '../components/expressive/MobileFloatingToolbar';
 import {
   SLIDE_HEIGHT,
   SLIDE_THEMES,
@@ -415,6 +420,7 @@ function SlidesEditorInner({
   onToggleOffline,
 }: InnerProps) {
   const { t } = useI18n();
+  const { showSnackbar } = useSnackbar();
   const canEdit = role === 'owner' || role === 'editor';
   const ydoc = session.doc;
   const undoManagerRef = useRef<Y.UndoManager | null>(null);
@@ -680,7 +686,7 @@ function SlidesEditorInner({
     e.target.value = '';
     if (!file) return;
     if (file.size > 1.5 * 1024 * 1024) {
-      window.alert('Please choose an image smaller than 1.5 MB.');
+      showSnackbar({ message: 'Please choose an image smaller than 1.5 MB.', tone: 'error' });
       return;
     }
     const reader = new FileReader();
@@ -1440,16 +1446,20 @@ function SlidesEditorInner({
 
             {designTab === 'background' && (
               <div className="space-y-4 text-xs">
-                <label className="flex items-center justify-between">
-                  <span className="text-[#444746] font-medium">{t('slidesTabBackground')}</span>
-                  <input
-                    type="color"
+                <div className="space-y-1.5">
+                  <span className="block text-[#444746] font-medium">{t('slidesTabBackground')}</span>
+                  <ExpressiveColorPicker
+                    testId="slides-bg-color"
+                    variant="pill"
+                    label={t('slidesTabBackground')}
+                    ariaLabel={t('slidesTabBackground')}
                     disabled={!canEdit}
                     value={activeSlide.background ?? theme.background}
-                    onChange={(e) => updateSlideAt(activeSlideIdx, (s) => ({ ...s, background: e.target.value }))}
-                    className="w-9 h-7 rounded-md border border-[#E1E3E1] cursor-pointer"
+                    defaultHex={theme.background}
+                    accent="#C2591A"
+                    onChange={(hex) => updateSlideAt(activeSlideIdx, (s) => ({ ...s, background: hex }))}
                   />
-                </label>
+                </div>
                 <div className="grid grid-cols-6 gap-2">
                   {['#FFFFFF', '#F8FAFD', '#F6F2EC', '#EDF4EE', '#0F172A', '#1E293B'].map((hex) => (
                     <button
@@ -1478,39 +1488,41 @@ function SlidesEditorInner({
               <div className="space-y-4 text-xs">
                 <div>
                   <label className="block text-[#444746] font-medium mb-1.5">{t('slidesTabTransition')}</label>
-                  <select
-                    aria-label={t('slidesTabTransition')}
-                    data-testid="slide-transition-select"
+                  <ExpressiveSelect<SlideTransitionKind>
+                    testId="slide-transition-select"
+                    fullWidth
+                    label={t('slidesTabTransition')}
+                    ariaLabel={t('slidesTabTransition')}
+                    accent="#C2591A"
+                    accentTint="#FEEFC3"
                     disabled={!canEdit}
                     value={activeTransition.kind}
-                    onChange={(e) => setSlideTransition(e.target.value as SlideTransitionKind, activeTransition.durationMs)}
-                    className="w-full px-3 py-2 border border-[#D7DBE0] rounded-lg bg-white text-[#1F1F1F] outline-none focus:border-[#C2591A]"
-                  >
-                    <option value="none">{t('slidesTransitionNone')}</option>
-                    <option value="fade">{t('slidesTransitionFade')}</option>
-                    <option value="slide">{t('slidesTransitionSlide')}</option>
-                    <option value="flip">{t('slidesTransitionFlip')}</option>
-                    <option value="zoom">{t('slidesTransitionZoom')}</option>
-                    <option value="dissolve">{t('slidesTransitionDissolve')}</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="flex justify-between text-[#444746] font-medium mb-1.5">
-                    <span>{t('slidesSpeed')}</span>
-                    <span className="font-mono tabular-nums">{(activeTransition.durationMs / 1000).toFixed(1)}s</span>
-                  </label>
-                  <input
-                    type="range"
-                    min={200}
-                    max={1200}
-                    step={50}
-                    disabled={!canEdit}
-                    value={activeTransition.durationMs}
-                    onChange={(e) => setSlideTransition(activeTransition.kind, Number(e.target.value))}
-                    className="w-full accent-[#C2591A]"
+                    onChange={(val) => setSlideTransition(val, activeTransition.durationMs)}
+                    options={[
+                      { value: 'none', label: t('slidesTransitionNone') },
+                      { value: 'fade', label: t('slidesTransitionFade') },
+                      { value: 'slide', label: t('slidesTransitionSlide') },
+                      { value: 'flip', label: t('slidesTransitionFlip') },
+                      { value: 'zoom', label: t('slidesTransitionZoom') },
+                      { value: 'dissolve', label: t('slidesTransitionDissolve') },
+                    ]}
                   />
                 </div>
+
+                <ExpressiveSlider
+                  testId="slide-transition-speed"
+                  label={t('slidesSpeed')}
+                  min={200}
+                  max={1200}
+                  step={50}
+                  showStops
+                  disabled={!canEdit}
+                  value={activeTransition.durationMs}
+                  formatValue={(v) => `${(v / 1000).toFixed(1)}s`}
+                  accent="#C2591A"
+                  trackBg="#EFE4D7"
+                  onChange={(v) => setSlideTransition(activeTransition.kind, v)}
+                />
 
                 <button
                   type="button"
@@ -1544,23 +1556,37 @@ function SlidesEditorInner({
                     <>
                       <div>
                         <label className="block text-[#444746] mb-1">Shape</label>
-                        <select
+                        <ExpressiveSelect<ShapeVariant>
+                          fullWidth
+                          label="Shape variant"
+                          ariaLabel="Shape variant"
+                          accent="#C2591A"
+                          accentTint="#FEEFC3"
                           disabled={!canEdit}
                           value={selectedEl.shape ?? 'rect'}
-                          onChange={(e) => updateElement(selectedEl.id, { shape: e.target.value as ShapeVariant })}
-                          className="w-full px-2.5 py-1.5 border border-[#D7DBE0] rounded-lg bg-white"
-                        >
-                          <option value="rect">Rectangle</option>
-                          <option value="rounded">Rounded rectangle</option>
-                          <option value="ellipse">Ellipse</option>
-                          <option value="triangle">Triangle</option>
-                          <option value="diamond">Diamond</option>
-                        </select>
+                          onChange={(val) => updateElement(selectedEl.id, { shape: val })}
+                          options={[
+                            { value: 'rect', label: 'Rectangle' },
+                            { value: 'rounded', label: 'Rounded rectangle' },
+                            { value: 'ellipse', label: 'Ellipse' },
+                            { value: 'triangle', label: 'Triangle' },
+                            { value: 'diamond', label: 'Diamond' },
+                          ]}
+                        />
                       </div>
-                      <label className="flex items-center justify-between">
-                        <span className="text-[#444746]">Fill color</span>
-                        <input type="color" disabled={!canEdit} value={selectedEl.style.fill ?? '#E2E8F0'} onChange={(e) => updateElementStyle(selectedEl.id, { fill: e.target.value })} className="w-8 h-6 rounded border border-[#D7DBE0]" />
-                      </label>
+                      <div className="space-y-1">
+                        <span className="block text-[#444746]">Fill color</span>
+                        <ExpressiveColorPicker
+                          variant="pill"
+                          label="Fill color"
+                          ariaLabel="Fill color"
+                          disabled={!canEdit}
+                          value={selectedEl.style.fill ?? '#E2E8F0'}
+                          defaultHex="#E2E8F0"
+                          accent="#C2591A"
+                          onChange={(hex) => updateElementStyle(selectedEl.id, { fill: hex })}
+                        />
+                      </div>
                     </>
                   )}
 
@@ -1568,17 +1594,22 @@ function SlidesEditorInner({
                     <>
                       <div>
                         <label className="block text-[#444746] mb-1">Font</label>
-                        <select
+                        <ExpressiveSelect
+                          fullWidth
+                          label="Font"
+                          ariaLabel="Font"
+                          accent="#C2591A"
+                          accentTint="#FEEFC3"
                           disabled={!canEdit}
                           value={selectedEl.style.fontFamily ?? 'DM Sans'}
-                          onChange={(e) => updateElementStyle(selectedEl.id, { fontFamily: e.target.value })}
-                          className="w-full px-2.5 py-1.5 border border-[#D7DBE0] rounded-lg bg-white"
-                        >
-                          <option value="Plus Jakarta Sans">Plus Jakarta Sans</option>
-                          <option value="DM Sans">DM Sans</option>
-                          <option value="Lora">Lora</option>
-                          <option value="JetBrains Mono">JetBrains Mono</option>
-                        </select>
+                          onChange={(val) => updateElementStyle(selectedEl.id, { fontFamily: val })}
+                          options={[
+                            { value: 'Plus Jakarta Sans', label: 'Plus Jakarta Sans', stylePreview: { fontFamily: 'Plus Jakarta Sans' } },
+                            { value: 'DM Sans', label: 'DM Sans', stylePreview: { fontFamily: 'DM Sans' } },
+                            { value: 'Lora', label: 'Lora', stylePreview: { fontFamily: 'Lora' } },
+                            { value: 'JetBrains Mono', label: 'JetBrains Mono', stylePreview: { fontFamily: 'JetBrains Mono' } },
+                          ]}
+                        />
                       </div>
                       <div className="grid grid-cols-2 gap-2">
                         <div>
@@ -1590,13 +1621,22 @@ function SlidesEditorInner({
                             disabled={!canEdit}
                             value={selectedEl.style.fontSize ?? 20}
                             onChange={(e) => updateElementStyle(selectedEl.id, { fontSize: Number(e.target.value) })}
-                            className="w-full px-2 py-1.5 border border-[#D7DBE0] rounded-lg font-mono tabular-nums"
+                            className="w-full px-2.5 py-2 border border-[#DCE2EA] bg-[#F0F4F9] rounded-xl font-mono tabular-nums"
                           />
                         </div>
-                        <label className="block">
+                        <div>
                           <span className="block text-[#444746] mb-1">Color</span>
-                          <input type="color" disabled={!canEdit} value={selectedEl.style.color ?? '#0F172A'} onChange={(e) => updateElementStyle(selectedEl.id, { color: e.target.value })} className="w-full h-8 rounded-lg border border-[#D7DBE0]" />
-                        </label>
+                          <ExpressiveColorPicker
+                            variant="pill"
+                            label="Text color"
+                            ariaLabel="Text color"
+                            disabled={!canEdit}
+                            value={selectedEl.style.color ?? '#0F172A'}
+                            defaultHex="#0F172A"
+                            accent="#C2591A"
+                            onChange={(hex) => updateElementStyle(selectedEl.id, { color: hex })}
+                          />
+                        </div>
                       </div>
                       <div className="flex items-center gap-1">
                         <button type="button" disabled={!canEdit} onClick={() => updateElementStyle(selectedEl.id, { fontWeight: selectedEl.style.fontWeight === 'bold' ? 'normal' : 'bold' })} aria-label="Toggle bold" className={`p-1.5 rounded-md border border-[#D7DBE0] ${selectedEl.style.fontWeight === 'bold' ? 'bg-[#FEEFC3] text-[#8F3E0D]' : 'text-[#444746]'}`}><Bold className="w-3.5 h-3.5" /></button>
@@ -1608,39 +1648,31 @@ function SlidesEditorInner({
                     </>
                   )}
 
-                  <div>
-                    <label className="flex justify-between text-[#444746] mb-1">
-                      <span>Opacity</span>
-                      <span className="font-mono tabular-nums">{Math.round((selectedEl.style.opacity ?? 1) * 100)}%</span>
-                    </label>
-                    <input
-                      type="range"
-                      min={0.1}
-                      max={1}
-                      step={0.05}
-                      disabled={!canEdit}
-                      value={selectedEl.style.opacity ?? 1}
-                      onChange={(e) => updateElementStyle(selectedEl.id, { opacity: Number(e.target.value) })}
-                      className="w-full accent-[#C2591A]"
-                    />
-                  </div>
+                  <ExpressiveSlider
+                    label="Opacity"
+                    min={0.1}
+                    max={1}
+                    step={0.05}
+                    disabled={!canEdit}
+                    value={selectedEl.style.opacity ?? 1}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    accent="#C2591A"
+                    trackBg="#EFE4D7"
+                    onChange={(v) => updateElementStyle(selectedEl.id, { opacity: v })}
+                  />
 
-                  <div>
-                    <label className="flex justify-between text-[#444746] mb-1">
-                      <span>Rotation</span>
-                      <span className="font-mono tabular-nums">{selectedEl.rotation ?? 0}°</span>
-                    </label>
-                    <input
-                      type="range"
-                      min={-180}
-                      max={180}
-                      step={1}
-                      disabled={!canEdit}
-                      value={selectedEl.rotation ?? 0}
-                      onChange={(e) => updateElement(selectedEl.id, { rotation: Number(e.target.value) })}
-                      className="w-full accent-[#C2591A]"
-                    />
-                  </div>
+                  <ExpressiveSlider
+                    label="Rotation"
+                    min={-180}
+                    max={180}
+                    step={1}
+                    disabled={!canEdit}
+                    value={selectedEl.rotation ?? 0}
+                    formatValue={(v) => `${v}°`}
+                    accent="#C2591A"
+                    trackBg="#EFE4D7"
+                    onChange={(v) => updateElement(selectedEl.id, { rotation: v })}
+                  />
 
                   <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#E8EAED]">
                     <div>
@@ -1716,6 +1748,23 @@ function SlidesEditorInner({
           onSwitchPreviewRole={setRole}
         />
       )}
+
+      <MobileFloatingToolbar
+        accent="#C2591A"
+        accentTint="#FEEFC3"
+        actions={[
+          { id: 'text', label: 'Add text', icon: <Type className="w-4 h-4" />, disabled: !canEdit, onClick: () => addElement({ id: uid('el'), type: 'text', x: 120, y: 120, w: 360, h: 72, rotation: 0, z: 10, text: 'Tap to edit text', style: { fontSize: 24, color: theme.text, fontFamily: theme.bodyFont } }) },
+          { id: 'shape', label: 'Add shape', icon: <Square className="w-4 h-4" />, disabled: !canEdit, onClick: () => addElement({ id: uid('el'), type: 'shape', shape: 'rounded', x: 200, y: 140, w: 200, h: 120, rotation: 0, z: 8, style: { fill: theme.accent, opacity: 0.9 } }) },
+          { id: 'transition', label: t('slidesTabTransition'), icon: <Sparkles className="w-4 h-4" />, active: rightPanel === 'design' && designTab === 'transition', onClick: () => { setCompanionTool(null); setRightPanel('design'); setDesignTab('transition'); } },
+          { id: 'new-slide', label: t('slidesNewSlide'), icon: <Plus className="w-4 h-4" />, disabled: !canEdit, onClick: () => addSlide('title-body') },
+        ]}
+        primaryAction={{
+          id: 'present',
+          label: t('slidesPresent'),
+          icon: <Play className="w-5 h-5 fill-current" />,
+          onClick: () => onNavigate(`/present/${encodeURIComponent(docId)}`),
+        }}
+      />
     </EditorShell>
   );
 }

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { HomeHub } from './pages/HomeHub';
 import { I18nProvider } from './lib/i18n';
+import { SnackbarProvider } from './components/expressive/SnackbarProvider';
 
 const DocsEditor = lazy(() => import('./pages/DocsEditor'));
 const SheetsEditor = lazy(() => import('./pages/SheetsEditor'));
@@ -87,5 +88,9 @@ export default function App() {
     return <HomeHub initialSection={initialSection} onNavigate={navigate} />;
   };
 
-  return <I18nProvider>{renderRoute()}</I18nProvider>;
+  return (
+    <I18nProvider>
+      <SnackbarProvider>{renderRoute()}</SnackbarProvider>
+    </I18nProvider>
+  );
 }

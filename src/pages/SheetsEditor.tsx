@@ -43,6 +43,9 @@ import { ChartView } from '../components/ChartView';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
 import { useI18n } from '../lib/i18n';
+import { ExpressiveColorPicker } from '../components/expressive/ExpressiveColorPicker';
+import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
+import { MobileFloatingToolbar } from '../components/expressive/MobileFloatingToolbar';
 import {
   FormulaEngine,
   SUPPORTED_FUNCTIONS,
@@ -1343,22 +1346,26 @@ function SheetsEditorInner({
       <button type="button" onClick={() => applyStyleToSelection({ italic: !activeCellStyle.italic })} disabled={!canEdit} aria-label="Italic" className={`p-1.5 rounded-full disabled:opacity-35 ${activeCellStyle.italic ? 'bg-[#CEEAD6] text-[#0D5524]' : 'text-[#444746] hover:bg-[#DCE7DE]'}`}><Italic className="w-4 h-4" /></button>
       <button type="button" onClick={() => applyStyleToSelection({ underline: !activeCellStyle.underline })} disabled={!canEdit} aria-label="Underline" className={`p-1.5 rounded-full disabled:opacity-35 ${activeCellStyle.underline ? 'bg-[#CEEAD6] text-[#0D5524]' : 'text-[#444746] hover:bg-[#DCE7DE]'}`}><Underline className="w-4 h-4" /></button>
 
-      <input
-        type="color"
-        aria-label="Cell text color"
+      <ExpressiveColorPicker
+        testId="sheets-text-color"
+        ariaLabel="Cell text color"
+        label="Cell text color"
         disabled={!canEdit}
-        value={activeCellStyle.color ?? '#0f172a'}
-        onChange={(e) => applyStyleToSelection({ color: e.target.value })}
-        className="w-6 h-6 p-0.5 rounded-full border border-[#C5D1C8] cursor-pointer shrink-0 mx-0.5 bg-white"
+        value={activeCellStyle.color ?? '#0F172A'}
+        defaultHex="#0F172A"
+        accent="#137333"
+        onChange={(hex) => applyStyleToSelection({ color: hex })}
       />
-      <input
-        type="color"
-        aria-label="Cell fill color"
-        title="Fill color"
+      <ExpressiveColorPicker
+        testId="sheets-fill-color"
+        ariaLabel="Cell fill color"
+        label="Cell fill color"
         disabled={!canEdit}
-        value={activeCellStyle.bg ?? '#ffffff'}
-        onChange={(e) => applyStyleToSelection({ bg: e.target.value })}
-        className="w-6 h-6 p-0.5 rounded-full border border-[#C5D1C8] cursor-pointer shrink-0 mx-0.5 bg-white"
+        value={activeCellStyle.bg ?? '#FFFFFF'}
+        defaultHex="#FFFFFF"
+        accent="#137333"
+        triggerIcon={<Palette className="w-3.5 h-3.5 text-[#1F1F1F]" />}
+        onChange={(hex) => applyStyleToSelection({ bg: hex })}
       />
 
       <div className="w-px h-5 bg-[#C5D1C8] mx-1 shrink-0" />
@@ -2012,14 +2019,24 @@ function SheetsEditorInner({
                 <input id="chart-title" value={newChartTitle} onChange={(e) => setNewChartTitle(e.target.value)} className="w-full px-3 py-2 border border-slate-200 rounded-lg outline-none focus:border-emerald-500" />
               </div>
               <div>
-                <label htmlFor="chart-type" className="block text-xs font-medium text-slate-700 mb-1">Type</label>
-                <select id="chart-type" value={newChartType} onChange={(e) => setNewChartType(e.target.value as ChartType)} className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white outline-none focus:border-emerald-500">
-                  <option value="bar">Bar chart</option>
-                  <option value="line">Line chart</option>
-                  <option value="area">Area chart</option>
-                  <option value="pie">Pie chart</option>
-                  <option value="scatter">Scatter plot</option>
-                </select>
+                <label className="block text-xs font-medium text-[#444746] mb-1">Type</label>
+                <ExpressiveSelect<ChartType>
+                  testId="sheets-chart-type-select"
+                  fullWidth
+                  label="Chart type"
+                  ariaLabel="Chart type"
+                  accent="#137333"
+                  accentTint="#CEEAD6"
+                  value={newChartType}
+                  onChange={setNewChartType}
+                  options={[
+                    { value: 'bar', label: 'Bar chart', description: 'Compare values across categories' },
+                    { value: 'line', label: 'Line chart', description: 'Track trends over time' },
+                    { value: 'area', label: 'Area chart', description: 'Emphasize cumulative magnitude' },
+                    { value: 'pie', label: 'Pie chart', description: 'Show part-to-whole shares' },
+                    { value: 'scatter', label: 'Scatter plot', description: 'Inspect paired correlations' },
+                  ]}
+                />
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -2033,12 +2050,30 @@ function SheetsEditorInner({
               </div>
             </div>
             <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
-              <button type="button" onClick={() => setChartModalOpen(false)} className="px-3 py-1.5 text-sm text-slate-600 rounded-lg hover:bg-slate-200/60">Cancel</button>
-              <button type="submit" className="px-4 py-1.5 text-sm font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800">Insert chart</button>
+              <button type="button" onClick={() => setChartModalOpen(false)} className="px-4 py-2 text-sm text-[#444746] rounded-full hover:bg-slate-200/60">Cancel</button>
+              <button type="submit" className="px-5 py-2 text-sm font-medium bg-[#137333] text-white rounded-full hover:bg-[#0F5C29]">Insert chart</button>
             </div>
           </form>
         </div>
       )}
+
+      <MobileFloatingToolbar
+        accent="#137333"
+        accentTint="#CEEAD6"
+        actions={[
+          { id: 'currency', label: 'Currency', icon: <DollarSign className="w-4 h-4" />, disabled: !canEdit, onClick: () => applyStyleToSelection({ format: 'currency' }) },
+          { id: 'percent', label: 'Percent', icon: <Percent className="w-4 h-4" />, disabled: !canEdit, onClick: () => applyStyleToSelection({ format: 'percent' }) },
+          { id: 'bold', label: 'Bold', icon: <Bold className="w-4 h-4" />, active: Boolean(activeCellStyle.bold), disabled: !canEdit, onClick: () => applyStyleToSelection({ bold: !activeCellStyle.bold }) },
+          { id: 'charts', label: t('sheetsCharts'), icon: <BarChart3 className="w-4 h-4" />, active: rightPanel === 'charts', onClick: () => toggleRightPanel('charts') },
+        ]}
+        primaryAction={{
+          id: 'add-sheet',
+          label: 'Add sheet',
+          icon: <Plus className="w-5 h-5" />,
+          disabled: !canEdit,
+          onClick: addSheet,
+        }}
+      />
     </EditorShell>
   );
 }

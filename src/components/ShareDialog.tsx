@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { X, Link2, Check, Trash2, UserPlus } from 'lucide-react';
 import type { DocMeta, DocRole, PermissionEntry } from '../lib/types';
+import { ExpressiveSelect } from './expressive/ExpressiveSelect';
 
 interface ShareDialogProps {
   meta: DocMeta;
@@ -78,7 +79,7 @@ export function ShareDialog({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden"
+        className="w-full max-w-lg bg-[#FCFDFE] rounded-[28px] border border-[#E1E6EE] shadow-[0_16px_48px_rgba(15,23,42,0.18)] overflow-hidden animate-m3-pop"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
@@ -107,16 +108,17 @@ export function ShareDialog({
               className="flex-1 text-sm px-3 py-2 border border-slate-200 rounded-lg focus:border-blue-500 outline-none"
             />
             <div className="flex gap-2">
-              <select
+              <ExpressiveSelect<DocRole>
                 value={role}
-                onChange={(e) => setRole(e.target.value as DocRole)}
-                aria-label="Permission role"
-                className="text-sm px-2.5 py-2 border border-slate-200 rounded-lg bg-white focus:border-blue-500 outline-none"
-              >
-                <option value="editor">Editor</option>
-                <option value="commenter">Commenter</option>
-                <option value="viewer">Viewer</option>
-              </select>
+                onChange={setRole}
+                label="Permission role"
+                ariaLabel="Permission role"
+                options={[
+                  { value: 'editor', label: 'Editor', description: 'Can edit and share' },
+                  { value: 'commenter', label: 'Commenter', description: 'Can comment only' },
+                  { value: 'viewer', label: 'Viewer', description: 'Read-only access' },
+                ]}
+              />
               <button
                 type="submit"
                 disabled={saving || !email.trim()}
@@ -146,16 +148,19 @@ export function ShareDialog({
                     <div className="text-xs text-slate-500 truncate">{p.email}</div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
-                    <select
+                    <ExpressiveSelect<DocRole>
                       value={p.role}
-                      onChange={(e) => handleRoleChange(p.email, e.target.value as DocRole)}
-                      aria-label={`Role for ${p.email}`}
-                      className="text-xs px-2 py-1 border border-slate-200 rounded bg-white"
-                    >
-                      <option value="editor">Editor</option>
-                      <option value="commenter">Commenter</option>
-                      <option value="viewer">Viewer</option>
-                    </select>
+                      onChange={(nextRole) => handleRoleChange(p.email, nextRole)}
+                      label={`Role for ${p.name}`}
+                      ariaLabel={`Role for ${p.email}`}
+                      compact
+                      placement="bottom-end"
+                      options={[
+                        { value: 'editor', label: 'Editor', shortLabel: 'Editor' },
+                        { value: 'commenter', label: 'Commenter', shortLabel: 'Commenter' },
+                        { value: 'viewer', label: 'Viewer', shortLabel: 'Viewer' },
+                      ]}
+                    />
                     <button
                       type="button"
                       onClick={() => handleRemove(p.email)}

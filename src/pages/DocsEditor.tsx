@@ -58,6 +58,11 @@ import { DocsRuler, type DocsRulerState } from '../components/DocsRuler';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
 import { useI18n } from '../lib/i18n';
+import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
+import { ExpressiveColorPicker } from '../components/expressive/ExpressiveColorPicker';
+import { LinkInputDialog } from '../components/expressive/ExpressiveDialog';
+import { useSnackbar } from '../components/expressive/SnackbarProvider';
+import { MobileFloatingToolbar } from '../components/expressive/MobileFloatingToolbar';
 import { exportDocDocx, exportDocHtml, exportDocMarkdown, importDocFile } from '../lib/export/exporters';
 import { sanitizeUrl } from '../lib/security/sanitize';
 import type { WorkspaceSession } from '../lib/crdt/workspaceDoc';
@@ -175,6 +180,7 @@ function DocsEditorInner({
   onToggleOffline,
 }: InnerProps) {
   const { t, locale } = useI18n();
+  const { showSnackbar } = useSnackbar();
   const [rightPanel, setRightPanel] = useState<'none' | 'comments' | 'history'>('none');
   const [companionTool, setCompanionTool] = useState<CompanionTool | null>(null);
   const [showOutline, setShowOutline] = useState(true);
@@ -182,11 +188,14 @@ function DocsEditorInner({
   const [pagedMode, setPagedMode] = useState(true);
   const [suggestionMode, setSuggestionMode] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [findText, setFindText] = useState('');
   const [replaceText, setReplaceText] = useState('');
   const [wordCountOpen, setWordCountOpen] = useState(false);
   const [draftAnchor, setDraftAnchor] = useState('');
+  const [textColor, setTextColor] = useState('#1E293B');
+  const [fontFamily, setFontFamily] = useState('DM Sans');
   const [headings, setHeadings] = useState<{ level: number; text: string; pos: number }[]>([]);
   const [stats, setStats] = useState({ words: 0, chars: 0 });
   const [rulerState, setRulerState] = useState<DocsRulerState>({
@@ -382,11 +391,18 @@ function DocsEditorInner({
 
   const handleInsertLink = () => {
     if (!editor) return;
-    const url = window.prompt('Enter URL (https://...)');
-    if (!url) return;
+    setLinkDialogOpen(true);
+  };
+
+  const applyLinkUrl = (url: string) => {
+    if (!editor) return;
     const safe = sanitizeUrl(url);
-    if (safe === '#') return;
+    if (safe === '#') {
+      showSnackbar({ message: 'Please enter a valid https:// or http:// URL.', tone: 'error' });
+      return;
+    }
     editor.chain().focus().extendMarkRange('link').setLink({ href: safe }).run();
+    showSnackbar({ message: 'Link added.', tone: 'success' });
   };
 
   const handleInsertImageFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -394,7 +410,7 @@ function DocsEditorInner({
     e.target.value = '';
     if (!file || !editor) return;
     if (file.size > 1.5 * 1024 * 1024) {
-      window.alert('Please choose an image smaller than 1.5 MB.');
+      showSnackbar({ message: 'Please choose an image smaller than 1.5 MB.', tone: 'error' });
       return;
     }
     const reader = new FileReader();
@@ -571,10 +587,15 @@ function DocsEditorInner({
       {toolbarBtn(false, t('redo'), () => editor.chain().focus().redo().run(), <Redo2 className="w-4 h-4" />)}
       <div className="w-px h-5 bg-[#C4C7C5] mx-1.5 shrink-0" />
 
-      {/* Block style selector */}
-      <select
-        aria-label="Text style"
+      {/* Expressive block style selector */}
+      <ExpressiveSelect
+        testId="docs-style-select"
         disabled={!canEdit}
+        label="Text style"
+        ariaLabel="Text style"
+        accent="#0B57D0"
+        accentTint="#D3E3FD"
+        triggerClassName="bg-transparent hover:bg-[#DCE4F0] text-[#1F1F1F]"
         value={
           editor.isActive('heading', { level: 1 })
             ? 'h1'
@@ -584,33 +605,42 @@ function DocsEditorInner({
                 ? 'h3'
                 : 'p'
         }
-        onChange={(e) => {
-          const val = e.target.value;
+        onChange={(val) => {
           if (val === 'p') editor.chain().focus().setParagraph().run();
           else if (val === 'h1') editor.chain().focus().toggleHeading({ level: 1 }).run();
           else if (val === 'h2') editor.chain().focus().toggleHeading({ level: 2 }).run();
           else if (val === 'h3') editor.chain().focus().toggleHeading({ level: 3 }).run();
         }}
-        className="text-xs font-medium text-[#1F1F1F] px-2.5 py-1 rounded-full hover:bg-[#DCE4F0] bg-transparent outline-none cursor-pointer shrink-0"
-      >
-        <option value="p">{t('docsNormalText')}</option>
-        <option value="h1">{t('docsHeading1')}</option>
-        <option value="h2">{t('docsHeading2')}</option>
-        <option value="h3">{t('docsHeading3')}</option>
-      </select>
+        options={[
+          { value: 'p', label: t('docsNormalText') },
+          { value: 'h1', label: t('docsHeading1'), stylePreview: { fontWeight: 700, fontSize: '14px' } },
+          { value: 'h2', label: t('docsHeading2'), stylePreview: { fontWeight: 600, fontSize: '13px' } },
+          { value: 'h3', label: t('docsHeading3'), stylePreview: { fontWeight: 600, fontSize: '12px' } },
+        ]}
+      />
 
-      <select
-        aria-label="Font family"
-        disabled={!canEdit}
-        onChange={(e) => editor.chain().focus().setFontFamily(e.target.value).run()}
-        defaultValue="DM Sans"
-        className="hidden sm:block text-xs text-slate-700 px-2 py-1 rounded hover:bg-slate-100 bg-transparent outline-none cursor-pointer shrink-0"
-      >
-        <option value="DM Sans">DM Sans</option>
-        <option value="Plus Jakarta Sans">Plus Jakarta Sans</option>
-        <option value="Lora">Lora (Serif)</option>
-        <option value="JetBrains Mono">JetBrains Mono</option>
-      </select>
+      <div className="hidden sm:block shrink-0">
+        <ExpressiveSelect
+          testId="docs-font-select"
+          disabled={!canEdit}
+          label="Font family"
+          ariaLabel="Font family"
+          accent="#0B57D0"
+          accentTint="#D3E3FD"
+          triggerClassName="bg-transparent hover:bg-[#DCE4F0] text-[#444746]"
+          value={fontFamily}
+          onChange={(val) => {
+            setFontFamily(val);
+            editor.chain().focus().setFontFamily(val).run();
+          }}
+          options={[
+            { value: 'DM Sans', label: 'DM Sans', stylePreview: { fontFamily: 'DM Sans' } },
+            { value: 'Plus Jakarta Sans', label: 'Plus Jakarta Sans', stylePreview: { fontFamily: 'Plus Jakarta Sans' } },
+            { value: 'Lora', label: 'Lora (Serif)', stylePreview: { fontFamily: 'Lora' } },
+            { value: 'JetBrains Mono', label: 'JetBrains Mono', stylePreview: { fontFamily: 'JetBrains Mono' } },
+          ]}
+        />
+      </div>
 
       <div className="w-px h-5 bg-slate-200 mx-1 shrink-0" />
       {toolbarBtn(editor.isActive('bold'), 'Bold', () => editor.chain().focus().toggleBold().run(), <Bold className="w-4 h-4" />)}
@@ -622,13 +652,18 @@ function DocsEditorInner({
       {toolbarBtn(editor.isActive('subscript'), 'Subscript', () => editor.chain().focus().toggleSubscript().run(), <SubIcon className="w-4 h-4" />)}
       {toolbarBtn(editor.isActive('superscript'), 'Superscript', () => editor.chain().focus().toggleSuperscript().run(), <SupIcon className="w-4 h-4" />)}
 
-      <input
-        type="color"
-        aria-label="Text color"
+      <ExpressiveColorPicker
+        testId="docs-text-color"
+        ariaLabel="Text color"
+        label="Text color"
         disabled={!canEdit}
-        onChange={(e) => editor.chain().focus().setColor(e.target.value).run()}
-        defaultValue="#1e293b"
-        className="w-6 h-6 p-0.5 rounded border border-slate-200 cursor-pointer shrink-0 mx-0.5"
+        value={textColor}
+        defaultHex="#1E293B"
+        accent="#0B57D0"
+        onChange={(hex) => {
+          setTextColor(hex);
+          editor.chain().focus().setColor(hex).run();
+        }}
       />
 
       <div className="w-px h-5 bg-slate-200 mx-1 shrink-0" />
@@ -941,12 +976,39 @@ function DocsEditorInner({
               <div className="py-2 flex justify-between"><dt className="text-slate-500">Headings</dt><dd className="font-mono tabular-nums font-semibold">{headings.length}</dd></div>
             </dl>
             <div className="flex justify-end pt-1">
-              <button type="button" onClick={() => setWordCountOpen(false)} className="px-4 py-1.5 text-sm font-medium bg-slate-900 text-white rounded-lg">
+              <button type="button" onClick={() => setWordCountOpen(false)} className="px-4 py-1.5 text-sm font-medium bg-[#0B57D0] text-white rounded-full">
                 OK
               </button>
             </div>
           </div>
         </div>
+      )}
+
+      <LinkInputDialog
+        open={linkDialogOpen}
+        onClose={() => setLinkDialogOpen(false)}
+        onSubmit={applyLinkUrl}
+        accent="#0B57D0"
+      />
+
+      {editor && (
+        <MobileFloatingToolbar
+          accent="#0B57D0"
+          accentTint="#D3E3FD"
+          actions={[
+            { id: 'bold', label: 'Bold', icon: <Bold className="w-4 h-4" />, active: editor.isActive('bold'), disabled: !canEdit, onClick: () => editor.chain().focus().toggleBold().run() },
+            { id: 'italic', label: 'Italic', icon: <Italic className="w-4 h-4" />, active: editor.isActive('italic'), disabled: !canEdit, onClick: () => editor.chain().focus().toggleItalic().run() },
+            { id: 'underline', label: 'Underline', icon: <UnderlineIcon className="w-4 h-4" />, active: editor.isActive('underline'), disabled: !canEdit, onClick: () => editor.chain().focus().toggleUnderline().run() },
+            { id: 'list', label: 'Bullet list', icon: <List className="w-4 h-4" />, active: editor.isActive('bulletList'), disabled: !canEdit, onClick: () => editor.chain().focus().toggleBulletList().run() },
+            { id: 'link', label: 'Insert link', icon: <Link2 className="w-4 h-4" />, disabled: !canEdit, onClick: handleInsertLink },
+          ]}
+          primaryAction={{
+            id: 'comment',
+            label: t('addComment'),
+            icon: <MessageSquarePlus className="w-5 h-5" />,
+            onClick: handleOpenComments,
+          }}
+        />
       )}
     </EditorShell>
   );
