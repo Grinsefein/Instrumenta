@@ -1,0 +1,348 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Lora", ui-serif, Georgia, serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html, body, #root {
+    height: 100%;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #f6f8fa;
+    color: #0f172a;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-display);
+  }
+}
+
+/* TipTap / ProseMirror rich document styles */
+.workdesk-doc .ProseMirror {
+  outline: none;
+  min-height: 760px;
+  font-size: 15px;
+  line-height: 1.65;
+  color: #1e293b;
+}
+
+.workdesk-doc .ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: #94a3b8;
+  pointer-events: none;
+  height: 0;
+}
+
+.workdesk-doc .ProseMirror h1 {
+  font-family: var(--font-display);
+  font-size: 2rem;
+  line-height: 1.2;
+  font-weight: 700;
+  color: #0f172a;
+  margin-top: 1.4em;
+  margin-bottom: 0.5em;
+  letter-spacing: -0.02em;
+}
+
+.workdesk-doc .ProseMirror h2 {
+  font-family: var(--font-display);
+  font-size: 1.45rem;
+  line-height: 1.3;
+  font-weight: 600;
+  color: #0f172a;
+  margin-top: 1.35em;
+  margin-bottom: 0.45em;
+  letter-spacing: -0.015em;
+}
+
+.workdesk-doc .ProseMirror h3 {
+  font-family: var(--font-display);
+  font-size: 1.15rem;
+  line-height: 1.35;
+  font-weight: 600;
+  color: #1e293b;
+  margin-top: 1.15em;
+  margin-bottom: 0.35em;
+}
+
+.workdesk-doc .ProseMirror h4 {
+  font-family: var(--font-display);
+  font-size: 1rem;
+  font-weight: 600;
+  color: #334155;
+  margin-top: 1em;
+  margin-bottom: 0.25em;
+}
+
+.workdesk-doc .ProseMirror p {
+  margin-top: 0.5em;
+  margin-bottom: 0.7em;
+}
+
+.workdesk-doc .ProseMirror ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+  margin: 0.5em 0;
+}
+
+.workdesk-doc .ProseMirror ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+  margin: 0.5em 0;
+}
+
+.workdesk-doc .ProseMirror ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0;
+}
+
+.workdesk-doc .ProseMirror ul[data-type="taskList"] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0.3rem 0;
+}
+
+.workdesk-doc .ProseMirror ul[data-type="taskList"] li > label {
+  margin-top: 0.25rem;
+  user-select: none;
+}
+
+.workdesk-doc .ProseMirror ul[data-type="taskList"] li > div {
+  flex: 1 1 auto;
+}
+
+.workdesk-doc .ProseMirror blockquote {
+  border-left: 2px solid #cbd5e1;
+  padding-left: 1rem;
+  margin: 1rem 0;
+  color: #475569;
+  font-style: italic;
+}
+
+.workdesk-doc .ProseMirror pre {
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 0.85rem 1rem;
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  overflow-x: auto;
+  margin: 1rem 0;
+}
+
+.workdesk-doc .ProseMirror code {
+  background: #f1f5f9;
+  border-radius: 4px;
+  padding: 0.1rem 0.35rem;
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  color: #0f172a;
+}
+
+.workdesk-doc .ProseMirror pre code {
+  background: transparent;
+  padding: 0;
+}
+
+.workdesk-doc .ProseMirror a {
+  color: #1a73e8;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.workdesk-doc .ProseMirror hr {
+  border: none;
+  border-top: 1px solid #e2e8f0;
+  margin: 1.5rem 0;
+}
+
+.workdesk-doc .ProseMirror img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+  margin: 1rem 0;
+}
+
+.workdesk-doc .ProseMirror table {
+  border-collapse: collapse;
+  table-layout: fixed;
+  width: 100%;
+  margin: 1rem 0;
+  overflow: hidden;
+}
+
+.workdesk-doc .ProseMirror td,
+.workdesk-doc .ProseMirror th {
+  min-width: 1em;
+  border: 1px solid #cbd5e1;
+  padding: 0.45rem 0.65rem;
+  vertical-align: top;
+  box-sizing: border-box;
+  position: relative;
+}
+
+.workdesk-doc .ProseMirror th {
+  background-color: #f8fafc;
+  font-weight: 600;
+  text-align: left;
+}
+
+.workdesk-doc .ProseMirror .selectedCell::after {
+  z-index: 2;
+  position: absolute;
+  content: "";
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  background: rgba(26, 115, 232, 0.12);
+  pointer-events: none;
+}
+
+/* Yjs collaboration cursor styling */
+.collaboration-cursor__caret {
+  border-left: 2px solid #0d0d0d;
+  border-right: 1px solid transparent;
+  margin-left: -1px;
+  margin-right: -1px;
+  pointer-events: none;
+  position: relative;
+  word-break: normal;
+}
+
+.collaboration-cursor__label {
+  border-radius: 3px 3px 3px 0;
+  color: #fff;
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 600;
+  left: -1px;
+  line-height: 1;
+  padding: 2px 5px;
+  position: absolute;
+  top: -1.4em;
+  user-select: none;
+  white-space: nowrap;
+  z-index: 10;
+}
+
+/* Smart suggestion marks */
+.suggestion-insert {
+  background-color: #dcfce7;
+  color: #166534;
+  text-decoration: underline;
+  text-decoration-color: #16a34a;
+  padding: 0 2px;
+  border-radius: 2px;
+}
+
+.suggestion-delete {
+  background-color: #fee2e2;
+  color: #991b1b;
+  text-decoration: line-through;
+  text-decoration-color: #dc2626;
+  padding: 0 2px;
+  border-radius: 2px;
+}
+
+/* Smart chip tokens */
+.workdesk-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  background-color: #eef2ff;
+  color: #1e40af;
+  padding: 0.05rem 0.45rem;
+  border-radius: 4px;
+  font-size: 0.92em;
+  font-weight: 500;
+}
+
+/* Subtle custom scrollbars for spreadsheet and slide sorter */
+.thin-scrollbar::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.thin-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.thin-scrollbar::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+.thin-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Print stylesheet for PDF export */
+@media print {
+  body {
+    background: #ffffff !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only-page {
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    max-width: none !important;
+    width: 100% !important;
+  }
+  .print-slide-page {
+    page-break-after: always;
+    break-after: page;
+    width: 100vw !important;
+    height: 56.25vw !important;
+    max-height: 100vh !important;
+  }
+}
+
+/* Slide transition preview animations */
+@keyframes wd-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes wd-slide-in {
+  from { opacity: 0.25; transform: translateX(48px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes wd-flip-in {
+  from { opacity: 0.2; transform: perspective(900px) rotateY(-55deg); }
+  to { opacity: 1; transform: perspective(900px) rotateY(0deg); }
+}
+@keyframes wd-zoom-in {
+  from { opacity: 0.2; transform: scale(0.84); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes wd-dissolve-in {
+  from { opacity: 0; filter: blur(6px); }
+  to { opacity: 1; filter: blur(0); }
+}
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(-2px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.wd-tr-fade { animation: wd-fade-in var(--wd-tr-dur, 450ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
+.wd-tr-slide { animation: wd-slide-in var(--wd-tr-dur, 450ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
+.wd-tr-flip { animation: wd-flip-in var(--wd-tr-dur, 550ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
+.wd-tr-zoom { animation: wd-zoom-in var(--wd-tr-dur, 450ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
+.wd-tr-dissolve { animation: wd-dissolve-in var(--wd-tr-dur, 500ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

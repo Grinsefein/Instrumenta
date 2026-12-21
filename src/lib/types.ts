@@ -1,0 +1,231 @@
+export type DocKind = 'doc' | 'sheet' | 'slide';
+
+export type DocRole = 'owner' | 'editor' | 'commenter' | 'viewer';
+
+export interface PermissionEntry {
+  email: string;
+  name: string;
+  role: DocRole;
+  addedAt: number;
+}
+
+export interface DocMeta {
+  id: string;
+  kind: DocKind;
+  title: string;
+  ownerEmail: string;
+  ownerName: string;
+  starred: boolean;
+  trashed: boolean;
+  sharedWith: PermissionEntry[];
+  createdAt: number;
+  updatedAt: number;
+  latestSnapshotId: number | null;
+  updateCount: number;
+  schemaVersion: number;
+  templateId?: string;
+}
+
+export interface DocSnapshot {
+  id: number;
+  docId: string;
+  upToUpdateId: number;
+  ts: number;
+  name: string | null;
+  createdBy: string;
+  sizeBytes: number;
+  summary?: string;
+}
+
+export interface CommentReply {
+  id: string;
+  threadId: string;
+  authorName: string;
+  authorEmail: string;
+  authorColor: string;
+  body: string;
+  ts: number;
+}
+
+export interface CommentThread {
+  id: string;
+  docId: string;
+  anchorText: string;
+  anchorRef?: string; // e.g. cell "B4", slide id, or doc quote
+  status: 'open' | 'resolved';
+  createdBy: string;
+  createdByEmail: string;
+  createdByColor: string;
+  ts: number;
+  comments: CommentReply[];
+}
+
+export interface UserProfile {
+  id: string;
+  name: string;
+  email: string;
+  color: string;
+}
+
+export interface AwarenessUser {
+  clientId: number;
+  user: UserProfile;
+  cursor?: unknown;
+  selection?: {
+    cell?: string;
+    sheetId?: string;
+    slideId?: string;
+  };
+}
+
+// --- Sheets Model ---
+export type CellAlign = 'left' | 'center' | 'right';
+export type NumberFormatKind = 'general' | 'number' | 'currency' | 'percent' | 'integer' | 'date';
+
+export interface CellStyle {
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  color?: string;
+  bg?: string;
+  align?: CellAlign;
+  format?: NumberFormatKind;
+  fontSize?: number;
+  border?: boolean;
+  wrap?: boolean;
+  validation?: string[]; // dropdown options
+}
+
+export interface CellData {
+  value: string; // raw literal or formula string starting with "="
+  style?: CellStyle;
+}
+
+export interface ConditionalRule {
+  id: string;
+  range: string;
+  operator: 'gt' | 'lt' | 'eq' | 'contains';
+  value: string;
+  bg: string;
+  color: string;
+}
+
+export type ChartType = 'bar' | 'line' | 'area' | 'pie' | 'scatter';
+
+export interface SheetChart {
+  id: string;
+  title: string;
+  type: ChartType;
+  sheetId: string;
+  labelRange: string; // e.g. A2:A7
+  valueRange: string; // e.g. B2:B7
+  color: string;
+}
+
+export interface SheetMeta {
+  id: string;
+  name: string;
+  color?: string;
+  rowCount: number;
+  colCount: number;
+  frozenRows: number;
+  frozenCols: number;
+  colWidths: Record<number, number>;
+  rowHeights: Record<number, number>;
+  filterEnabled?: boolean;
+  conditionalRules?: ConditionalRule[];
+  hidden?: boolean;
+}
+
+// --- Slides Model ---
+export type SlideElementType = 'text' | 'shape' | 'image' | 'line' | 'table';
+export type ShapeVariant = 'rect' | 'rounded' | 'ellipse' | 'triangle' | 'arrow' | 'diamond';
+export type SlideLayoutKind = 'title' | 'title-body' | 'two-col' | 'section' | 'blank';
+export type SlideTransitionKind = 'none' | 'fade' | 'slide' | 'flip' | 'zoom' | 'dissolve';
+
+export interface SlideTransition {
+  kind: SlideTransitionKind;
+  durationMs: number;
+}
+
+export interface SlideElementStyle {
+  fill?: string;
+  stroke?: string;
+  strokeWidth?: number;
+  opacity?: number;
+  radius?: number;
+  shadow?: boolean;
+  color?: string;
+  fontFamily?: string;
+  fontSize?: number;
+  fontWeight?: 'normal' | 'semibold' | 'bold';
+  fontStyle?: 'normal' | 'italic';
+  textAlign?: 'left' | 'center' | 'right';
+  lineHeight?: number;
+  padding?: number;
+}
+
+export interface SlideElement {
+  id: string;
+  type: SlideElementType;
+  x: number; // 0..960
+  y: number; // 0..540
+  w: number;
+  h: number;
+  rotation: number;
+  z: number;
+  text?: string;
+  shape?: ShapeVariant;
+  src?: string;
+  tableData?: string[][];
+  style: SlideElementStyle;
+}
+
+export interface SlidePage {
+  id: string;
+  background?: string;
+  notes: string;
+  elements: SlideElement[];
+  skipped?: boolean;
+  transition?: SlideTransition;
+}
+
+export interface SlideTheme {
+  id: string;
+  name: string;
+  background: string;
+  surface: string;
+  primary: string;
+  secondary: string;
+  accent: string;
+  text: string;
+  muted: string;
+  headingFont: string;
+  bodyFont: string;
+}
+
+export interface SyncStatus {
+  connected: boolean;
+  synced: boolean;
+  offlineMode: boolean;
+  reconnecting: boolean;
+  lastSavedAt: number | null;
+  error: string | null;
+}
+
+export type TemplateCategory = 'all' | 'resume' | 'finance' | 'deck' | 'planning' | 'blank';
+
+export interface TemplateItem {
+  id: string;
+  kind: DocKind;
+  name: string;
+  subtitle: string;
+  description: string;
+  category: Exclude<TemplateCategory, 'all'>;
+  accent: string;
+  metaSummary: string;
+  highlights: string[];
+  previewVariant: 'blank' | 'resume' | 'resume-modern' | 'brief' | 'notes' | 'spec' | 'budget' | 'pnl' | 'personal' | 'pipeline' | 'schedule' | 'series-a' | 'overview' | 'review' | 'proposal';
+  featured?: boolean;
+}

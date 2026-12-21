@@ -1,0 +1,6 @@
+{
+  "name": "Workdesk",
+  "description": "Collaborative Docs, Sheets, and Slides workspace with real-time CRDT sync, offline IndexedDB persistence, version history, comments, and multi-format export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

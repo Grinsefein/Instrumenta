@@ -1,0 +1,91 @@
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { HomeHub } from './pages/HomeHub';
+import { I18nProvider } from './lib/i18n';
+
+const DocsEditor = lazy(() => import('./pages/DocsEditor'));
+const SheetsEditor = lazy(() => import('./pages/SheetsEditor'));
+const SlidesEditor = lazy(() => import('./pages/SlidesEditor'));
+const PresentMode = lazy(() => import('./pages/PresentMode'));
+
+function EditorFallback() {
+  return (
+    <div className="h-screen bg-[#F6F8FA] flex flex-col">
+      <div className="h-20 bg-white border-b border-slate-200 animate-pulse" />
+      <div className="flex-1 flex items-center justify-center">
+        <div className="text-sm text-slate-400">Loading editor…</div>
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  const [pathname, setPathname] = useState<string>(() => window.location.pathname || '/');
+
+  useEffect(() => {
+    const onPop = () => setPathname(window.location.pathname || '/');
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  const navigate = useCallback((nextPath: string) => {
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    setPathname(nextPath);
+  }, []);
+
+  const renderRoute = () => {
+    // Match routes cleanly
+    const presentPresenterMatch = /^\/present\/([^/]+)\/presenter$/.exec(pathname);
+    if (presentPresenterMatch) {
+      return (
+        <Suspense fallback={<EditorFallback />}>
+          <PresentMode docId={decodeURIComponent(presentPresenterMatch[1])} presenterView onNavigate={navigate} />
+        </Suspense>
+      );
+    }
+
+    const presentMatch = /^\/present\/([^/]+)$/.exec(pathname);
+    if (presentMatch) {
+      return (
+        <Suspense fallback={<EditorFallback />}>
+          <PresentMode docId={decodeURIComponent(presentMatch[1])} onNavigate={navigate} />
+        </Suspense>
+      );
+    }
+
+    const docMatch = /^\/docs\/([^/]+)$/.exec(pathname);
+    if (docMatch) {
+      return (
+        <Suspense fallback={<EditorFallback />}>
+          <DocsEditor docId={decodeURIComponent(docMatch[1])} onNavigate={navigate} />
+        </Suspense>
+      );
+    }
+
+    const sheetMatch = /^\/sheets\/([^/]+)$/.exec(pathname);
+    if (sheetMatch) {
+      return (
+        <Suspense fallback={<EditorFallback />}>
+          <SheetsEditor docId={decodeURIComponent(sheetMatch[1])} onNavigate={navigate} />
+        </Suspense>
+      );
+    }
+
+    const slideMatch = /^\/slides\/([^/]+)$/.exec(pathname);
+    if (slideMatch) {
+      return (
+        <Suspense fallback={<EditorFallback />}>
+          <SlidesEditor docId={decodeURIComponent(slideMatch[1])} onNavigate={navigate} />
+        </Suspense>
+      );
+    }
+
+    const initialSection =
+      pathname === '/docs' ? 'doc' : pathname === '/sheets' ? 'sheet' : pathname === '/slides' ? 'slide' : 'all';
+
+    return <HomeHub initialSection={initialSection} onNavigate={navigate} />;
+  };
+
+  return <I18nProvider>{renderRoute()}</I18nProvider>;
+}
