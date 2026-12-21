@@ -65,6 +65,18 @@ export const WORKSPACE_TEMPLATES: TemplateItem[] = [
     highlights: ['Clean summary & portfolio links', 'Selected project impact highlights', 'Tools, methods & speaking ledger'],
     previewVariant: 'resume-modern',
   },
+  {
+    id: 'doc-cover-letter',
+    kind: 'doc',
+    name: 'Executive Cover Letter',
+    subtitle: 'Matched application letter',
+    description: 'A crisp one-page cover letter paired visually with the Executive Resume, structured around a clear hook, measurable wins, and confident closing call to action.',
+    category: 'resume',
+    accent: '#0B57D0',
+    metaSummary: '1 page · Export PDF, .docx',
+    highlights: ['Clean recipient & date header', 'Role-fit narrative with quantified proof', 'Editable signature block'],
+    previewVariant: 'cover-letter',
+  },
 
   // Financial Budgets (Sheets)
   {
@@ -154,6 +166,18 @@ export const WORKSPACE_TEMPLATES: TemplateItem[] = [
     metaSummary: '2+ slides · Slate Studio theme',
     highlights: ['High-contrast executive title cover', 'Two-column comparison breakdown', 'Easy to duplicate and expand'],
     previewVariant: 'review',
+  },
+  {
+    id: 'slide-roadmap',
+    kind: 'slide',
+    name: 'Product Launch Roadmap',
+    subtitle: '4-slide release timeline',
+    description: 'Share quarterly launch phases, engineering milestones, go-to-market ownership, and launch readiness metrics in one clean visual narrative.',
+    category: 'planning',
+    accent: '#C2591A',
+    metaSummary: '4 slides · Product imagery · Notes',
+    highlights: ['Visual Q1–Q4 timeline slide', 'Cross-functional launch owners grid', 'Ready-to-present launch criteria'],
+    previewVariant: 'roadmap',
   },
 
   // Planning & Ops
@@ -284,6 +308,15 @@ export const DOC_TEMPLATE_HTML: Record<string, string> = {
 </ul>
 <h2>Capabilities &amp; Education</h2>
 <p><strong>Tools:</strong> Figma, Prototyping, HTML/CSS, Design Tokens, User Research<br/><strong>Education:</strong> B.F.A. Interaction Design — Rhode Island School of Design</p>`,
+  'doc-cover-letter': `<h1>Paul Rheinert</h1>
+<p>San Francisco, CA &nbsp;·&nbsp; paul@workdesk.app &nbsp;·&nbsp; December 21, 2026</p>
+<hr/>
+<p><strong>Hiring Committee</strong><br/>Meridian Workspace<br/>San Francisco, CA</p>
+<p>Dear Hiring Committee,</p>
+<p>I am excited to apply for the Principal Platform Engineer role at Meridian Workspace. Over the past ten years, I have built real-time collaborative editors, offline-first sync protocols, and high-trust enterprise storage systems used by hundreds of thousands of daily collaborators.</p>
+<p>At my previous organization, I led the migration of our document, spreadsheet, and presentation tools onto a shared CRDT core—cutting median open latency by 62% and lifting offline edit reliability to 99.98%. Just as importantly, I partnered closely with product design and security engineering to ship accessible, keyboard-first workflows with end-to-end export safety.</p>
+<p>I admire Meridian’s focus on local-first craft and would welcome the chance to discuss how my background can accelerate your 2027 platform roadmap.</p>
+<p>Warm regards,<br/><strong>Paul Rheinert</strong></p>`,
   'doc-brief': `<img src="/src/assets/images/doc_banner_workspace_1797803909500.jpg" alt="Minimalist desk notebook" />
 <h1>Q4 Platform Architecture Brief</h1>
 <p><strong>Owner:</strong> Paul Rheinert &nbsp;·&nbsp; <strong>Status:</strong> In review &nbsp;·&nbsp; <strong>Target:</strong> December 2026</p>

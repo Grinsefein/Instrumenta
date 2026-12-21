@@ -54,6 +54,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [androidModalOpen, setAndroidModalOpen] = useState(false);
   const [galleryCategory, setGalleryCategory] = useState<TemplateCategory>('all');
+  const [galleryKind, setGalleryKind] = useState<'all' | DocKind>('all');
   const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
@@ -126,28 +127,25 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     ].filter(Boolean);
   }, [filter]);
 
-  const openTemplateGallery = (cat?: TemplateCategory) => {
+  const openTemplateGallery = (cat?: TemplateCategory, kindOverride?: 'all' | DocKind) => {
     setCreateMenuOpen(false);
-    const resolved: TemplateCategory =
-      cat ??
-      (filter === 'doc'
-        ? 'resume'
-        : filter === 'sheet'
-          ? 'finance'
-          : filter === 'slide'
-            ? 'deck'
-            : 'all');
-    setGalleryCategory(resolved);
+    const resolvedKind: 'all' | DocKind =
+      kindOverride ??
+      (filter === 'doc' || filter === 'sheet' || filter === 'slide' ? filter : 'all');
+    const resolvedCat: TemplateCategory = cat ?? 'all';
+    setGalleryKind(resolvedKind);
+    setGalleryCategory(resolvedCat);
     setGalleryOpen(true);
   };
 
-  const createFromTemplate = async (template: TemplateItem) => {
+  const createFromTemplate = async (template: TemplateItem, customTitle?: string) => {
     setCreateMenuOpen(false);
     setCreatingTemplateId(template.id);
     try {
-      const title = template.name.startsWith('Blank')
+      const fallbackTitle = template.name.startsWith('Blank')
         ? `Untitled ${template.kind === 'doc' ? 'document' : template.kind === 'sheet' ? 'spreadsheet' : 'presentation'}`
         : template.name;
+      const title = customTitle?.trim() || fallbackTitle;
       const res = await apiFetch('/api/docs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -163,7 +161,11 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         const data = (await res.json()) as { doc: DocMeta };
         setGalleryOpen(false);
         onNavigate(`/${data.doc.kind}s/${data.doc.id}`);
+      } else {
+        showSnackbar({ message: 'Could not create file from template.', tone: 'error' });
       }
+    } catch {
+      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
     } finally {
       setCreatingTemplateId(null);
     }
@@ -432,7 +434,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                 <button
                   type="button"
                   role="menuitem"
-                  onClick={() => openTemplateGallery('all')}
+                  onClick={() => openTemplateGallery('all', 'all')}
                   className="w-full flex items-center gap-2.5 px-3.5 py-2 text-sm text-[#1F1F1F] hover:bg-[#EDF2FA]"
                 >
                   <LayoutTemplate className="w-4 h-4 text-[#444746] ml-0.5 mr-0.5 shrink-0" />
@@ -522,8 +524,9 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                   <h2 className="font-display text-sm font-semibold text-[#444746]">{t('startNewFile')}</h2>
                   <button
                     type="button"
+                    data-testid="open-template-gallery"
                     onClick={() => openTemplateGallery()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1F1F1F] bg-white border border-[#D7DBE0] hover:bg-[#EDF2FA] rounded-full transition-colors whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-[#1F1F1F] bg-white border border-[#D7DBE0] hover:bg-[#EDF2FA] rounded-full transition-colors whitespace-nowrap cursor-pointer"
                   >
                     <LayoutTemplate className="w-3.5 h-3.5" />
                     <span>{t('templateGallery')}</span>
@@ -593,7 +596,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                   </button>
                 </div>
               ) : visibleDocs.length === 0 ? (
-                <div className="bg-white border border-[#E1E3E1] rounded-2xl p-10 text-center space-y-2">
+                <div className="bg-white border border-[#E1E3E1] rounded-2xl p-10 text-center space-y-3">
                   <p className="text-sm font-medium text-[#1F1F1F]">
                     {search.trim() ? t('noFilesMatch') : t('noFilesYet')}
                   </p>
@@ -602,6 +605,16 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                       ? t('emptyTrashHint')
                       : t('emptyCreateHint')}
                   </p>
+                  {filter !== 'trash' && (
+                    <button
+                      type="button"
+                      onClick={() => openTemplateGallery('all')}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0B57D0] hover:bg-[#0842A0] rounded-full transition-colors cursor-pointer"
+                    >
+                      <LayoutTemplate className="w-3.5 h-3.5" />
+                      <span>{t('templateGallery')}</span>
+                    </button>
+                  )}
                 </div>
               ) : viewMode === 'grid' ? (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
@@ -903,6 +916,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
       <TemplateGalleryModal
         isOpen={galleryOpen}
         initialCategory={galleryCategory}
+        initialKind={galleryKind}
         busyId={creatingTemplateId}
         onClose={() => setGalleryOpen(false)}
         onSelect={createFromTemplate}

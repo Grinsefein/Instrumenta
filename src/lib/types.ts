@@ -226,6 +226,6 @@ export interface TemplateItem {
   accent: string;
   metaSummary: string;
   highlights: string[];
-  previewVariant: 'blank' | 'resume' | 'resume-modern' | 'brief' | 'notes' | 'spec' | 'budget' | 'pnl' | 'personal' | 'pipeline' | 'schedule' | 'series-a' | 'overview' | 'review' | 'proposal';
+  previewVariant: 'blank' | 'resume' | 'resume-modern' | 'cover-letter' | 'brief' | 'notes' | 'spec' | 'budget' | 'pnl' | 'personal' | 'pipeline' | 'schedule' | 'series-a' | 'overview' | 'review' | 'proposal' | 'roadmap';
   featured?: boolean;
 }
