@@ -48,8 +48,6 @@ import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
 import { MobileFloatingToolbar } from '../components/expressive/MobileFloatingToolbar';
 import {
   FormulaEngine,
-  SUPPORTED_FUNCTIONS,
-  FUNCTION_HINTS,
   addressFromRowCol,
   cellKey,
   colToLetter,
@@ -60,6 +58,12 @@ import {
   shiftFormulaRefs,
   toNumber,
 } from '../lib/sheets/formulaEngine';
+import {
+  applyFunctionCompletion,
+  getActiveFunctionCall,
+  getFormulaAutocomplete,
+} from '../lib/sheets/formulaAssist';
+import { FormulaAutocompletePopup, FormulaHelperTooltip } from '../components/sheets/FormulaAssistPopup';
 import { extractFormulaReferences, generateAutoFillValues } from '../lib/sheets/formulaRefs';
 import { parseTsv, serializeTsv } from '../lib/sheets/csv';
 import { exportSheetCsv, exportSheetXlsx, extractChartSeries, importSheetFile } from '../lib/export/exporters';
@@ -207,7 +211,12 @@ function SheetsEditorInner({
   const [isSelecting, setIsSelecting] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draftValue, setDraftValue] = useState('');
-  const [formulaAutocomplete, setFormulaAutocomplete] = useState<string[]>([]);
+  const [formulaCaret, setFormulaCaret] = useState(0);
+  const [acActiveIndex, setAcActiveIndex] = useState(0);
+  const [acDismissed, setAcDismissed] = useState(false);
+  const [helperCollapsed, setHelperCollapsed] = useState(false);
+  const [helperDismissed, setHelperDismissed] = useState(false);
+  const editingSourceRef = useRef<'bar' | 'cell'>('cell');
 
   const [nameBoxEditing, setNameBoxEditing] = useState(false);
   const [nameBoxDraft, setNameBoxDraft] = useState('A1');
@@ -235,6 +244,7 @@ function SheetsEditorInner({
   const [scrollState, setScrollState] = useState({ top: 0, left: 0, h: 600, w: 1100 });
   const gridContainerRef = useRef<HTMLDivElement | null>(null);
   const editInputRef = useRef<HTMLInputElement | null>(null);
+  const formulaBarRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const allSheetsRef = useRef<HTMLDivElement | null>(null);
 
@@ -504,20 +514,54 @@ function SheetsEditorInner({
     syncFromYDoc();
   };
 
+  const acState = useMemo(() => {
+    if (!editing || !canEdit) return null;
+    return getFormulaAutocomplete(draftValue, formulaCaret);
+  }, [editing, canEdit, draftValue, formulaCaret]);
+
+  const activeCall = useMemo(() => {
+    if (!editing || !canEdit) return null;
+    return getActiveFunctionCall(draftValue, formulaCaret);
+  }, [editing, canEdit, draftValue, formulaCaret]);
+
+  const acVisible = !!(acState && acState.matches.length > 0 && !acDismissed);
+  const helperVisible = !!(activeCall && !acVisible && !helperDismissed);
+
+  useEffect(() => {
+    setAcActiveIndex(0);
+  }, [acState?.token]);
+
+  useEffect(() => {
+    if (!activeCall) {
+      setHelperDismissed(false);
+    }
+  }, [activeCall?.name]);
+
   const startEditing = (initialText?: string) => {
     if (!canEdit) return;
     const raw = initialText !== undefined ? initialText : (activeCellData?.value ?? '');
+    editingSourceRef.current = 'cell';
     setDraftValue(raw);
+    setFormulaCaret(raw.length);
+    setAcDismissed(false);
+    setHelperDismissed(false);
+    setAcActiveIndex(0);
     setEditing(true);
-    updateAutocomplete(raw);
-    setTimeout(() => editInputRef.current?.focus(), 0);
+    setTimeout(() => {
+      const el = editInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(raw.length, raw.length);
+      }
+    }, 0);
   };
 
   const commitEdit = (moveDir?: 'down' | 'right' | 'left' | 'up') => {
     if (editing) {
       setCellValue(selected.row, selected.col, draftValue);
       setEditing(false);
-      setFormulaAutocomplete([]);
+      setAcDismissed(false);
+      setHelperDismissed(false);
     }
     if (moveDir === 'down') {
       const next = { row: Math.min(activeSheet.rowCount - 1, selected.row + 1), col: selected.col };
@@ -538,27 +582,77 @@ function SheetsEditorInner({
     }
   };
 
-  const updateAutocomplete = (val: string) => {
-    if (!val.startsWith('=')) {
-      setFormulaAutocomplete([]);
-      return;
-    }
-    const match = /([A-Za-z]+)$/.exec(val);
-    if (!match) {
-      setFormulaAutocomplete([]);
-      return;
-    }
-    const prefix = match[1].toUpperCase();
-    setFormulaAutocomplete(
-      SUPPORTED_FUNCTIONS.filter((fn) => fn.startsWith(prefix)).slice(0, 6)
-    );
+  const syncCaret = (el: HTMLInputElement | null) => {
+    if (!el) return;
+    const pos = el.selectionStart ?? el.value.length;
+    setFormulaCaret(pos);
   };
 
   const applyAutocompleteFn = (fnName: string) => {
-    const next = draftValue.replace(/([A-Za-z]+)$/, `${fnName}(`);
-    setDraftValue(next);
-    setFormulaAutocomplete([]);
-    editInputRef.current?.focus();
+    const target = acState ?? { start: draftValue.length, end: draftValue.length };
+    const { nextFormula, nextCaret } = applyFunctionCompletion(
+      draftValue,
+      target.start,
+      target.end,
+      fnName
+    );
+    setDraftValue(nextFormula);
+    setFormulaCaret(nextCaret);
+    setAcActiveIndex(0);
+    setAcDismissed(false);
+    setHelperDismissed(false);
+    requestAnimationFrame(() => {
+      const el = editingSourceRef.current === 'bar' ? formulaBarRef.current : editInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
+  const handleFormulaKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    source: 'bar' | 'cell'
+  ) => {
+    if (acVisible && acState) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setAcActiveIndex((i) => (i + 1) % acState.matches.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setAcActiveIndex((i) => (i - 1 + acState.matches.length) % acState.matches.length);
+        return;
+      }
+      if (e.key === 'Tab' || e.key === 'Enter') {
+        e.preventDefault();
+        const chosen = acState.matches[Math.min(acActiveIndex, acState.matches.length - 1)];
+        if (chosen) applyAutocompleteFn(chosen.name);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setAcDismissed(true);
+        return;
+      }
+    } else if (helperVisible && e.key === 'Escape') {
+      e.preventDefault();
+      setHelperDismissed(true);
+      return;
+    }
+
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitEdit('down');
+    } else if (source === 'cell' && e.key === 'Tab') {
+      e.preventDefault();
+      commitEdit(e.shiftKey ? 'left' : 'right');
+    } else if (e.key === 'Escape') {
+      setEditing(false);
+      setAcDismissed(false);
+      setHelperDismissed(false);
+    }
   };
 
   const handleGridKeyDown = (e: React.KeyboardEvent) => {
@@ -1426,7 +1520,7 @@ function SheetsEditorInner({
 
       <div className="flex-1 min-w-0 flex flex-col bg-white overflow-hidden border-t border-[#E1E3E1]">
         {/* Editable Name Box + Colored Formula Bar */}
-        <div className="no-print h-9 border-b border-[#E1E3E1] flex items-center bg-white shrink-0 relative z-20">
+        <div className="no-print h-9 border-b border-[#E1E3E1] flex items-center bg-white shrink-0 relative z-40">
           <input
             aria-label={t('sheetsNameBox')}
             value={nameBoxDraft}
@@ -1460,29 +1554,42 @@ function SheetsEditorInner({
               </div>
             )}
             <input
+              ref={formulaBarRef}
               aria-label="Formula bar"
               data-testid="sheets-formula-bar"
               disabled={!canEdit}
               value={activeFormulaText}
-              onFocus={() => {
+              onFocus={(e) => {
+                editingSourceRef.current = 'bar';
                 if (!editing && canEdit) {
-                  setDraftValue(activeCellData?.value ?? '');
+                  const val = activeCellData?.value ?? '';
+                  setDraftValue(val);
+                  setFormulaCaret(e.currentTarget.selectionStart ?? val.length);
+                  setAcDismissed(false);
+                  setHelperDismissed(false);
                   setEditing(true);
+                } else {
+                  syncCaret(e.currentTarget);
                 }
               }}
               onChange={(e) => {
+                editingSourceRef.current = 'bar';
+                if (!editing && canEdit) {
+                  setEditing(true);
+                  setHelperDismissed(false);
+                }
                 setDraftValue(e.target.value);
-                updateAutocomplete(e.target.value);
+                setFormulaCaret(e.target.selectionStart ?? e.target.value.length);
+                setAcDismissed(false);
               }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  commitEdit('down');
-                } else if (e.key === 'Escape') {
-                  setEditing(false);
-                  setFormulaAutocomplete([]);
+              onClick={(e) => syncCaret(e.currentTarget)}
+              onKeyUp={(e) => {
+                if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+                  syncCaret(e.currentTarget);
                 }
               }}
+              onSelect={(e) => syncCaret(e.currentTarget)}
+              onKeyDown={(e) => handleFormulaKeyDown(e, 'bar')}
               placeholder={t('sheetsFormulaPh')}
               className={`relative w-full h-full px-3 text-[13px] font-mono outline-none bg-transparent ${
                 activeFormulaText.startsWith('=') && formulaRefs.length > 0
@@ -1492,25 +1599,26 @@ function SheetsEditorInner({
             />
           </div>
 
-          {/* Formula autocomplete popup */}
-          {formulaAutocomplete.length > 0 && (
-            <div className="absolute left-28 top-full mt-0.5 w-80 bg-white border border-[#E1E3E1] rounded-xl shadow-[0_8px_24px_rgba(31,31,31,0.14)] py-1.5 z-40">
-              {formulaAutocomplete.map((fn) => (
-                <button
-                  key={fn}
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applyAutocompleteFn(fn);
-                  }}
-                  className="w-full px-3.5 py-1.5 text-left hover:bg-[#EDF4EE] transition-colors"
-                >
-                  <div className="font-mono text-xs font-semibold text-[#0D5524]">{fn}</div>
-                  {FUNCTION_HINTS[fn] && (
-                    <div className="text-[11px] text-[#5F6368] truncate">{FUNCTION_HINTS[fn]}</div>
-                  )}
-                </button>
-              ))}
+          {/* Formula autocomplete popup & active function helper tooltip */}
+          {acVisible && acState && (
+            <div className="absolute left-3 sm:left-28 top-full mt-1 z-40">
+              <FormulaAutocompletePopup
+                matches={acState.matches}
+                activeIndex={acActiveIndex}
+                onSelect={applyAutocompleteFn}
+                onHover={setAcActiveIndex}
+              />
+            </div>
+          )}
+
+          {helperVisible && activeCall && (
+            <div className="absolute left-3 sm:left-28 top-full mt-1 z-40">
+              <FormulaHelperTooltip
+                activeCall={activeCall}
+                collapsed={helperCollapsed}
+                onToggleCollapse={() => setHelperCollapsed((v) => !v)}
+                onClose={() => setHelperDismissed(true)}
+              />
             </div>
           )}
         </div>
@@ -1715,22 +1823,24 @@ function SheetsEditorInner({
                             ref={editInputRef}
                             aria-label={`Edit cell ${addr}`}
                             value={draftValue}
-                            onChange={(e) => {
-                              setDraftValue(e.target.value);
-                              updateAutocomplete(e.target.value);
+                            onFocus={(e) => {
+                              editingSourceRef.current = 'cell';
+                              syncCaret(e.currentTarget);
                             }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                commitEdit('down');
-                              } else if (e.key === 'Tab') {
-                                e.preventDefault();
-                                commitEdit(e.shiftKey ? 'left' : 'right');
-                              } else if (e.key === 'Escape') {
-                                setEditing(false);
-                                setFormulaAutocomplete([]);
+                            onChange={(e) => {
+                              editingSourceRef.current = 'cell';
+                              setDraftValue(e.target.value);
+                              setFormulaCaret(e.target.selectionStart ?? e.target.value.length);
+                              setAcDismissed(false);
+                            }}
+                            onClick={(e) => syncCaret(e.currentTarget)}
+                            onKeyUp={(e) => {
+                              if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+                                syncCaret(e.currentTarget);
                               }
                             }}
+                            onSelect={(e) => syncCaret(e.currentTarget)}
+                            onKeyDown={(e) => handleFormulaKeyDown(e, 'cell')}
                             onBlur={() => commitEdit()}
                             className="w-full h-full bg-white text-[#1F1F1F] font-mono text-[13px] outline-none"
                           />

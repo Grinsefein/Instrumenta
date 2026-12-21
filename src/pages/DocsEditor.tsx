@@ -48,6 +48,8 @@ import {
   Copy,
   MessageSquarePlus,
   RemoveFormatting,
+  BarChart3,
+  Clock,
 } from 'lucide-react';
 import { useDocSession } from '../hooks/useDocSession';
 import { EditorShell, type MenuDefinition } from '../components/EditorShell';
@@ -63,6 +65,14 @@ import { ExpressiveColorPicker } from '../components/expressive/ExpressiveColorP
 import { LinkInputDialog } from '../components/expressive/ExpressiveDialog';
 import { useSnackbar } from '../components/expressive/SnackbarProvider';
 import { MobileFloatingToolbar } from '../components/expressive/MobileFloatingToolbar';
+import {
+  DEFAULT_DOC_CHART_ATTRS,
+  DocChartExtension,
+  type DocChartAttrs,
+} from '../components/docs/DocChartExtension';
+import { DocChartModal } from '../components/docs/DocChartModal';
+import { DocOutlineSidebar, type OutlineHeading } from '../components/docs/DocOutlineSidebar';
+import { computeDocStats, WORDS_PER_MINUTE, type DocStats } from '../lib/docs/docStats';
 import { exportDocDocx, exportDocHtml, exportDocMarkdown, importDocFile } from '../lib/export/exporters';
 import { sanitizeUrl } from '../lib/security/sanitize';
 import type { WorkspaceSession } from '../lib/crdt/workspaceDoc';
@@ -183,7 +193,9 @@ function DocsEditorInner({
   const { showSnackbar } = useSnackbar();
   const [rightPanel, setRightPanel] = useState<'none' | 'comments' | 'history'>('none');
   const [companionTool, setCompanionTool] = useState<CompanionTool | null>(null);
-  const [showOutline, setShowOutline] = useState(true);
+  const [showOutline, setShowOutline] = useState(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 1024
+  );
   const [showRuler, setShowRuler] = useState(true);
   const [pagedMode, setPagedMode] = useState(true);
   const [suggestionMode, setSuggestionMode] = useState(false);
@@ -197,8 +209,25 @@ function DocsEditorInner({
   const [textColor, setTextColor] = useState('#1E293B');
   const [highlightColor, setHighlightColor] = useState('#FEF08A');
   const [fontFamily, setFontFamily] = useState('DM Sans');
-  const [headings, setHeadings] = useState<{ level: number; text: string; pos: number }[]>([]);
-  const [stats, setStats] = useState({ words: 0, chars: 0 });
+  const [headings, setHeadings] = useState<OutlineHeading[]>([]);
+  const [activeHeadingPos, setActiveHeadingPos] = useState<number | null>(null);
+  const canvasScrollRef = useRef<HTMLDivElement | null>(null);
+  const headingsRef = useRef<OutlineHeading[]>([]);
+  headingsRef.current = headings;
+  const [stats, setStats] = useState<DocStats>(() => computeDocStats('', 0, 0));
+  const [selectionStats, setSelectionStats] = useState<{ words: number; chars: number }>({ words: 0, chars: 0 });
+  const [chartModal, setChartModal] = useState<{
+    open: boolean;
+    mode: 'insert' | 'edit';
+    initial: DocChartAttrs;
+    onSave: (attrs: DocChartAttrs) => void;
+  }>({
+    open: false,
+    mode: 'insert',
+    initial: DEFAULT_DOC_CHART_ATTRS,
+    onSave: () => {},
+  });
+  const onEditChartRef = useRef<(attrs: DocChartAttrs, update: (next: DocChartAttrs) => void) => void>(() => {});
   const [rulerState, setRulerState] = useState<DocsRulerState>({
     leftIndentPx: 64,
     rightIndentPx: 64,
@@ -214,6 +243,18 @@ function DocsEditorInner({
 
   const canEdit = role === 'owner' || role === 'editor';
   const pageWidthPx = pagedMode ? 816 : 900;
+
+  onEditChartRef.current = (attrs, update) => {
+    setChartModal({
+      open: true,
+      mode: 'edit',
+      initial: attrs,
+      onSave: (next) => {
+        update(next);
+        showSnackbar({ message: 'Chart updated.', tone: 'success' });
+      },
+    });
+  };
 
   // Sync ruler margins & tab stops via Yjs meta map
   useEffect(() => {
@@ -269,7 +310,11 @@ function DocsEditorInner({
         TableCell,
         TaskList,
         TaskItem.configure({ nested: true }),
-        Placeholder.configure({ placeholder: 'Start writing, or use the toolbar to add headings, tables, and checklists...' }),
+        DocChartExtension.configure({
+          canEdit,
+          onEditChart: (attrs, update) => onEditChartRef.current(attrs, update),
+        }),
+        Placeholder.configure({ placeholder: 'Start writing, or type /chart to insert an interactive chart...' }),
         Collaboration.configure({ document: session.doc }),
         CollaborationCaret.configure({
           provider: session.provider,
@@ -278,20 +323,45 @@ function DocsEditorInner({
       ],
       onUpdate: ({ editor: ed }) => {
         const text = ed.getText();
-        const words = text.trim() ? text.trim().split(/\s+/).length : 0;
         const list: { level: number; text: string; pos: number }[] = [];
+        let chartCount = 0;
         ed.state.doc.descendants((node, pos) => {
           if (node.type.name === 'heading') {
             list.push({ level: node.attrs.level as number, text: node.textContent || 'Untitled section', pos });
+          } else if (node.type.name === 'docChart') {
+            chartCount += 1;
           }
         });
+        const nextStats = computeDocStats(text, list.length, chartCount);
         queueMicrotask(() => {
-          setStats({ words, chars: text.length });
+          setStats(nextStats);
           setHeadings(list);
         });
       },
       onSelectionUpdate: ({ editor: ed }) => {
         const { from, to } = ed.state.selection;
+        // Track active heading for the outline sidebar
+        const currentHeadings = headingsRef.current;
+        if (currentHeadings.length > 0) {
+          let active: number | null = currentHeadings[0].pos;
+          for (const h of currentHeadings) {
+            if (h.pos <= from) active = h.pos;
+            else break;
+          }
+          setActiveHeadingPos(active);
+        } else {
+          setActiveHeadingPos(null);
+        }
+        if (to > from) {
+          const selectedText = ed.state.doc.textBetween(from, to, ' ');
+          const trimmed = selectedText.trim();
+          setSelectionStats({
+            words: trimmed ? trimmed.split(/\s+/).filter(Boolean).length : 0,
+            chars: selectedText.length,
+          });
+        } else {
+          setSelectionStats({ words: 0, chars: 0 });
+        }
         if (to > from && ed.isFocused) {
           try {
             const start = ed.view.coordsAtPos(from);
@@ -313,12 +383,25 @@ function DocsEditorInner({
     [session.doc, session.provider]
   );
 
-  // Sync editable state with Drive role
+  // Sync editable state with Drive role and docChart edit option
   useEffect(() => {
     if (editor) {
       editor.setEditable(canEdit);
+      const chartExt = editor.extensionManager.extensions.find((ext) => ext.name === 'docChart');
+      if (chartExt) {
+        (chartExt.options as { canEdit: boolean }).canEdit = canEdit;
+      }
     }
   }, [editor, canEdit]);
+
+  useEffect(() => {
+    if (!wordCountOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setWordCountOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [wordCountOpen]);
 
   // Seed initial template HTML or imported HTML once synced
   useEffect(() => {
@@ -350,14 +433,18 @@ function DocsEditorInner({
 
       // Compute initial stats & outline
       const text = editor.getText();
-      setStats({ words: text.trim() ? text.trim().split(/\s+/).length : 0, chars: text.length });
       const list: { level: number; text: string; pos: number }[] = [];
+      let chartCount = 0;
       editor.state.doc.descendants((node, pos) => {
         if (node.type.name === 'heading') {
           list.push({ level: node.attrs.level as number, text: node.textContent || 'Untitled section', pos });
+        } else if (node.type.name === 'docChart') {
+          chartCount += 1;
         }
       });
+      setStats(computeDocStats(text, list.length, chartCount));
       setHeadings(list);
+      setActiveHeadingPos(list[0]?.pos ?? null);
     };
 
     const onSync = () => setTimeout(tryHydrate, 60);
@@ -368,6 +455,56 @@ function DocsEditorInner({
       clearTimeout(timer);
     };
   }, [editor, session, docId]);
+
+  // Update active outline heading while scrolling the canvas
+  useEffect(() => {
+    const scroller = canvasScrollRef.current;
+    if (!scroller || !editor) return;
+    let raf = 0;
+    const onScroll = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        const list = headingsRef.current;
+        if (list.length === 0) return;
+        const threshold = scroller.getBoundingClientRect().top + 140;
+        let current = list[0].pos;
+        for (const h of list) {
+          try {
+            const dom = editor.view.nodeDOM(h.pos);
+            if (dom instanceof HTMLElement && dom.getBoundingClientRect().top <= threshold) {
+              current = h.pos;
+            }
+          } catch {
+            // node may have changed during collaborative update
+          }
+        }
+        setActiveHeadingPos(current);
+      });
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener('scroll', onScroll);
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [editor]);
+
+  const handleJumpToHeading = (pos: number) => {
+    if (!editor) return;
+    setActiveHeadingPos(pos);
+    try {
+      const dom = editor.view.nodeDOM(pos);
+      if (dom instanceof HTMLElement) {
+        dom.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      editor.chain().focus(Math.min(pos + 1, editor.state.doc.content.size)).run();
+    } catch {
+      editor.chain().focus(Math.min(pos + 1, editor.state.doc.content.size)).scrollIntoView().run();
+    }
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setShowOutline(false);
+    }
+  };
 
   const handleOpenComments = () => {
     setCompanionTool(null);
@@ -393,6 +530,19 @@ function DocsEditorInner({
   const handleInsertLink = () => {
     if (!editor) return;
     setLinkDialogOpen(true);
+  };
+
+  const handleOpenInsertChart = () => {
+    if (!editor || !canEdit) return;
+    setChartModal({
+      open: true,
+      mode: 'insert',
+      initial: DEFAULT_DOC_CHART_ATTRS,
+      onSave: (attrs) => {
+        editor.chain().focus().insertDocChart(attrs).run();
+        showSnackbar({ message: 'Chart inserted into document.', tone: 'success' });
+      },
+    });
   };
 
   const applyLinkUrl = (url: string) => {
@@ -468,6 +618,7 @@ function DocsEditorInner({
         items: [
           { label: t('insertImage'), onClick: () => imageInputRef.current?.click(), disabled: !canEdit },
           { label: `${t('insertTable')} (3×3)`, onClick: () => editor?.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(), disabled: !canEdit },
+          { label: 'Chart (Recharts)', onClick: handleOpenInsertChart, disabled: !canEdit },
           { label: t('insertLink'), shortcut: 'Ctrl+K', onClick: handleInsertLink, disabled: !canEdit },
           { label: t('pageBreak'), onClick: () => editor?.chain().focus().setHorizontalRule().run(), disabled: !canEdit },
           {
@@ -546,6 +697,12 @@ function DocsEditorInner({
         onClick: () => editor?.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(),
       },
       {
+        label: 'Insert chart',
+        icon: <BarChart3 className="w-3.5 h-3.5" />,
+        disabled: !canEdit,
+        onClick: handleOpenInsertChart,
+      },
+      {
         label: t('clearFormatting'),
         icon: <RemoveFormatting className="w-3.5 h-3.5" />,
         dividerBefore: true,
@@ -566,10 +723,12 @@ function DocsEditorInner({
     label: string,
     onClick: () => void,
     icon: React.ReactNode,
-    disabled = !canEdit
+    disabled = !canEdit,
+    testId?: string
   ) => (
     <button
       type="button"
+      data-testid={testId}
       onClick={onClick}
       disabled={disabled}
       aria-label={label}
@@ -702,6 +861,7 @@ function DocsEditorInner({
       <div className="w-px h-5 bg-slate-200 mx-1 shrink-0" />
       {toolbarBtn(false, 'Insert link', handleInsertLink, <Link2 className="w-4 h-4" />)}
       {toolbarBtn(false, 'Insert table', () => editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(), <Table2 className="w-4 h-4" />)}
+      {toolbarBtn(false, 'Insert chart (/chart)', handleOpenInsertChart, <BarChart3 className="w-4 h-4" />, !canEdit, 'docs-insert-chart')}
       {toolbarBtn(false, 'Insert image', () => imageInputRef.current?.click(), <ImageIcon className="w-4 h-4" />)}
       {toolbarBtn(false, 'Insert divider', () => editor.chain().focus().setHorizontalRule().run(), <Minus className="w-4 h-4" />)}
       {toolbarBtn(
@@ -723,7 +883,7 @@ function DocsEditorInner({
       )}
 
       <div className="w-px h-5 bg-[#C4C7C5] mx-1.5 shrink-0" />
-      {toolbarBtn(showOutline, t('docsOutline'), () => setShowOutline((v) => !v), <ListTree className="w-4 h-4" />, false)}
+      {toolbarBtn(showOutline, t('docsOutline'), () => setShowOutline((v) => !v), <ListTree className="w-4 h-4" />, false, 'docs-outline-toggle')}
       {toolbarBtn(showRuler, t('docsRulerToggle'), () => setShowRuler((v) => !v), <Ruler className="w-4 h-4" />, false)}
       {toolbarBtn(findOpen, t('findReplace'), () => setFindOpen((v) => !v), <Search className="w-4 h-4" />, false)}
       {toolbarBtn(
@@ -766,32 +926,16 @@ function DocsEditorInner({
       <input ref={fileInputRef} type="file" accept=".docx,.md,.markdown,.html,.htm,.txt" onChange={handleImportDoc} className="hidden" />
       <input ref={imageInputRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={handleInsertImageFile} className="hidden" />
 
-      {/* Left Outline Panel */}
-      {showOutline && (
-        <aside className="no-print hidden lg:flex flex-col w-56 shrink-0 bg-[#F8FAFD] border-r border-[#E1E3E1] p-4 overflow-y-auto thin-scrollbar">
-          <div className="text-xs font-semibold text-[#444746] mb-3">{t('docsOutline')}</div>
-          {headings.length === 0 ? (
-            <p className="text-xs text-[#5F6368]">{t('docsNoHeadings')}</p>
-          ) : (
-            <nav className="space-y-1">
-              {headings.map((h, i) => (
-                <button
-                  key={`${h.pos}-${i}`}
-                  type="button"
-                  onClick={() => editor?.chain().focus(h.pos + 1).scrollIntoView().run()}
-                  style={{ paddingLeft: `${Math.max(0, h.level - 1) * 12}px` }}
-                  className="block w-full text-left text-[13px] text-[#444746] hover:text-[#0B57D0] py-1 truncate transition-colors"
-                >
-                  {h.text}
-                </button>
-              ))}
-            </nav>
-          )}
-          <div className="mt-auto pt-6 text-[11px] text-[#5F6368] tabular-nums">
-            {stats.words.toLocaleString()} {t('docsWordCount')} · {stats.chars.toLocaleString()} {t('docsChars')}
-          </div>
-        </aside>
-      )}
+      {/* Auto-updating Document Outline Sidebar (desktop docked + mobile bottom sheet) */}
+      <DocOutlineSidebar
+        open={showOutline}
+        title={t('docsOutline')}
+        emptyText={t('docsNoHeadings')}
+        headings={headings}
+        activePos={activeHeadingPos}
+        onJump={handleJumpToHeading}
+        onClose={() => setShowOutline(false)}
+      />
 
       {/* Document Canvas Well with Horizontal Ruler */}
       <div className="flex-1 min-w-0 flex flex-col bg-[#F1F3F4] relative overflow-hidden">
@@ -807,7 +951,7 @@ function DocsEditorInner({
           </div>
         )}
 
-        <div className="flex-1 min-h-0 overflow-y-auto thin-scrollbar relative">
+        <div ref={canvasScrollRef} className="flex-1 min-h-0 overflow-y-auto thin-scrollbar relative">
           {suggestionMode && (
             <div className="no-print sticky top-0 z-10 bg-[#E6F4EA] border-b border-[#CEEAD6] px-4 py-1.5 flex items-center justify-between text-xs text-[#0D5524]">
               <span>{t('docsSuggest')} — highlight text &amp; add comments for review.</span>
@@ -885,6 +1029,57 @@ function DocsEditorInner({
             </div>
           </div>
         </div>
+
+        {/* Real-time Status Bar (top-docked on mobile to stay clear of MobileFloatingToolbar, bottom-docked on tablet/desktop) */}
+        <footer
+          data-testid="docs-status-bar"
+          className="no-print order-first md:order-last shrink-0 h-8 md:h-9 px-3 sm:px-5 bg-[#F8FAFD] border-b md:border-b-0 md:border-t border-[#E1E3E1] flex items-center justify-between gap-3 text-[12px] text-[#444746] tabular-nums"
+        >
+          <button
+            type="button"
+            onClick={() => setWordCountOpen(true)}
+            data-testid="docs-status-stats-btn"
+            title="Open document statistics"
+            className="flex items-center gap-2.5 sm:gap-3.5 px-2 py-1 -ml-2 rounded-lg hover:bg-[#E8EEF6] transition-colors whitespace-nowrap min-w-0 overflow-hidden"
+          >
+            <span className="font-medium text-[#1F1F1F]">
+              {selectionStats.words > 0
+                ? `${selectionStats.words.toLocaleString()} of ${stats.words.toLocaleString()} words`
+                : `${stats.words.toLocaleString()} ${stats.words === 1 ? 'word' : 'words'}`}
+            </span>
+            <span className="text-[#C4C7C5]" aria-hidden="true">·</span>
+            <span className="inline">
+              {selectionStats.chars > 0
+                ? `${selectionStats.chars.toLocaleString()} of ${stats.chars.toLocaleString()} chars`
+                : `${stats.chars.toLocaleString()} chars`}
+            </span>
+            <span className="hidden sm:inline text-[#C4C7C5]" aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1 text-[#444746]">
+              <Clock className="w-3.5 h-3.5 text-[#5F6368] shrink-0" />
+              <span>{stats.readingTimeLabel}</span>
+            </span>
+            {stats.charts > 0 && (
+              <>
+                <span className="text-[#C4C7C5]" aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1 text-[#0B57D0] font-medium">
+                  <BarChart3 className="w-3.5 h-3.5 shrink-0" />
+                  <span>{stats.charts} {stats.charts === 1 ? 'chart' : 'charts'}</span>
+                </span>
+              </>
+            )}
+          </button>
+
+          <div className="hidden sm:flex items-center gap-3 text-[11px] text-[#5F6368] whitespace-nowrap shrink-0">
+            {stats.headings > 0 && (
+              <span>{stats.headings} {stats.headings === 1 ? 'heading' : 'headings'}</span>
+            )}
+            {canEdit && (
+              <span className="hidden lg:inline">
+                Type <span className="font-mono text-[#1F1F1F]">/chart</span> to insert a chart
+              </span>
+            )}
+          </div>
+        </footer>
       </div>
 
       {/* Floating Selection Quick-Action Bubble Bar */}
@@ -988,24 +1183,78 @@ function DocsEditorInner({
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+          aria-labelledby="docs-stats-title"
+          data-testid="docs-stats-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1F1F1F]/40 backdrop-blur-[2px] p-4 animate-m3-scrim"
           onClick={() => setWordCountOpen(false)}
         >
-          <div className="bg-white rounded-xl border border-slate-200 shadow-xl w-full max-w-xs p-5 space-y-3" onClick={(e) => e.stopPropagation()}>
-            <h2 className="font-display text-base font-semibold text-slate-900">Word count</h2>
-            <dl className="divide-y divide-slate-100 text-sm">
-              <div className="py-2 flex justify-between"><dt className="text-slate-500">Words</dt><dd className="font-mono tabular-nums font-semibold">{stats.words.toLocaleString()}</dd></div>
-              <div className="py-2 flex justify-between"><dt className="text-slate-500">Characters</dt><dd className="font-mono tabular-nums font-semibold">{stats.chars.toLocaleString()}</dd></div>
-              <div className="py-2 flex justify-between"><dt className="text-slate-500">Headings</dt><dd className="font-mono tabular-nums font-semibold">{headings.length}</dd></div>
+          <div
+            className="bg-white rounded-[28px] border border-[#E1E3E1] shadow-[0_12px_40px_rgba(15,23,42,0.22)] w-full max-w-sm p-6 space-y-4 animate-m3-pop"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 id="docs-stats-title" className="font-display text-lg font-semibold text-[#1F1F1F]">
+                Document statistics
+              </h2>
+              <button
+                type="button"
+                onClick={() => setWordCountOpen(false)}
+                aria-label="Close statistics"
+                className="p-1.5 rounded-full text-[#444746] hover:bg-[#EDF2FA]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <dl className="divide-y divide-[#EDF0F4] text-sm">
+              <div className="py-2.5 flex justify-between">
+                <dt className="text-[#5F6368]">Words</dt>
+                <dd className="font-mono tabular-nums font-semibold text-[#1F1F1F]">{stats.words.toLocaleString()}</dd>
+              </div>
+              <div className="py-2.5 flex justify-between">
+                <dt className="text-[#5F6368]">Characters</dt>
+                <dd className="font-mono tabular-nums font-semibold text-[#1F1F1F]">{stats.chars.toLocaleString()}</dd>
+              </div>
+              <div className="py-2.5 flex justify-between">
+                <dt className="text-[#5F6368]">Characters (no spaces)</dt>
+                <dd className="font-mono tabular-nums font-semibold text-[#1F1F1F]">{stats.charsNoSpaces.toLocaleString()}</dd>
+              </div>
+              <div className="py-2.5 flex justify-between">
+                <dt className="text-[#5F6368]">Paragraphs</dt>
+                <dd className="font-mono tabular-nums font-semibold text-[#1F1F1F]">{stats.paragraphs.toLocaleString()}</dd>
+              </div>
+              <div className="py-2.5 flex justify-between">
+                <dt className="text-[#5F6368]">Headings</dt>
+                <dd className="font-mono tabular-nums font-semibold text-[#1F1F1F]">{stats.headings.toLocaleString()}</dd>
+              </div>
+              <div className="py-2.5 flex justify-between">
+                <dt className="text-[#5F6368]">Charts</dt>
+                <dd className="font-mono tabular-nums font-semibold text-[#1F1F1F]">{stats.charts.toLocaleString()}</dd>
+              </div>
+              <div className="py-2.5 flex justify-between">
+                <dt className="text-[#5F6368]">Reading time (~{WORDS_PER_MINUTE} WPM)</dt>
+                <dd className="font-medium tabular-nums text-[#0B57D0]">{stats.readingTimeLabel}</dd>
+              </div>
             </dl>
             <div className="flex justify-end pt-1">
-              <button type="button" onClick={() => setWordCountOpen(false)} className="px-4 py-1.5 text-sm font-medium bg-[#0B57D0] text-white rounded-full">
-                OK
+              <button
+                type="button"
+                onClick={() => setWordCountOpen(false)}
+                className="min-h-[40px] px-5 text-sm font-medium bg-[#0B57D0] text-white rounded-full hover:bg-[#0842A0] transition-colors"
+              >
+                Done
               </button>
             </div>
           </div>
         </div>
       )}
+
+      <DocChartModal
+        open={chartModal.open}
+        mode={chartModal.mode}
+        initial={chartModal.initial}
+        onClose={() => setChartModal((prev) => ({ ...prev, open: false }))}
+        onSave={chartModal.onSave}
+      />
 
       <LinkInputDialog
         open={linkDialogOpen}

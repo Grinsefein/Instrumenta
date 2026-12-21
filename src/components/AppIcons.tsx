@@ -42,6 +42,28 @@ export function WorkdeskMark({ className = 'w-7 h-7' }: { className?: string }) 
   );
 }
 
+export function FourColorPlus({ className = 'w-12 h-12' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 48 48" className={className} fill="none" aria-hidden="true">
+      <rect x="21" y="6" width="6" height="18" fill="#EA4335" />
+      <rect x="21" y="24" width="6" height="18" fill="#34A853" />
+      <rect x="6" y="21" width="18" height="6" fill="#FBBC04" />
+      <rect x="24" y="21" width="18" height="6" fill="#4285F4" />
+      <rect x="21" y="21" width="6" height="6" fill="#4285F4" />
+    </svg>
+  );
+}
+
+export function DriveGlyph({ className = 'w-5 h-5' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} fill="none" aria-hidden="true">
+      <path d="M8.7 3.5h6.6l6.7 11.6h-6.6L8.7 3.5Z" fill="#FFBA00" />
+      <path d="M8.7 3.5 2 15.1l3.3 5.7 6.7-11.6L8.7 3.5Z" fill="#00AC47" />
+      <path d="M5.3 20.8h13.4l3.3-5.7H8.6l-3.3 5.7Z" fill="#0066DA" />
+    </svg>
+  );
+}
+
 export function formatRelativeTime(ts: number): string {
   const diff = Date.now() - ts;
   if (diff < 45000) return 'Just now';
@@ -49,6 +71,19 @@ export function formatRelativeTime(ts: number): string {
   if (diff < 86400000) return `${Math.floor(diff / 3600000)}h ago`;
   const d = new Date(ts);
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
+export function formatOpenedDate(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  }
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
 export function kindLabel(kind: DocKind): string {

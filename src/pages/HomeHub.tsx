@@ -1,63 +1,114 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import {
+  Menu,
   Search,
-  Plus,
   LayoutGrid,
   List,
+  MoreVertical,
+  ChevronsUpDown,
+  ChevronDown,
+  ArrowDownAZ,
+  FolderOpen,
+  Users,
   Star,
+  Copy,
   Trash2,
   RotateCcw,
-  Copy,
-  Upload,
-  FileText,
-  Table2,
-  Presentation,
-  Users,
-  FolderOpen,
-  LayoutTemplate,
-  Smartphone,
   X,
-  LogIn,
-  LogOut,
+  Check,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
-import type { DocKind, DocMeta, TemplateCategory, TemplateItem, UserProfile } from '../lib/types';
+import type { DocKind, DocMeta, TemplateItem, UserProfile } from '../lib/types';
 import { WORKSPACE_TEMPLATES } from '../lib/templates';
-import { KindGlyph, WorkdeskMark, formatRelativeTime, kindLabel } from '../components/AppIcons';
-import { TemplateGalleryModal, TemplatePreview } from '../components/TemplateGalleryModal';
+import {
+  DriveGlyph,
+  KindGlyph,
+  WorkdeskMark,
+  formatOpenedDate,
+} from '../components/AppIcons';
 import { AndroidAppsModal } from '../components/expressive/AndroidAppsModal';
 import { getInitials, getLocalUserProfile, saveLocalUserProfile, pickColor } from '../lib/userProfile';
 import { importDocFile, importSheetFile } from '../lib/export/exporters';
-import { LanguageSwitcher, useI18n } from '../lib/i18n';
+import { useI18n } from '../lib/i18n';
 import { AuthDialog } from '../components/AuthDialog';
 import { useSnackbar } from '../components/expressive/SnackbarProvider';
 import { apiFetch, authUserToProfile, logoutAccount, useAuth } from '../lib/auth';
+import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
+import { HomeNavDrawer, type HomeFilter } from '../components/home/HomeNavDrawer';
+import { AccountSwitcherPopover } from '../components/home/AccountSwitcherPopover';
+import { HomeTemplateCard } from '../components/home/HomeTemplateCard';
+import {
+  FullPageTemplateGallery,
+  readRecentTemplateIds,
+  recordRecentTemplateId,
+} from '../components/home/FullPageTemplateGallery';
+import { DocCardPreview } from '../components/home/DocCardPreview';
+import { WorkspaceStorageModal } from '../components/home/WorkspaceStorageModal';
+import {
+  HomeHelpModal,
+  HomeLegalModal,
+  HomeSettingsModal,
+} from '../components/home/HomeUtilityModals';
 
 interface HomeHubProps {
   initialSection: 'all' | DocKind;
   onNavigate: (path: string) => void;
 }
 
-type SidebarFilter = 'all' | 'doc' | 'sheet' | 'slide' | 'starred' | 'shared' | 'trash';
+type OwnerFilter = 'anyone' | 'me' | 'not_me';
+type SortOrder = 'opened' | 'modified' | 'title';
+
+const HIDE_TEMPLATES_KEY = 'workdesk_hide_templates_v1';
+
+function defaultViewModeFor(section: 'all' | DocKind): 'grid' | 'list' {
+  return section === 'sheet' ? 'list' : 'grid';
+}
+
+function readHideTemplates(): boolean {
+  try {
+    return localStorage.getItem(HIDE_TEMPLATES_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const { t } = useI18n();
   const { showSnackbar } = useSnackbar();
   const auth = useAuth();
+
   const [docs, setDocs] = useState<DocMeta[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [filter, setFilter] = useState<SidebarFilter>(initialSection);
+  const [filter, setFilter] = useState<HomeFilter>(initialSection);
   const [search, setSearch] = useState('');
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
-  const [createMenuOpen, setCreateMenuOpen] = useState(false);
+  const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>('anyone');
+  const [sortOrder, setSortOrder] = useState<SortOrder>('opened');
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => defaultViewModeFor(initialSection));
+  const [hideTemplates, setHideTemplates] = useState<boolean>(() => readHideTemplates());
+
+  // Overlays & modals
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [launcherOpen, setLauncherOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
   const [galleryOpen, setGalleryOpen] = useState(false);
+  const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
+  const [ownerMenuOpen, setOwnerMenuOpen] = useState(false);
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
+  const [storageOpen, setStorageOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [legalKind, setLegalKind] = useState<'privacy' | 'terms' | null>(null);
   const [androidModalOpen, setAndroidModalOpen] = useState(false);
-  const [galleryCategory, setGalleryCategory] = useState<TemplateCategory>('all');
-  const [galleryKind, setGalleryKind] = useState<'all' | DocKind>('all');
-  const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(null);
-  const [profileOpen, setProfileOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
+  const [editProfileOpen, setEditProfileOpen] = useState(false);
+
+  const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(null);
+  const [rowMenu, setRowMenu] = useState<{ doc: DocMeta; x: number; y: number } | null>(null);
+
   const [localUser, setLocalUser] = useState<UserProfile>(() => getLocalUserProfile());
   const user = useMemo(
     () => (auth.user ? authUserToProfile(auth.user) : localUser),
@@ -66,11 +117,29 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const [draftName, setDraftName] = useState(user.name);
   const [draftEmail, setDraftEmail] = useState(user.email);
   const [importBusy, setImportBusy] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const launcherRef = useRef<HTMLDivElement | null>(null);
+  const ownerMenuRef = useRef<HTMLDivElement | null>(null);
+  const sortMenuRef = useRef<HTMLDivElement | null>(null);
+  const templateMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setFilter(initialSection);
+    setViewMode(defaultViewModeFor(initialSection));
   }, [initialSection]);
+
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (launcherRef.current && !launcherRef.current.contains(target)) setLauncherOpen(false);
+      if (ownerMenuRef.current && !ownerMenuRef.current.contains(target)) setOwnerMenuOpen(false);
+      if (sortMenuRef.current && !sortMenuRef.current.contains(target)) setSortMenuOpen(false);
+      if (templateMenuRef.current && !templateMenuRef.current.contains(target)) setTemplateMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, []);
 
   const fetchDocs = async () => {
     setLoading(true);
@@ -89,13 +158,29 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
 
   useEffect(() => {
     fetchDocs();
-    // Re-fetch when the session changes (sign in / sign out / stale token reset)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auth.token]);
 
+  const toggleHideTemplates = () => {
+    setHideTemplates((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(HIDE_TEMPLATES_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+    setTemplateMenuOpen(false);
+  };
+
+  const activeApp: 'all' | DocKind =
+    filter === 'doc' || filter === 'sheet' || filter === 'slide' ? filter : initialSection;
+
   const visibleDocs = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return docs.filter((d) => {
+    const myEmail = user.email.toLowerCase();
+    const filtered = docs.filter((d) => {
       if (filter === 'trash') {
         if (!d.trashed) return false;
       } else {
@@ -104,60 +189,94 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         if (filter === 'sheet' && d.kind !== 'sheet') return false;
         if (filter === 'slide' && d.kind !== 'slide') return false;
         if (filter === 'starred' && !d.starred) return false;
-        if (filter === 'shared' && d.ownerEmail.toLowerCase() === user.email.toLowerCase()) return false;
+        if (filter === 'shared' && d.ownerEmail.toLowerCase() === myEmail) return false;
       }
+      if (ownerFilter === 'me' && d.ownerEmail.toLowerCase() !== myEmail) return false;
+      if (ownerFilter === 'not_me' && d.ownerEmail.toLowerCase() === myEmail) return false;
       if (q) {
         return d.title.toLowerCase().includes(q) || d.ownerName.toLowerCase().includes(q);
       }
       return true;
     });
-  }, [docs, filter, search, user.email]);
 
-  const templates = useMemo(() => {
+    const sorted = [...filtered];
+    if (sortOrder === 'title') {
+      sorted.sort((a, b) => a.title.localeCompare(b.title));
+    } else if (sortOrder === 'modified') {
+      sorted.sort((a, b) => b.updatedAt - a.updatedAt);
+    } else {
+      sorted.sort((a, b) => b.updatedAt - a.updatedAt);
+    }
+    return sorted;
+  }, [docs, filter, ownerFilter, search, sortOrder, user.email]);
+
+  const groupedSheetDocs = useMemo(() => {
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const thirtyDaysAgo = startOfToday - 30 * 86400000;
+
+    const today: DocMeta[] = [];
+    const prev30: DocMeta[] = [];
+    const earlier: DocMeta[] = [];
+
+    for (const d of visibleDocs) {
+      if (d.updatedAt >= startOfToday) today.push(d);
+      else if (d.updatedAt >= thirtyDaysAgo) prev30.push(d);
+      else earlier.push(d);
+    }
+
+    const groups: { key: string; label: string; items: DocMeta[] }[] = [];
+    if (today.length > 0) groups.push({ key: 'today', label: t('groupToday'), items: today });
+    if (prev30.length > 0) groups.push({ key: 'prev30', label: t('groupPrev30'), items: prev30 });
+    if (earlier.length > 0) groups.push({ key: 'earlier', label: t('groupEarlier'), items: earlier });
+    return groups;
+  }, [visibleDocs, t]);
+
+  const stripAspect: 'portrait' | 'sheet' | 'slide' =
+    filter === 'sheet' ? 'sheet' : filter === 'slide' ? 'slide' : 'portrait';
+
+  const stripTemplates = useMemo(() => {
+    const recentIds = readRecentTemplateIds();
     if (filter === 'doc' || filter === 'sheet' || filter === 'slide') {
-      return WORKSPACE_TEMPLATES.filter((t) => t.kind === filter).slice(0, 6);
+      const pool = WORKSPACE_TEMPLATES.filter((tpl) => tpl.kind === filter);
+      const blank = pool.find((tpl) => tpl.category === 'blank');
+      const matched = recentIds
+        .map((id) => pool.find((tpl) => tpl.id === id))
+        .filter((tpl): tpl is TemplateItem => Boolean(tpl && tpl.category !== 'blank'));
+      const rest = pool.filter(
+        (tpl) => tpl.category !== 'blank' && !matched.some((m) => m.id === tpl.id)
+      );
+      return [blank, ...matched, ...rest].filter((x): x is TemplateItem => Boolean(x)).slice(0, 6);
     }
     return [
-      WORKSPACE_TEMPLATES.find((t) => t.id === 'doc-blank')!,
-      WORKSPACE_TEMPLATES.find((t) => t.id === 'sheet-blank')!,
-      WORKSPACE_TEMPLATES.find((t) => t.id === 'slide-blank')!,
-      WORKSPACE_TEMPLATES.find((t) => t.id === 'doc-resume')!,
-      WORKSPACE_TEMPLATES.find((t) => t.id === 'sheet-budget')!,
-      WORKSPACE_TEMPLATES.find((t) => t.id === 'slide-series-a')!,
+      WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'doc-blank')!,
+      WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'sheet-blank')!,
+      WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'slide-blank')!,
+      WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'doc-resume')!,
+      WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'doc-brief')!,
+      WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'doc-notes')!,
     ].filter(Boolean);
   }, [filter]);
 
-  const openTemplateGallery = (cat?: TemplateCategory, kindOverride?: 'all' | DocKind) => {
-    setCreateMenuOpen(false);
-    const resolvedKind: 'all' | DocKind =
-      kindOverride ??
-      (filter === 'doc' || filter === 'sheet' || filter === 'slide' ? filter : 'all');
-    const resolvedCat: TemplateCategory = cat ?? 'all';
-    setGalleryKind(resolvedKind);
-    setGalleryCategory(resolvedCat);
-    setGalleryOpen(true);
-  };
-
-  const createFromTemplate = async (template: TemplateItem, customTitle?: string) => {
-    setCreateMenuOpen(false);
+  const createFromTemplate = async (template: TemplateItem) => {
     setCreatingTemplateId(template.id);
     try {
       const fallbackTitle = template.name.startsWith('Blank')
         ? `Untitled ${template.kind === 'doc' ? 'document' : template.kind === 'sheet' ? 'spreadsheet' : 'presentation'}`
         : template.name;
-      const title = customTitle?.trim() || fallbackTitle;
       const res = await apiFetch('/api/docs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           kind: template.kind,
-          title,
+          title: fallbackTitle,
           ownerName: user.name,
           ownerEmail: user.email,
           templateId: template.id,
         }),
       });
       if (res.ok) {
+        recordRecentTemplateId(template.id);
         const data = (await res.json()) as { doc: DocMeta };
         setGalleryOpen(false);
         onNavigate(`/${data.doc.kind}s/${data.doc.id}`);
@@ -171,8 +290,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     }
   };
 
-  const toggleStar = async (doc: DocMeta, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const toggleStar = async (doc: DocMeta) => {
     const next = !doc.starred;
     setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, starred: next } : d)));
     await apiFetch(`/api/docs/${doc.id}`, {
@@ -182,8 +300,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     });
   };
 
-  const duplicateDoc = async (doc: DocMeta, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const duplicateDoc = async (doc: DocMeta) => {
     const res = await apiFetch(`/api/docs/${doc.id}/duplicate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -191,11 +308,11 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     });
     if (res.ok) {
       await fetchDocs();
+      showSnackbar({ message: `Duplicated “${doc.title}”.`, tone: 'success' });
     }
   };
 
-  const moveToTrash = async (doc: DocMeta, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const moveToTrash = async (doc: DocMeta) => {
     const next = !doc.trashed;
     setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, trashed: next } : d)));
     await apiFetch(`/api/docs/${doc.id}`, {
@@ -203,12 +320,16 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ trashed: next }),
     });
+    showSnackbar({
+      message: next ? `Moved “${doc.title}” to Trash.` : `Restored “${doc.title}”.`,
+      tone: 'info',
+    });
   };
 
-  const deleteForever = async (doc: DocMeta, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const deleteForever = async (doc: DocMeta) => {
     setDocs((prev) => prev.filter((d) => d.id !== doc.id));
     await apiFetch(`/api/docs/${doc.id}`, { method: 'DELETE' });
+    showSnackbar({ message: `Deleted “${doc.title}” permanently.`, tone: 'info' });
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -257,6 +378,8 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
           onNavigate(`/docs/${data.doc.id}`);
         }
       }
+    } catch {
+      showSnackbar({ message: 'Could not import that file.', tone: 'error' });
     } finally {
       setImportBusy(false);
     }
@@ -273,33 +396,93 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     };
     setLocalUser(next);
     saveLocalUserProfile(next);
-    setProfileOpen(false);
+    setEditProfileOpen(false);
+    showSnackbar({ message: 'Profile updated.', tone: 'success' });
   };
 
   const handleSignOut = async () => {
     const previousName = user.name;
     await logoutAccount();
-    setProfileOpen(false);
+    setAccountOpen(false);
     showSnackbar({ message: `Signed out of ${previousName}'s account.`, tone: 'info' });
   };
 
-  const navItems: { key: SidebarFilter; label: string; icon: typeof FolderOpen; route?: string }[] = [
-    { key: 'all', label: t('navAll'), icon: FolderOpen, route: '/' },
-    { key: 'doc', label: t('navDocs'), icon: FileText, route: '/docs' },
-    { key: 'sheet', label: t('navSheets'), icon: Table2, route: '/sheets' },
-    { key: 'slide', label: t('navSlides'), icon: Presentation, route: '/slides' },
-    { key: 'starred', label: t('navStarred'), icon: Star },
-    { key: 'shared', label: t('navShared'), icon: Users },
-    { key: 'trash', label: t('navTrash'), icon: Trash2 },
-  ];
+  const handleDriveComingSoon = () => {
+    showSnackbar({
+      message: 'Drive integration is coming soon — it will connect from the separate Drive repository.',
+      tone: 'info',
+    });
+  };
+
+  const handleNavigateApp = (app: 'all' | DocKind) => {
+    if (app === 'all') onNavigate('/');
+    else onNavigate(`/${app}s`);
+  };
+
+  const openOverflowMenu = (doc: DocMeta, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    setRowMenu({ doc, x: rect.left - 180, y: rect.bottom + 4 });
+  };
+
+  const overflowMenuItems = useMemo<ContextMenuItem[]>(() => {
+    if (!rowMenu) return [];
+    const doc = rowMenu.doc;
+    if (doc.trashed) {
+      return [
+        { label: t('restore'), icon: <RotateCcw className="w-4 h-4" />, onClick: () => moveToTrash(doc) },
+        {
+          label: t('deleteForever'),
+          icon: <Trash2 className="w-4 h-4" />,
+          danger: true,
+          dividerBefore: true,
+          onClick: () => deleteForever(doc),
+        },
+      ];
+    }
+    return [
+      {
+        label: doc.starred ? t('unstarFile') : t('starFile'),
+        icon: <Star className={`w-4 h-4 ${doc.starred ? 'fill-amber-400 text-amber-500' : ''}`} />,
+        onClick: () => toggleStar(doc),
+      },
+      { label: t('duplicate'), icon: <Copy className="w-4 h-4" />, onClick: () => duplicateDoc(doc) },
+      {
+        label: t('moveToTrash'),
+        icon: <Trash2 className="w-4 h-4" />,
+        danger: true,
+        dividerBefore: true,
+        onClick: () => moveToTrash(doc),
+      },
+    ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rowMenu, t]);
+
+  const headerAppTitle =
+    activeApp === 'doc'
+      ? t('navDocs')
+      : activeApp === 'sheet'
+        ? t('navSheets')
+        : activeApp === 'slide'
+          ? t('navSlides')
+          : t('navAll');
+
+  const startNewLabel =
+    filter === 'doc'
+      ? t('startNewDoc')
+      : filter === 'sheet'
+        ? t('startNewSheet')
+        : filter === 'slide'
+          ? t('startNewSlide')
+          : t('startNewFile');
 
   const sectionTitle =
     filter === 'doc'
-      ? t('navDocs')
+      ? t('recentDocs')
       : filter === 'sheet'
-        ? t('navSheets')
+        ? t('recentSheets')
         : filter === 'slide'
-          ? t('navSlides')
+          ? t('recentSlides')
           : filter === 'starred'
             ? t('navStarred')
             : filter === 'shared'
@@ -308,619 +491,885 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                 ? t('navTrash')
                 : t('recentFiles');
 
-  return (
-    <div className="min-h-screen h-screen flex flex-col bg-[#F8FAFD] text-[#1F1F1F] overflow-hidden">
-      {/* Top workspace header */}
-      <header className="h-16 bg-[#F8FAFD] px-4 flex items-center justify-between gap-4 shrink-0 z-20">
+  const ownerLabel =
+    ownerFilter === 'me'
+      ? t('ownedByMe')
+      : ownerFilter === 'not_me'
+        ? t('notOwnedByMe')
+        : t('anyoneOwns');
+
+  const showTemplateBand =
+    !hideTemplates && filter !== 'trash' && filter !== 'starred' && filter !== 'shared';
+
+  const stripGridClass =
+    stripAspect === 'portrait'
+      ? 'flex sm:grid overflow-x-auto sm:overflow-visible thin-scrollbar pb-1 sm:pb-0 -mx-4 px-4 sm:mx-0 sm:px-0 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-3.5 sm:gap-5 [&>button]:w-[138px] sm:[&>button]:w-auto'
+      : 'flex sm:grid overflow-x-auto sm:overflow-visible thin-scrollbar pb-1 sm:pb-0 -mx-4 px-4 sm:mx-0 sm:px-0 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3.5 sm:gap-5 [&>button]:w-[172px] sm:[&>button]:w-auto';
+
+  const cardGridClass =
+    filter === 'slide'
+      ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5'
+      : filter === 'sheet'
+        ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5'
+        : 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4 sm:gap-5';
+
+  const renderToolbarControls = () => (
+    <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+      {/* Owner filter dropdown */}
+      <div className="relative" ref={ownerMenuRef}>
         <button
           type="button"
-          onClick={() => onNavigate('/')}
-          className="flex items-center gap-2.5 shrink-0 whitespace-nowrap"
+          data-testid="owner-filter-trigger"
+          onClick={() => setOwnerMenuOpen((v) => !v)}
+          className="h-9 px-2.5 sm:px-3 rounded-[4px] hover:bg-[#F1F3F4] inline-flex items-center gap-1 text-[13.5px] font-medium text-[#3C4043] whitespace-nowrap cursor-pointer"
         >
-          <WorkdeskMark className="w-7 h-7" />
-          <span className="font-display text-[18px] font-semibold tracking-tight text-[#1F1F1F]">{t('appName')}</span>
+          <span className="hidden sm:inline">{ownerLabel}</span>
+          <span className="sm:hidden">Owner</span>
+          <ChevronDown className="w-4 h-4 text-[#5F6368]" />
         </button>
+        {ownerMenuOpen && (
+          <div
+            role="menu"
+            className="absolute right-0 top-full mt-1 w-48 bg-white rounded-lg shadow-[0_4px_16px_rgba(32,33,36,0.16)] border border-[#E0E0E0] py-1.5 z-40"
+          >
+            {(
+              [
+                { key: 'anyone' as const, label: t('anyoneOwns') },
+                { key: 'me' as const, label: t('ownedByMe') },
+                { key: 'not_me' as const, label: t('notOwnedByMe') },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOwnerFilter(opt.key);
+                  setOwnerMenuOpen(false);
+                }}
+                className="w-full px-3.5 py-2 text-left text-[13.5px] text-[#202124] hover:bg-[#F1F3F4] flex items-center justify-between gap-2 cursor-pointer"
+              >
+                <span>{opt.label}</span>
+                {ownerFilter === opt.key && <Check className="w-4 h-4 text-[#1A73E8]" />}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
 
-        {/* Material 3 Search pill */}
-        <div className="flex-1 max-w-2xl">
-          <div className="relative flex items-center">
-            <Search className="w-4 h-4 text-[#444746] absolute left-4 pointer-events-none" />
+      {/* View toggle (single icon matching reference screenshots) */}
+      <button
+        type="button"
+        data-testid="view-mode-toggle"
+        onClick={() => setViewMode((m) => (m === 'grid' ? 'list' : 'grid'))}
+        aria-label={viewMode === 'grid' ? t('listView') : t('gridView')}
+        title={viewMode === 'grid' ? t('listView') : t('gridView')}
+        className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] transition-colors cursor-pointer"
+      >
+        {viewMode === 'grid' ? <List className="w-5 h-5" /> : <LayoutGrid className="w-5 h-5" />}
+      </button>
+
+      {/* Sort dropdown (A-Z) */}
+      <div className="relative" ref={sortMenuRef}>
+        <button
+          type="button"
+          data-testid="sort-menu-trigger"
+          onClick={() => setSortMenuOpen((v) => !v)}
+          aria-label="Sort options"
+          title="Sort options"
+          className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] transition-colors cursor-pointer"
+        >
+          <ArrowDownAZ className="w-5 h-5" />
+        </button>
+        {sortMenuOpen && (
+          <div
+            role="menu"
+            className="absolute right-0 top-full mt-1 w-48 bg-white rounded-lg shadow-[0_4px_16px_rgba(32,33,36,0.16)] border border-[#E0E0E0] py-1.5 z-40"
+          >
+            {(
+              [
+                { key: 'opened' as const, label: t('sortLastOpened') },
+                { key: 'modified' as const, label: t('sortLastModified') },
+                { key: 'title' as const, label: t('sortTitleAZ') },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setSortOrder(opt.key);
+                  setSortMenuOpen(false);
+                }}
+                className="w-full px-3.5 py-2 text-left text-[13.5px] text-[#202124] hover:bg-[#F1F3F4] flex items-center justify-between gap-2 cursor-pointer"
+              >
+                <span>{opt.label}</span>
+                {sortOrder === opt.key && <Check className="w-4 h-4 text-[#1A73E8]" />}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Folder / Import file button */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".docx,.md,.markdown,.html,.htm,.txt,.csv,.xlsx"
+        onChange={handleImportFile}
+        className="hidden"
+      />
+      <button
+        type="button"
+        data-testid="import-file-button"
+        disabled={importBusy}
+        onClick={() => fileInputRef.current?.click()}
+        aria-label={importBusy ? t('importing') : t('importBtn')}
+        title={importBusy ? t('importing') : 'Open file picker (import .docx, .md, .html, .csv, .xlsx)'}
+        className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] disabled:opacity-50 transition-colors cursor-pointer"
+      >
+        <FolderOpen className="w-5 h-5" />
+      </button>
+    </div>
+  );
+
+  const renderListRow = (doc: DocMeta) => {
+    const isMine = doc.ownerEmail.toLowerCase() === user.email.toLowerCase();
+    return (
+      <div
+        key={doc.id}
+        role={doc.trashed ? undefined : 'button'}
+        tabIndex={doc.trashed ? undefined : 0}
+        onClick={() => !doc.trashed && onNavigate(`/${doc.kind}s/${doc.id}`)}
+        onKeyDown={(e) => {
+          if (!doc.trashed && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            onNavigate(`/${doc.kind}s/${doc.id}`);
+          }
+        }}
+        className={`h-[52px] px-3 sm:px-4 rounded-full grid grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(0,1.8fr)_180px_180px_44px] items-center gap-3 transition-colors ${
+          doc.trashed ? 'opacity-70' : 'hover:bg-[#F1F3F4] cursor-pointer'
+        }`}
+      >
+        <div className="flex items-center gap-3.5 min-w-0">
+          <KindGlyph kind={doc.kind} className="w-5 h-5 shrink-0" />
+          <span className="text-[14px] font-medium text-[#202124] truncate">
+            {doc.title}
+          </span>
+          {doc.sharedWith.length > 0 && (
+            <Users className="w-4 h-4 text-[#5F6368] shrink-0" aria-label="Shared" />
+          )}
+        </div>
+
+        <div className="hidden md:block text-[13px] text-[#5F6368] truncate">
+          {isMine ? t('ownerMe') : doc.ownerName || '—'}
+        </div>
+
+        <div className="hidden md:block text-[13px] text-[#5F6368] tabular-nums truncate">
+          {formatOpenedDate(doc.updatedAt)}
+        </div>
+
+        <div className="flex items-center justify-end">
+          <button
+            type="button"
+            onClick={(e) => openOverflowMenu(doc, e)}
+            aria-label={`More actions for ${doc.title}`}
+            className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#DADCE0]/60 transition-colors cursor-pointer"
+          >
+            <MoreVertical className="w-4.5 h-4.5" />
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-white text-[#202124]">
+      {/* Reference-faithful white top bar (NO Upgrade pill!) */}
+      <header className="sticky top-0 z-30 h-16 bg-white px-2 sm:px-4 flex items-center justify-between gap-2 sm:gap-4 shrink-0">
+        {/* Left: Hamburger + App glyph + App title */}
+        <div className="flex items-center gap-1 sm:gap-2 min-w-0 shrink-0">
+          <button
+            type="button"
+            data-testid="home-menu-button"
+            onClick={() => setDrawerOpen(true)}
+            aria-label="Main menu"
+            className="w-11 h-11 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] transition-colors shrink-0 cursor-pointer"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleNavigateApp(activeApp)}
+            className="flex items-center gap-2.5 pr-2 py-1 rounded-lg hover:bg-[#F8F9FA] transition-colors shrink-0 cursor-pointer"
+          >
+            {activeApp === 'all' ? (
+              <WorkdeskMark className="w-8 h-8 shrink-0" />
+            ) : (
+              <KindGlyph kind={activeApp} className="w-8 h-8 shrink-0" />
+            )}
+            <span className="font-display text-[22px] font-normal tracking-tight text-[#444746] leading-none whitespace-nowrap">
+              {headerAppTitle}
+            </span>
+          </button>
+        </div>
+
+        {/* Center: Rounded search pill (#F0F4F9) on desktop; icon button + expandable bar on mobile */}
+        <div className="hidden sm:flex flex-1 max-w-[720px] px-4">
+          <div className="relative flex items-center w-full bg-[#F0F4F9] focus-within:bg-white focus-within:shadow-[0_1px_1px_0_rgba(65,69,73,.3),0_1px_3px_1px_rgba(65,69,73,.15)] rounded-full h-12 transition-all">
+            <Search className="w-5 h-5 text-[#444746] absolute left-4 pointer-events-none" />
             <input
               type="search"
+              data-testid="home-search-input"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={t('searchFiles')}
-              aria-label={t('searchFiles')}
-              className="w-full h-11 pl-11 pr-4 text-sm bg-[#E9EEF6] border border-transparent focus:border-[#0B57D0] focus:bg-white focus:shadow-[0_1px_6px_rgba(31,31,31,0.12)] rounded-full outline-none transition-all"
+              placeholder={t('searchShort')}
+              aria-label={t('searchShort')}
+              className="w-full h-full bg-transparent pl-12 pr-9 text-[15px] text-[#202124] placeholder:text-[#444746] outline-none rounded-full"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                aria-label="Clear search"
+                className="w-8 h-8 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#E0E0E0]/60 absolute right-1.5 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Right actions */}
-        <div className="flex items-center gap-2 shrink-0">
-          <div className="hidden sm:flex">
-            <LanguageSwitcher />
-          </div>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".docx,.md,.markdown,.html,.htm,.txt,.csv,.xlsx"
-            onChange={handleImportFile}
-            className="hidden"
-          />
+        {/* Right: Mobile Search Toggle + 3x3 App Launcher + Profile Avatar */}
+        <div className="flex items-center gap-0.5 sm:gap-2 shrink-0 pr-1">
           <button
             type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={importBusy}
-            className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 text-[13px] font-medium text-[#1F1F1F] border border-[#D7DBE0] bg-white rounded-full hover:bg-[#EDF2FA] transition-colors whitespace-nowrap"
+            data-testid="mobile-search-toggle"
+            onClick={() => setMobileSearchOpen((v) => !v)}
+            aria-label={t('searchShort')}
+            className="sm:hidden w-10 h-10 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] transition-colors cursor-pointer"
           >
-            <Upload className="w-3.5 h-3.5" />
-            <span>{importBusy ? t('importing') : t('importBtn')}</span>
+            <Search className="w-5 h-5" />
           </button>
-
-          {!auth.user && (
+          <div className="relative" ref={launcherRef}>
             <button
               type="button"
-              onClick={() => setAuthOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-[13px] font-medium text-[#0B57D0] border border-[#C2D7F5] bg-[#EDF2FA] rounded-full hover:bg-[#DCE7F9] transition-colors whitespace-nowrap"
+              data-testid="app-launcher-button"
+              onClick={() => {
+                setAccountOpen(false);
+                setLauncherOpen((v) => !v);
+              }}
+              aria-label="Apps"
+              title="Workspace apps"
+              className="w-10 h-10 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] transition-colors cursor-pointer"
             >
-              <LogIn className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Sign in</span>
+              <svg viewBox="0 0 24 24" className="w-5 h-5 fill-current" aria-hidden="true">
+                <circle cx="5" cy="5" r="2" />
+                <circle cx="12" cy="5" r="2" />
+                <circle cx="19" cy="5" r="2" />
+                <circle cx="5" cy="12" r="2" />
+                <circle cx="12" cy="12" r="2" />
+                <circle cx="19" cy="12" r="2" />
+                <circle cx="5" cy="19" r="2" />
+                <circle cx="12" cy="19" r="2" />
+                <circle cx="19" cy="19" r="2" />
+              </svg>
             </button>
-          )}
+
+            {launcherOpen && (
+              <div
+                role="menu"
+                data-testid="app-launcher-popover"
+                className="absolute right-0 top-full mt-2 w-[264px] bg-[#E9EEF6] rounded-[24px] p-3 shadow-[0_6px_24px_rgba(31,31,31,0.18)] z-50 animate-m3-pop"
+              >
+                <div className="bg-white rounded-[20px] p-3 grid grid-cols-3 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLauncherOpen(false);
+                      handleNavigateApp('all');
+                    }}
+                    className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-[#F0F4F9] cursor-pointer"
+                  >
+                    <WorkdeskMark className="w-8 h-8" />
+                    <span className="text-[12px] text-[#202124] truncate max-w-full">{t('navAll')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLauncherOpen(false);
+                      handleNavigateApp('doc');
+                    }}
+                    className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-[#F0F4F9] cursor-pointer"
+                  >
+                    <KindGlyph kind="doc" className="w-8 h-8" />
+                    <span className="text-[12px] text-[#202124]">{t('navDocs')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLauncherOpen(false);
+                      handleNavigateApp('sheet');
+                    }}
+                    className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-[#F0F4F9] cursor-pointer"
+                  >
+                    <KindGlyph kind="sheet" className="w-8 h-8" />
+                    <span className="text-[12px] text-[#202124]">{t('navSheets')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLauncherOpen(false);
+                      handleNavigateApp('slide');
+                    }}
+                    className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-[#F0F4F9] cursor-pointer"
+                  >
+                    <KindGlyph kind="slide" className="w-8 h-8" />
+                    <span className="text-[12px] text-[#202124]">{t('navSlides')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLauncherOpen(false);
+                      handleDriveComingSoon();
+                    }}
+                    className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-[#F0F4F9] cursor-pointer"
+                  >
+                    <DriveGlyph className="w-8 h-8" />
+                    <span className="text-[12px] text-[#202124]">Drive</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
+            data-account-trigger="true"
+            data-testid="account-avatar-button"
             onClick={() => {
-              setDraftName(user.name);
-              setDraftEmail(user.email);
-              setProfileOpen(true);
+              setLauncherOpen(false);
+              setAccountOpen((v) => !v);
             }}
-            aria-label={`${t('profileTitle')}: ${user.name}`}
+            aria-label={`Account: ${user.name}`}
             title={`${user.name} (${user.email})`}
             style={{ backgroundColor: user.color }}
-            className="w-9 h-9 rounded-full text-white text-xs font-semibold flex items-center justify-center shrink-0 hover:opacity-90 transition-opacity"
+            className="w-9 h-9 rounded-full text-white text-[13px] font-medium flex items-center justify-center shrink-0 hover:opacity-90 transition-opacity cursor-pointer"
           >
             {getInitials(user.name)}
           </button>
         </div>
       </header>
 
-      <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Material 3 Navigation Rail / Sidebar */}
-        <aside className="hidden md:flex flex-col w-[236px] shrink-0 bg-[#F8FAFD] px-3 pb-4 pt-1 gap-4">
-          <div className="relative">
+      {/* Expandable mobile search bar */}
+      {mobileSearchOpen && (
+        <div className="sm:hidden px-3 pb-3 bg-white border-b border-[#E8EAED]">
+          <div className="relative flex items-center w-full bg-[#F0F4F9] focus-within:bg-white focus-within:shadow-[0_1px_4px_rgba(32,33,36,0.16)] rounded-full h-11">
+            <Search className="w-4.5 h-4.5 text-[#444746] absolute left-4 pointer-events-none" />
+            <input
+              type="search"
+              autoFocus
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={t('searchFiles')}
+              aria-label={t('searchShort')}
+              className="w-full h-full bg-transparent pl-11 pr-10 text-[15px] text-[#202124] placeholder:text-[#5F6368] outline-none rounded-full"
+            />
             <button
               type="button"
-              onClick={() => setCreateMenuOpen((v) => !v)}
-              className="inline-flex items-center justify-center gap-2.5 px-5 py-3.5 rounded-2xl bg-white hover:bg-[#EDF2FA] text-[#1F1F1F] text-sm font-medium shadow-[0_1px_4px_rgba(31,31,31,0.14)] border border-[#E1E3E1]/60 transition-colors"
+              onClick={() => {
+                setSearch('');
+                setMobileSearchOpen(false);
+              }}
+              aria-label="Close search"
+              className="w-8 h-8 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#E0E0E0]/60 absolute right-1.5 cursor-pointer"
             >
-              <Plus className="w-5 h-5 text-[#0B57D0]" />
-              <span>{t('newFile')}</span>
-            </button>
-            {createMenuOpen && (
-              <div
-                role="menu"
-                className="absolute left-0 right-0 top-full mt-2 bg-white border border-[#E1E3E1] rounded-2xl shadow-[0_8px_24px_rgba(31,31,31,0.14)] py-1.5 z-30"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => createFromTemplate(WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'doc-blank')!)}
-                  className="w-full flex items-center gap-2.5 px-3.5 py-2 text-sm text-[#1F1F1F] hover:bg-[#EDF2FA]"
-                >
-                  <KindGlyph kind="doc" className="w-5 h-5" />
-                  <span>{t('document')}</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => createFromTemplate(WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'sheet-blank')!)}
-                  className="w-full flex items-center gap-2.5 px-3.5 py-2 text-sm text-[#1F1F1F] hover:bg-[#EDF4EE]"
-                >
-                  <KindGlyph kind="sheet" className="w-5 h-5" />
-                  <span>{t('spreadsheet')}</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => createFromTemplate(WORKSPACE_TEMPLATES.find((tpl) => tpl.id === 'slide-blank')!)}
-                  className="w-full flex items-center gap-2.5 px-3.5 py-2 text-sm text-[#1F1F1F] hover:bg-[#F6F2EC]"
-                >
-                  <KindGlyph kind="slide" className="w-5 h-5" />
-                  <span>{t('presentation')}</span>
-                </button>
-                <div className="my-1 border-t border-[#E8EAED]" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => openTemplateGallery('all', 'all')}
-                  className="w-full flex items-center gap-2.5 px-3.5 py-2 text-sm text-[#1F1F1F] hover:bg-[#EDF2FA]"
-                >
-                  <LayoutTemplate className="w-4 h-4 text-[#444746] ml-0.5 mr-0.5 shrink-0" />
-                  <span className="truncate">{t('templateGalleryMenu')}</span>
-                </button>
-              </div>
-            )}
-          </div>
-
-          <nav aria-label="Workspace folders" className="flex-1 space-y-0.5">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const active = filter === item.key;
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => {
-                    if (item.route) onNavigate(item.route);
-                    else setFilter(item.key);
-                  }}
-                  className={`w-full flex items-center gap-3 px-3.5 py-2 rounded-full text-[13px] font-medium transition-colors ${
-                    active
-                      ? 'bg-[#C2E7FF] text-[#001D35]'
-                      : 'text-[#444746] hover:bg-[#E9EEF6] hover:text-[#1F1F1F]'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
-                </button>
-              );
-            })}
-          </nav>
-
-          <div className="space-y-2.5 pt-3 border-t border-[#E1E3E1]">
-            <button
-              type="button"
-              data-testid="open-android-apps"
-              onClick={() => setAndroidModalOpen(true)}
-              className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl bg-[#EDF2FA] hover:bg-[#DCE7F9] text-[#0B57D0] text-xs font-semibold transition-colors text-left cursor-pointer"
-            >
-              <Smartphone className="w-4 h-4 shrink-0" />
-              <div className="min-w-0">
-                <div className="truncate">Android Apps</div>
-                <div className="text-[10px] font-normal text-[#3C567E] truncate">Scripta · Rationes · Demonstratio</div>
-              </div>
-            </button>
-            <div className="px-3 text-xs text-[#5F6368]">
-              <div className="tabular-nums font-medium">{docs.filter((d) => !d.trashed).length} {t('activeFiles')}</div>
-              <div className="mt-0.5">{t('offlineReady')}</div>
-            </div>
-          </div>
-        </aside>
-
-        {/* Main workspace content */}
-        <main className="flex-1 overflow-y-auto thin-scrollbar bg-white md:rounded-tl-2xl md:border-t md:border-l md:border-[#E1E3E1]">
-          {/* Mobile filter strip */}
-          <div className="md:hidden flex items-center gap-1.5 px-4 pt-3 pb-1 overflow-x-auto thin-scrollbar">
-            <LanguageSwitcher compact />
-            {(['all', 'doc', 'sheet', 'slide', 'starred'] as const).map((key) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setFilter(key)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-full whitespace-nowrap shrink-0 ${
-                  filter === key ? 'bg-[#C2E7FF] text-[#001D35]' : 'bg-white text-[#444746] border border-[#D7DBE0]'
-                }`}
-              >
-                {key === 'all' ? t('navAll') : key === 'doc' ? t('navDocs') : key === 'sheet' ? t('navSheets') : key === 'slide' ? t('navSlides') : t('navStarred')}
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => setAndroidModalOpen(true)}
-              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-full whitespace-nowrap shrink-0 bg-[#EDF2FA] text-[#0B57D0]"
-            >
-              <Smartphone className="w-3.5 h-3.5" />
-              <span>Android</span>
+              <X className="w-4 h-4" />
             </button>
           </div>
+        </div>
+      )}
 
-          <div className="max-w-6xl mx-auto px-4 sm:px-8 py-6 space-y-8">
-            {/* Template Gallery */}
-            {filter !== 'trash' && filter !== 'starred' && filter !== 'shared' && (
-              <section aria-label="Start a new file">
-                <div className="flex items-center justify-between mb-3 gap-3">
-                  <h2 className="font-display text-sm font-semibold text-[#444746]">{t('startNewFile')}</h2>
+      {/* Full-width #F1F3F4 Template Gallery Band */}
+      {showTemplateBand && (
+        <section
+          aria-label={startNewLabel}
+          className="w-full bg-[#F1F3F4] border-b border-[#E0E0E0]/50"
+        >
+          <div className="max-w-[1150px] mx-auto px-4 sm:px-6 pt-4 pb-6">
+            <div className="flex items-center justify-between gap-2 mb-3.5">
+              <h2 className="text-[15px] sm:text-[16px] font-normal text-[#202124] truncate">
+                <span className="hidden sm:inline">{startNewLabel}</span>
+                <span className="sm:hidden">Start new</span>
+              </h2>
+
+              <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                <button
+                  type="button"
+                  data-testid="open-template-gallery"
+                  onClick={() => setGalleryOpen(true)}
+                  className="h-9 px-3 rounded-[4px] hover:bg-[#E2E5E9] inline-flex items-center gap-2 text-[14px] font-medium text-[#202124] transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <span>{t('templateGallery')}</span>
+                  <ChevronsUpDown className="w-4 h-4 text-[#5F6368]" />
+                </button>
+
+                <span className="h-5 w-px bg-[#DADCE0] mx-1 hidden sm:block" aria-hidden="true" />
+
+                <div className="relative" ref={templateMenuRef}>
                   <button
                     type="button"
-                    data-testid="open-template-gallery"
-                    onClick={() => openTemplateGallery()}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-[#1F1F1F] bg-white border border-[#D7DBE0] hover:bg-[#EDF2FA] rounded-full transition-colors whitespace-nowrap cursor-pointer"
+                    onClick={() => setTemplateMenuOpen((v) => !v)}
+                    aria-label="Template options"
+                    className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#E2E5E9] transition-colors cursor-pointer"
                   >
-                    <LayoutTemplate className="w-3.5 h-3.5" />
-                    <span>{t('templateGallery')}</span>
+                    <MoreVertical className="w-4.5 h-4.5" />
                   </button>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                  {templates.map((tpl) => (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      disabled={Boolean(creatingTemplateId)}
-                      onClick={() => createFromTemplate(tpl)}
-                      className="group text-left bg-white border border-slate-200 rounded-lg p-2 hover:border-slate-400 disabled:opacity-60 transition-colors flex flex-col gap-2"
+                  {templateMenuOpen && (
+                    <div
+                      role="menu"
+                      className="absolute right-0 top-full mt-1 w-48 bg-white rounded-lg shadow-[0_4px_16px_rgba(32,33,36,0.16)] border border-[#E0E0E0] py-1.5 z-40"
                     >
-                      <div className="w-full overflow-hidden rounded-md">
-                        <TemplatePreview template={tpl} size="card" />
-                      </div>
-                      <div className="min-w-0 px-0.5 pb-0.5">
-                        <div className="text-[12.5px] font-medium text-slate-900 truncate">{tpl.name}</div>
-                        <div className="text-[11px] text-slate-500 truncate mt-0.5">{tpl.subtitle}</div>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {/* File list / grid */}
-            <section aria-label={sectionTitle}>
-              <div className="flex items-center justify-between mb-3 gap-4">
-                <h1 className="font-display text-lg font-semibold text-slate-900">{sectionTitle}</h1>
-                <div className="inline-flex items-center p-0.5 bg-slate-200/70 rounded-lg shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('grid')}
-                    aria-label="Grid view"
-                    className={`p-1.5 rounded-md transition-colors ${viewMode === 'grid' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
-                  >
-                    <LayoutGrid className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('list')}
-                    aria-label="List view"
-                    className={`p-1.5 rounded-md transition-colors ${viewMode === 'list' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
-                  >
-                    <List className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              {loading ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                  {[0, 1, 2].map((i) => (
-                    <div key={i} className="h-32 rounded-lg bg-white border border-slate-200 animate-pulse p-4" />
-                  ))}
-                </div>
-              ) : error ? (
-                <div className="bg-white border border-red-200 rounded-lg p-6 text-center">
-                  <p className="text-sm text-red-700 font-medium">{error}</p>
-                  <button
-                    type="button"
-                    onClick={fetchDocs}
-                    className="mt-3 px-4 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-md"
-                  >
-                    Try again
-                  </button>
-                </div>
-              ) : visibleDocs.length === 0 ? (
-                <div className="bg-white border border-[#E1E3E1] rounded-2xl p-10 text-center space-y-3">
-                  <p className="text-sm font-medium text-[#1F1F1F]">
-                    {search.trim() ? t('noFilesMatch') : t('noFilesYet')}
-                  </p>
-                  <p className="text-xs text-[#5F6368]">
-                    {filter === 'trash'
-                      ? t('emptyTrashHint')
-                      : t('emptyCreateHint')}
-                  </p>
-                  {filter !== 'trash' && (
-                    <button
-                      type="button"
-                      onClick={() => openTemplateGallery('all')}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0B57D0] hover:bg-[#0842A0] rounded-full transition-colors cursor-pointer"
-                    >
-                      <LayoutTemplate className="w-3.5 h-3.5" />
-                      <span>{t('templateGallery')}</span>
-                    </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={toggleHideTemplates}
+                        className="w-full px-3.5 py-2 text-left text-[13.5px] text-[#202124] hover:bg-[#F1F3F4] flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <EyeOff className="w-4 h-4 text-[#5F6368]" />
+                        <span>{t('hideTemplates')}</span>
+                      </button>
+                    </div>
                   )}
                 </div>
-              ) : viewMode === 'grid' ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                  {visibleDocs.map((doc) => (
-                    <div
-                      key={doc.id}
-                      onClick={() => !doc.trashed && onNavigate(`/${doc.kind}s/${doc.id}`)}
-                      role={doc.trashed ? undefined : 'button'}
-                      tabIndex={doc.trashed ? undefined : 0}
-                      onKeyDown={(e) => {
-                        if (!doc.trashed && (e.key === 'Enter' || e.key === ' ')) {
-                          e.preventDefault();
-                          onNavigate(`/${doc.kind}s/${doc.id}`);
-                        }
-                      }}
-                      className={`group bg-white border border-slate-200 rounded-lg p-4 transition-colors flex flex-col justify-between gap-4 ${
-                        doc.trashed ? 'opacity-80' : 'hover:border-slate-400 cursor-pointer'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex items-start gap-3 min-w-0">
-                          <KindGlyph kind={doc.kind} className="w-7 h-7 shrink-0 mt-0.5" />
-                          <div className="min-w-0">
-                            <h3 className="font-display text-[15px] font-semibold text-slate-900 truncate">
-                              {doc.title}
-                            </h3>
-                            <p className="text-xs text-slate-500 mt-1 tabular-nums truncate">
-                              {kindLabel(doc.kind)} · {doc.ownerName} · {formatRelativeTime(doc.updatedAt)}
-                            </p>
-                          </div>
-                        </div>
-
-                        {!doc.trashed && (
-                          <button
-                            type="button"
-                            onClick={(e) => toggleStar(doc, e)}
-                            aria-label={doc.starred ? `Unstar ${doc.title}` : `Star ${doc.title}`}
-                            className="p-1 rounded hover:bg-slate-100 text-slate-400 hover:text-amber-500 shrink-0"
-                          >
-                            <Star className={`w-4 h-4 ${doc.starred ? 'fill-amber-400 text-amber-500' : ''}`} />
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="flex items-center justify-between pt-2.5 border-t border-slate-100 text-xs text-slate-500">
-                        <span className="truncate">
-                          {doc.sharedWith.length > 0 ? `${t('sharedWith')} ${doc.sharedWith.length}` : t('privateWorkspace')}
-                        </span>
-                        <div className="flex items-center gap-1 shrink-0">
-                          {doc.trashed ? (
-                            <>
-                              <button
-                                type="button"
-                                onClick={(e) => moveToTrash(doc, e)}
-                                aria-label={`Restore ${doc.title}`}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded text-slate-700 hover:bg-slate-100"
-                              >
-                                <RotateCcw className="w-3.5 h-3.5" />
-                                {t('restore')}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => deleteForever(doc, e)}
-                                aria-label={`Delete ${doc.title} permanently`}
-                                className="px-2 py-1 rounded text-red-600 hover:bg-red-50"
-                              >
-                                {t('deleteForever')}
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                onClick={(e) => duplicateDoc(doc, e)}
-                                aria-label={`Duplicate ${doc.title}`}
-                                title="Duplicate"
-                                className="p-1.5 rounded hover:bg-slate-100 text-slate-500 hover:text-slate-900"
-                              >
-                                <Copy className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => moveToTrash(doc, e)}
-                                aria-label={`Move ${doc.title} to trash`}
-                                title="Move to trash"
-                                className="p-1.5 rounded hover:bg-slate-100 text-slate-500 hover:text-red-600"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-slate-50/60">
-                        <th className="py-2.5 px-4">Name</th>
-                        <th className="py-2.5 px-3 hidden sm:table-cell">Type</th>
-                        <th className="py-2.5 px-3 hidden md:table-cell">Owner</th>
-                        <th className="py-2.5 px-3">Last edited</th>
-                        <th className="py-2.5 px-4 text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 text-sm">
-                      {visibleDocs.map((doc) => (
-                        <tr
-                          key={doc.id}
-                          onClick={() => !doc.trashed && onNavigate(`/${doc.kind}s/${doc.id}`)}
-                          className={`hover:bg-slate-50 transition-colors ${doc.trashed ? 'opacity-75' : 'cursor-pointer'}`}
-                        >
-                          <td className="py-2.5 px-4">
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <KindGlyph kind={doc.kind} className="w-5 h-5 shrink-0" />
-                              <span className="font-medium text-slate-900 truncate">{doc.title}</span>
-                            </div>
-                          </td>
-                          <td className="py-2.5 px-3 text-xs text-slate-600 hidden sm:table-cell">{kindLabel(doc.kind)}</td>
-                          <td className="py-2.5 px-3 text-xs text-slate-600 hidden md:table-cell">{doc.ownerName}</td>
-                          <td className="py-2.5 px-3 text-xs text-slate-500 tabular-nums whitespace-nowrap">
-                            {formatRelativeTime(doc.updatedAt)}
-                          </td>
-                          <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1">
-                              {!doc.trashed ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => toggleStar(doc, e)}
-                                    aria-label={doc.starred ? `Unstar ${doc.title}` : `Star ${doc.title}`}
-                                    className="p-1 rounded hover:bg-slate-200/60"
-                                  >
-                                    <Star className={`w-3.5 h-3.5 ${doc.starred ? 'fill-amber-400 text-amber-500' : 'text-slate-400'}`} />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => moveToTrash(doc, e)}
-                                    aria-label={`Move ${doc.title} to trash`}
-                                    className="p-1 rounded hover:bg-slate-200/60 text-slate-400 hover:text-red-600"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </>
-                              ) : (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => moveToTrash(doc, e)}
-                                    className="text-xs font-medium text-slate-700 px-2 py-1 rounded hover:bg-slate-100"
-                                  >
-                                    Restore
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => deleteForever(doc, e)}
-                                    className="text-xs font-medium text-red-600 px-2 py-1 rounded hover:bg-red-50"
-                                  >
-                                    Delete
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-          </div>
-        </main>
-      </div>
-
-      {/* Account / collaborator identity modal */}
-      {profileOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="profile-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
-          onClick={() => setProfileOpen(false)}
-        >
-          {auth.user ? (
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-sm bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden"
-            >
-              <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-                <h2 id="profile-modal-title" className="font-display text-base font-semibold text-slate-900">
-                  Account
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => setProfileOpen(false)}
-                  aria-label="Close account dialog"
-                  className="p-1 text-slate-400 hover:text-slate-700"
-                >
-                  <X className="w-4 h-4" />
-                </button>
               </div>
-              <div className="p-5 space-y-4">
-                <div className="flex items-center gap-3">
-                  <div
-                    style={{ backgroundColor: user.color }}
-                    className="w-11 h-11 rounded-full text-white text-sm font-semibold flex items-center justify-center shrink-0"
+            </div>
+
+            <div className={stripGridClass}>
+              {stripTemplates.map((tpl) => (
+                <HomeTemplateCard
+                  key={tpl.id}
+                  template={tpl}
+                  aspect={stripAspect}
+                  disabled={Boolean(creatingTemplateId)}
+                  onClick={() => createFromTemplate(tpl)}
+                />
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Main white recent files section */}
+      <main className="flex-1 bg-white">
+        <div className="max-w-[1150px] mx-auto px-4 sm:px-6 py-5 sm:py-6">
+          {/* Show templates restore affordance if hidden */}
+          {hideTemplates && filter !== 'trash' && filter !== 'starred' && filter !== 'shared' && (
+            <div className="mb-3 flex justify-end">
+              <button
+                type="button"
+                onClick={toggleHideTemplates}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12.5px] font-medium text-[#1A73E8] hover:bg-[#E8F0FE] transition-colors cursor-pointer"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>{t('showTemplates')}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Header toolbar row */}
+          {viewMode === 'list' && filter === 'sheet' && groupedSheetDocs.length > 0 ? (
+            <div className="grid grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(0,1.8fr)_180px_180px_auto] items-center gap-3 pb-3 px-2 sm:px-4">
+              <h1 className="text-[15px] font-medium text-[#202124]">
+                {groupedSheetDocs[0].label}
+              </h1>
+              <div className="hidden md:flex items-center">
+                {/* Owner dropdown aligned over Owner column */}
+                <div className="relative" ref={ownerMenuRef}>
+                  <button
+                    type="button"
+                    data-testid="owner-filter-trigger"
+                    onClick={() => setOwnerMenuOpen((v) => !v)}
+                    className="h-9 px-2.5 rounded-[4px] hover:bg-[#F1F3F4] inline-flex items-center gap-1 text-[13.5px] font-medium text-[#3C4043] whitespace-nowrap cursor-pointer"
                   >
-                    {getInitials(user.name)}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-slate-900 truncate">{user.name}</div>
-                    <div className="text-xs text-slate-500 truncate">{user.email}</div>
-                    <div className="text-[11px] text-slate-400 truncate">
-                      {auth.user.role} · connected to workspace server
+                    <span>{ownerLabel}</span>
+                    <ChevronDown className="w-4 h-4 text-[#5F6368]" />
+                  </button>
+                  {ownerMenuOpen && (
+                    <div
+                      role="menu"
+                      className="absolute left-0 top-full mt-1 w-48 bg-white rounded-lg shadow-[0_4px_16px_rgba(32,33,36,0.16)] border border-[#E0E0E0] py-1.5 z-40"
+                    >
+                      {(
+                        [
+                          { key: 'anyone' as const, label: t('anyoneOwns') },
+                          { key: 'me' as const, label: t('ownedByMe') },
+                          { key: 'not_me' as const, label: t('notOwnedByMe') },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOwnerFilter(opt.key);
+                            setOwnerMenuOpen(false);
+                          }}
+                          className="w-full px-3.5 py-2 text-left text-[13.5px] text-[#202124] hover:bg-[#F1F3F4] flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <span>{opt.label}</span>
+                          {ownerFilter === opt.key && <Check className="w-4 h-4 text-[#1A73E8]" />}
+                        </button>
+                      ))}
                     </div>
-                  </div>
+                  )}
                 </div>
-                <p className="text-xs leading-relaxed text-slate-500">
-                  Documents, comments and live cursors are linked to this account. Signing out returns to the
-                  local demo identity.
-                </p>
+              </div>
+              <div className="hidden md:block text-[13.5px] font-medium text-[#3C4043] truncate">
+                {t('lastOpenedByMe')}
+              </div>
+              <div className="flex items-center gap-1 justify-end">
                 <button
                   type="button"
-                  onClick={handleSignOut}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100"
+                  data-testid="view-mode-toggle"
+                  onClick={() => setViewMode('grid')}
+                  aria-label={t('gridView')}
+                  title={t('gridView')}
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] transition-colors cursor-pointer"
                 >
-                  <LogOut className="w-4 h-4" />
-                  Sign out
+                  <LayoutGrid className="w-5 h-5" />
+                </button>
+                <div className="relative" ref={sortMenuRef}>
+                  <button
+                    type="button"
+                    data-testid="sort-menu-trigger"
+                    onClick={() => setSortMenuOpen((v) => !v)}
+                    aria-label="Sort options"
+                    className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] transition-colors cursor-pointer"
+                  >
+                    <ArrowDownAZ className="w-5 h-5" />
+                  </button>
+                  {sortMenuOpen && (
+                    <div
+                      role="menu"
+                      className="absolute right-0 top-full mt-1 w-48 bg-white rounded-lg shadow-[0_4px_16px_rgba(32,33,36,0.16)] border border-[#E0E0E0] py-1.5 z-40"
+                    >
+                      {(
+                        [
+                          { key: 'opened' as const, label: t('sortLastOpened') },
+                          { key: 'modified' as const, label: t('sortLastModified') },
+                          { key: 'title' as const, label: t('sortTitleAZ') },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setSortOrder(opt.key);
+                            setSortMenuOpen(false);
+                          }}
+                          className="w-full px-3.5 py-2 text-left text-[13.5px] text-[#202124] hover:bg-[#F1F3F4] flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <span>{opt.label}</span>
+                          {sortOrder === opt.key && <Check className="w-4 h-4 text-[#1A73E8]" />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".docx,.md,.markdown,.html,.htm,.txt,.csv,.xlsx"
+                  onChange={handleImportFile}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  data-testid="import-file-button"
+                  disabled={importBusy}
+                  onClick={() => fileInputRef.current?.click()}
+                  aria-label={t('importBtn')}
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] transition-colors cursor-pointer"
+                >
+                  <FolderOpen className="w-5 h-5" />
                 </button>
               </div>
             </div>
           ) : (
-            <form
-              onSubmit={saveProfile}
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-sm bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden"
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <h1 className="text-[15px] sm:text-[16px] font-medium text-[#202124] truncate">
+                <span className="hidden sm:inline">{sectionTitle}</span>
+                <span className="sm:hidden">
+                  {filter === 'starred' || filter === 'shared' || filter === 'trash'
+                    ? sectionTitle
+                    : 'Recent'}
+                </span>
+              </h1>
+              {renderToolbarControls()}
+            </div>
+          )}
+
+          {/* Content States */}
+          {loading ? (
+            <div className={cardGridClass}>
+              {[0, 1, 2, 3].map((i) => (
+                <div
+                  key={i}
+                  className="aspect-[3/4] rounded-[4px] bg-[#F8F9FA] border border-[#E0E0E0] animate-pulse"
+                />
+              ))}
+            </div>
+          ) : error ? (
+            <div className="border border-[#E0E0E0] rounded-[4px] py-12 px-6 text-center space-y-3">
+              <p className="text-[15px] text-[#C5221F] font-medium">{error}</p>
+              <button
+                type="button"
+                onClick={fetchDocs}
+                className="px-5 py-2 text-[13.5px] font-medium bg-[#1A73E8] text-white rounded-full hover:bg-[#1765CC] cursor-pointer"
+              >
+                Try again
+              </button>
+            </div>
+          ) : visibleDocs.length === 0 ? (
+            <div
+              data-testid="home-empty-state"
+              className="border border-[#E0E0E0] rounded-[4px] bg-white py-12 px-6 text-center space-y-1.5"
             >
-              <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-                <h2 id="profile-modal-title" className="font-display text-base font-semibold text-slate-900">
-                  Collaborator profile
-                </h2>
-                <button type="button" onClick={() => setProfileOpen(false)} aria-label="Close profile dialog" className="p-1 text-slate-400 hover:text-slate-700">
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="p-5 space-y-4">
-                <p className="text-xs text-slate-500">
-                  You are using a local demo identity. Your name and email identify your live cursor and comments across open sessions.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProfileOpen(false);
-                    setAuthOpen(true);
-                  }}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium text-[#0B57D0] bg-[#EDF2FA] border border-[#C2D7F5] rounded-lg hover:bg-[#DCE7F9]"
-                >
-                  <LogIn className="w-4 h-4" />
-                  Sign in or create an account
-                </button>
-                <div>
-                  <label htmlFor="profile-name" className="block text-xs font-medium text-slate-700 mb-1">Display name</label>
-                  <input
-                    id="profile-name"
-                    type="text"
-                    value={draftName}
-                    onChange={(e) => setDraftName(e.target.value)}
-                    className="w-full text-sm px-3 py-2 border border-slate-200 rounded-lg focus:border-blue-500 outline-none"
-                  />
+              <p className="text-[16px] font-normal text-[#202124]">
+                {search.trim()
+                  ? t('noFilesMatch')
+                  : filter === 'slide'
+                    ? t('noPresentationsYet')
+                    : t('noFilesYet')}
+              </p>
+              <p className="text-[14px] text-[#5F6368]">
+                {filter === 'trash'
+                  ? t('emptyTrashHint')
+                  : filter === 'slide'
+                    ? t('noPresentationsHint')
+                    : t('emptyCreateHint')}
+              </p>
+            </div>
+          ) : viewMode === 'grid' ? (
+            <div className={cardGridClass}>
+              {visibleDocs.map((doc) => {
+                const previewAspect =
+                  filter === 'slide'
+                    ? 'aspect-[16/9]'
+                    : filter === 'sheet'
+                      ? 'aspect-[16/10]'
+                      : 'aspect-[3/4]';
+                return (
+                  <div
+                    key={doc.id}
+                    role={doc.trashed ? undefined : 'button'}
+                    tabIndex={doc.trashed ? undefined : 0}
+                    onClick={() => !doc.trashed && onNavigate(`/${doc.kind}s/${doc.id}`)}
+                    onKeyDown={(e) => {
+                      if (!doc.trashed && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        onNavigate(`/${doc.kind}s/${doc.id}`);
+                      }
+                    }}
+                    className={`group rounded-[4px] border border-[#DFE1E5] bg-white overflow-hidden transition-colors flex flex-col ${
+                      doc.trashed
+                        ? 'opacity-75'
+                        : filter === 'sheet'
+                          ? 'hover:border-[#0F9D58] cursor-pointer'
+                          : filter === 'slide'
+                            ? 'hover:border-[#E37400] cursor-pointer'
+                            : 'hover:border-[#1A73E8] cursor-pointer'
+                    }`}
+                  >
+                    <div className={`w-full ${previewAspect} overflow-hidden bg-[#F8F9FA]`}>
+                      <DocCardPreview doc={doc} />
+                    </div>
+
+                    <div className="border-t border-[#DFE1E5] px-3.5 py-2.5 bg-white flex flex-col gap-1">
+                      <div className="text-[13.5px] font-medium text-[#202124] truncate">
+                        {doc.title}
+                      </div>
+                      <div className="flex items-center justify-between gap-2 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <KindGlyph kind={doc.kind} className="w-4 h-4 shrink-0" />
+                          {doc.sharedWith.length > 0 && (
+                            <Users className="w-3.5 h-3.5 text-[#5F6368] shrink-0" aria-label="Shared" />
+                          )}
+                          <span className="text-[12px] text-[#5F6368] tabular-nums truncate">
+                            {t('openedPrefix')} {formatOpenedDate(doc.updatedAt)}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => openOverflowMenu(doc, e)}
+                          aria-label={`More actions for ${doc.title}`}
+                          className="w-7 h-7 -mr-1.5 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] shrink-0 cursor-pointer"
+                        >
+                          <MoreVertical className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : filter === 'sheet' ? (
+            <div className="space-y-4">
+              {groupedSheetDocs.map((group, groupIdx) => (
+                <div key={group.key}>
+                  {groupIdx > 0 && (
+                    <h2 className="text-[14px] font-medium text-[#202124] px-3 sm:px-4 pt-2 pb-2">
+                      {group.label}
+                    </h2>
+                  )}
+                  <div className="space-y-0.5">{group.items.map(renderListRow)}</div>
                 </div>
-                <div>
-                  <label htmlFor="profile-email" className="block text-xs font-medium text-slate-700 mb-1">Email</label>
-                  <input
-                    id="profile-email"
-                    type="email"
-                    value={draftEmail}
-                    onChange={(e) => setDraftEmail(e.target.value)}
-                    className="w-full text-sm px-3 py-2 border border-slate-200 rounded-lg focus:border-blue-500 outline-none"
-                  />
-                </div>
-              </div>
-              <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
-                <button type="button" onClick={() => setProfileOpen(false)} className="px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-200/60 rounded-lg">
-                  Cancel
-                </button>
-                <button type="submit" className="px-4 py-1.5 text-sm font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800">
-                  Save profile
-                </button>
-              </div>
-            </form>
+              ))}
+            </div>
+          ) : (
+            <div className="space-y-0.5">{visibleDocs.map(renderListRow)}</div>
           )}
         </div>
-      )}
-      <AuthDialog open={authOpen} onClose={() => setAuthOpen(false)} />
-      <TemplateGalleryModal
-        isOpen={galleryOpen}
-        initialCategory={galleryCategory}
-        initialKind={galleryKind}
-        busyId={creatingTemplateId}
-        onClose={() => setGalleryOpen(false)}
-        onSelect={createFromTemplate}
+      </main>
+
+      {/* Slide-out left navigation drawer */}
+      <HomeNavDrawer
+        open={drawerOpen}
+        activeApp={activeApp}
+        activeFilter={filter}
+        onClose={() => setDrawerOpen(false)}
+        onNavigateApp={handleNavigateApp}
+        onSelectFilter={(next) => setFilter(next)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenAndroidApps={() => setAndroidModalOpen(true)}
+        onOpenHelp={() => setHelpOpen(true)}
+        onOpenDriveComingSoon={handleDriveComingSoon}
+        onOpenLegal={(kind) => setLegalKind(kind)}
       />
+
+      {/* Account switcher popover with real local storage quota (no paid rows) */}
+      <AccountSwitcherPopover
+        open={accountOpen}
+        user={user}
+        isAuthenticated={Boolean(auth.user)}
+        onClose={() => setAccountOpen(false)}
+        onOpenAuth={() => setAuthOpen(true)}
+        onEditLocalProfile={() => {
+          setDraftName(user.name);
+          setDraftEmail(user.email);
+          setEditProfileOpen(true);
+        }}
+        onSignOut={handleSignOut}
+        onOpenStorageManager={() => setStorageOpen(true)}
+        onOpenLegal={(kind) => setLegalKind(kind)}
+      />
+
+      {/* Full-page Template Gallery */}
+      {galleryOpen && (
+        <FullPageTemplateGallery
+          activeApp={activeApp}
+          busyId={creatingTemplateId}
+          onBack={() => setGalleryOpen(false)}
+          onSelect={createFromTemplate}
+        />
+      )}
+
+      {/* Overflow action menu */}
+      <ContextMenu
+        open={Boolean(rowMenu)}
+        x={rowMenu?.x ?? 0}
+        y={rowMenu?.y ?? 0}
+        items={overflowMenuItems}
+        onClose={() => setRowMenu(null)}
+      />
+
+      {/* Local Profile Editor Modal */}
+      {editProfileOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-profile-title"
+          className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/40 backdrop-blur-[2px] p-4 animate-m3-scrim"
+          onClick={() => setEditProfileOpen(false)}
+        >
+          <form
+            onSubmit={saveProfile}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm bg-white rounded-[24px] border border-[#E0E0E0] shadow-[0_16px_48px_rgba(15,23,42,0.2)] overflow-hidden animate-m3-pop"
+          >
+            <div className="px-6 pt-5 pb-3 border-b border-[#E8EAED] flex items-center justify-between">
+              <h2 id="edit-profile-title" className="font-display text-lg font-medium text-[#202124]">
+                {t('profileTitle')}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setEditProfileOpen(false)}
+                aria-label="Close"
+                className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4">
+              <div>
+                <label htmlFor="profile-name" className="block text-xs font-medium text-[#3C4043] mb-1">
+                  {t('displayName')}
+                </label>
+                <input
+                  id="profile-name"
+                  type="text"
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  className="w-full text-sm px-3.5 py-2 border border-[#DADCE0] rounded-lg focus:border-[#1A73E8] outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="profile-email" className="block text-xs font-medium text-[#3C4043] mb-1">
+                  {t('email')}
+                </label>
+                <input
+                  id="profile-email"
+                  type="email"
+                  value={draftEmail}
+                  onChange={(e) => setDraftEmail(e.target.value)}
+                  className="w-full text-sm px-3.5 py-2 border border-[#DADCE0] rounded-lg focus:border-[#1A73E8] outline-none"
+                />
+              </div>
+            </div>
+            <div className="px-6 py-4 bg-[#F8F9FA] border-t border-[#E8EAED] flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditProfileOpen(false)}
+                className="px-4 py-2 text-sm text-[#3C4043] hover:bg-[#E8EAED] rounded-full cursor-pointer"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="submit"
+                className="px-5 py-2 text-sm font-medium bg-[#1A73E8] text-white rounded-full hover:bg-[#1765CC] cursor-pointer"
+              >
+                {t('save')}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Supporting modals */}
+      <AuthDialog open={authOpen} onClose={() => setAuthOpen(false)} />
+      <WorkspaceStorageModal open={storageOpen} onClose={() => setStorageOpen(false)} />
+      <HomeSettingsModal
+        open={settingsOpen}
+        hideTemplates={hideTemplates}
+        onToggleHideTemplates={toggleHideTemplates}
+        onOpenStorageManager={() => setStorageOpen(true)}
+        onClose={() => setSettingsOpen(false)}
+      />
+      <HomeHelpModal open={helpOpen} onClose={() => setHelpOpen(false)} />
+      <HomeLegalModal kind={legalKind} onClose={() => setLegalKind(null)} />
       <AndroidAppsModal open={androidModalOpen} onClose={() => setAndroidModalOpen(false)} />
     </div>
   );
