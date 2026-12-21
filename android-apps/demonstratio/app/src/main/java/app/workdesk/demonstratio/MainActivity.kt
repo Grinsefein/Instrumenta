@@ -32,6 +32,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -58,11 +59,15 @@ private fun DemonstratioRoot(repo: DemonstratioRepository) {
     val pending by repo.pendingCount.collectAsState(initial = 0)
     val serverUrl by repo.serverUrl.collectAsState(initial = "http://10.0.2.2:3000")
     val offlineOnly by repo.offlineOnly.collectAsState(initial = false)
+    val authToken by repo.authToken.collectAsState(initial = "")
     var activeId by remember { mutableStateOf<String?>(null) }
     var presenting by remember { mutableStateOf(false) }
     var showSync by remember { mutableStateOf(false) }
     var showNew by remember { mutableStateOf(false) }
     var syncing by remember { mutableStateOf(false) }
+    var authBusy by remember { mutableStateOf(false) }
+    var authIdentifier by remember { mutableStateOf("") }
+    var authPassword by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) { repo.ensureSeeded() }
     val current = decks.find { it.id == activeId }
@@ -131,6 +136,64 @@ private fun DemonstratioRoot(repo: DemonstratioRepository) {
                 if (syncing) LinearWavyProgressIndicator(Modifier.fillMaxWidth())
                 Text("${decks.size} deck(s) cached · $pending queued op(s)")
                 OutlinedTextField(value = urlDraft, onValueChange = { urlDraft = it }, singleLine = true, shape = RoundedCornerShape(16.dp), label = { Text("Server URL") }, modifier = Modifier.fillMaxWidth())
+                Text(
+                    if (authToken.isBlank()) "Account: not signed in (demo identity)" else "Account: signed in to this server",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (authToken.isBlank()) {
+                    OutlinedTextField(value = authIdentifier, onValueChange = { authIdentifier = it }, singleLine = true, shape = RoundedCornerShape(16.dp), label = { Text("Email or username") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = authPassword, onValueChange = { authPassword = it }, singleLine = true, visualTransformation = PasswordVisualTransformation(), shape = RoundedCornerShape(16.dp), label = { Text("Password") }, modifier = Modifier.fillMaxWidth())
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    authBusy = true
+                                    repo.setServerUrl(urlDraft)
+                                    val result = repo.authenticate(authIdentifier, authPassword, isRegister = false)
+                                    authBusy = false
+                                    result.onSuccess { label ->
+                                        authPassword = ""
+                                        snackbar.showSnackbar("Signed in as $label")
+                                    }.onFailure { err ->
+                                        snackbar.showSnackbar(err.message ?: "Sign in failed")
+                                    }
+                                }
+                            },
+                            enabled = !authBusy && authIdentifier.isNotBlank() && authPassword.isNotBlank(),
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Sign in") }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    authBusy = true
+                                    repo.setServerUrl(urlDraft)
+                                    val result = repo.authenticate(authIdentifier, authPassword, isRegister = true)
+                                    authBusy = false
+                                    result.onSuccess { label ->
+                                        authPassword = ""
+                                        snackbar.showSnackbar("Account created for $label")
+                                    }.onFailure { err ->
+                                        snackbar.showSnackbar(err.message ?: "Registration failed")
+                                    }
+                                }
+                            },
+                            enabled = !authBusy && authIdentifier.isNotBlank() && authPassword.length >= 8,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Register") }
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                repo.signOut()
+                                authPassword = ""
+                                snackbar.showSnackbar("Signed out of server account")
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Sign out") }
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("Work offline only")
                     Switch(checked = offlineOnly, onCheckedChange = { scope.launch { repo.setOfflineOnly(it) } })

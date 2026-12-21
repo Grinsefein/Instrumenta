@@ -15,6 +15,6 @@ npm test
 npm start                        # node server/src/main.ts
 ```
 
-Key backend endpoints: `GET /api/v1/health`, canonical `/api/v1/auth/*`, existing `/api/docs*` routes and WebSocket collaboration (token optional via `?token=` or `Authorization: Bearer` until frontend login/SSO exists; invalid tokens are rejected with 401).
+Key backend endpoints: `GET /api/v1/health`, canonical `/api/v1/auth/*`, existing `/api/docs*` routes and WebSocket collaboration. The web frontend supports optional sign-in/registration (session token stored in the browser and sent as `Authorization: Bearer` on `/api/*` and `?token=` on the WebSocket); the Scripta, Rationes and Demonstratio Android apps can also sign in and store the session token in DataStore. Demo mode without a token remains available; invalid tokens are rejected with 401.
 
 See `server/README.md` for configuration, architecture and the shared backend contract.

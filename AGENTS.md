@@ -20,7 +20,7 @@ Instrumenta is an independent repository: do not merge it into a monorepo or mov
 
 - Node ≥ 24 native TS stripping: explicit `.ts` imports, erasable syntax only, `npm run typecheck` passes.
 - Canonical auth at `/api/v1/auth/*`; `/api/v1/health` and `/api/health`.
-- Keep `/api/docs*` and WebSocket usable without a token until frontend login/SSO exists. Unauthenticated requests use an isolated demo `userEmail` identity and must never be able to impersonate registered users.
+- Keep `/api/docs*` and WebSocket usable without a token (demo mode) alongside optional authenticated frontend/Android sessions. Unauthenticated requests use an isolated demo `userEmail` identity and must never be able to impersonate registered users. The web client (`src/lib/auth.ts`) and companion Android apps send `Authorization: Bearer` tokens and pass `?token=` to the WebSocket; stale tokens are cleared with a demo-mode fallback.
 - Root scripts: `npm start` runs `node server/src/main.ts`; `npm test` runs `node --test --test-force-exit server/test/*.test.ts`.
 - Install dependencies with `npm install --legacy-peer-deps` (pre-existing tiptap peer conflict).
 - Run: `npm install --legacy-peer-deps && npm run typecheck && npm test`.

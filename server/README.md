@@ -8,7 +8,7 @@ TypeScript backend for Instrumenta, running directly on **Node.js ≥ 24** via n
 - **Workspace store:** JSON document store at `data/workspace-store.json`.
 - **Identity DB:** SQLite at `$DATA_DIR/db/workdesk.sqlite` using the shared `SqliteDatabase` wrapper and canonical auth tables.
 - **Auth:** canonical `/api/v1/auth/*` endpoints via the shared router/service. `optionalAuth` resolves Bearer tokens where present.
-- **Compatibility:** existing `/api/docs*` routes and WebSocket collaboration remain usable without a token until frontend login/SSO exists. WebSocket accepts a token via `?token=` query or `Authorization: Bearer` header; invalid tokens are rejected with 401. Unauthenticated demo `userEmail` identities are isolated and cannot impersonate registered users.
+- **Compatibility:** existing `/api/docs*` routes and WebSocket collaboration remain usable without a token (demo mode) alongside the optional sign-in flow in the web frontend (`src/lib/auth.ts`) and companion Android apps. WebSocket accepts a token via `?token=` query or `Authorization: Bearer` header; invalid tokens are rejected with 401. Unauthenticated demo `userEmail` identities are isolated and cannot impersonate registered users.
 - **Environment:** see `server/.env.example` (shared base keys; `DATA_DIR` defaults to `server/data`).
 
 ## Run and test

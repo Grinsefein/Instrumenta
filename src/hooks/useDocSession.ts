@@ -1,6 +1,7 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { createWorkspaceSession, type WorkspaceSession } from '../lib/crdt/workspaceDoc';
 import { getLocalUserProfile } from '../lib/userProfile';
+import { apiFetch, authUserToProfile, useAuth } from '../lib/auth';
 import type {
   AwarenessUser,
   CommentThread,
@@ -13,8 +14,13 @@ import type {
 } from '../lib/types';
 
 export function useDocSession(docId: string) {
-  const userRef = useRef<UserProfile>(getLocalUserProfile());
-  const user = userRef.current;
+  const auth = useAuth();
+  const localUserRef = useRef<UserProfile>(getLocalUserProfile());
+  const user = useMemo<UserProfile>(
+    () => (auth.user ? authUserToProfile(auth.user) : localUserRef.current),
+    [auth.user]
+  );
+  const token = auth.token ?? undefined;
 
   const [meta, setMeta] = useState<DocMeta | null>(null);
   const [role, setRole] = useState<DocRole>('editor');
@@ -37,7 +43,7 @@ export function useDocSession(docId: string) {
 
   const loadComments = useCallback(async () => {
     try {
-      const res = await fetch(`/api/docs/${docId}/comments`);
+      const res = await apiFetch(`/api/docs/${docId}/comments`);
       if (res.ok) {
         const data = (await res.json()) as { threads: CommentThread[] };
         setThreads(data.threads);
@@ -49,7 +55,7 @@ export function useDocSession(docId: string) {
 
   const loadVersions = useCallback(async () => {
     try {
-      const res = await fetch(`/api/docs/${docId}/versions`);
+      const res = await apiFetch(`/api/docs/${docId}/versions`);
       if (res.ok) {
         const data = (await res.json()) as { versions: DocSnapshot[] };
         setVersions(data.versions);
@@ -66,7 +72,7 @@ export function useDocSession(docId: string) {
 
     const init = async () => {
       try {
-        const res = await fetch(`/api/docs/${docId}?userEmail=${encodeURIComponent(user.email)}`);
+        const res = await apiFetch(`/api/docs/${docId}?userEmail=${encodeURIComponent(user.email)}`);
         if (!res.ok) {
           throw new Error(res.status === 404 ? 'Document not found' : 'Could not load document');
         }
@@ -87,7 +93,7 @@ export function useDocSession(docId: string) {
     return () => {
       active = false;
     };
-  }, [docId, user.email, loadComments, loadVersions]);
+  }, [docId, user.email, token, loadComments, loadVersions]);
 
   useEffect(() => {
     if (!meta) return;
@@ -95,6 +101,7 @@ export function useDocSession(docId: string) {
       docId,
       user,
       role,
+      token,
       onStatus: setSyncStatus,
       onAwareness: setAwarenessUsers,
     });
@@ -103,15 +110,15 @@ export function useDocSession(docId: string) {
       ws.destroy();
       setSession(null);
     };
-    // Re-open WS session only when docId or effective role changes
+    // Re-open WS session when docId, role, identity or auth token changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [docId, role, Boolean(meta)]);
+  }, [docId, role, Boolean(meta), token, user.id, user.email, user.name]);
 
   const renameDoc = useCallback(
     async (title: string) => {
       setMeta((prev) => (prev ? { ...prev, title } : prev));
       try {
-        const res = await fetch(`/api/docs/${docId}`, {
+        const res = await apiFetch(`/api/docs/${docId}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ title }),
@@ -132,7 +139,7 @@ export function useDocSession(docId: string) {
     const next = !meta.starred;
     setMeta({ ...meta, starred: next });
     try {
-      await fetch(`/api/docs/${docId}`, {
+      await apiFetch(`/api/docs/${docId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ starred: next }),
@@ -144,7 +151,7 @@ export function useDocSession(docId: string) {
 
   const savePermissions = useCallback(
     async (sharedWith: PermissionEntry[]) => {
-      const res = await fetch(`/api/docs/${docId}/permissions`, {
+      const res = await apiFetch(`/api/docs/${docId}/permissions`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sharedWith }),
@@ -159,7 +166,7 @@ export function useDocSession(docId: string) {
 
   const createComment = useCallback(
     async (body: string, anchorText: string, anchorRef?: string) => {
-      const res = await fetch(`/api/docs/${docId}/comments`, {
+      const res = await apiFetch(`/api/docs/${docId}/comments`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -181,7 +188,7 @@ export function useDocSession(docId: string) {
 
   const replyComment = useCallback(
     async (threadId: string, body: string) => {
-      const res = await fetch(`/api/docs/${docId}/comments/${threadId}/replies`, {
+      const res = await apiFetch(`/api/docs/${docId}/comments/${threadId}/replies`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -201,7 +208,7 @@ export function useDocSession(docId: string) {
 
   const toggleCommentStatus = useCallback(
     async (threadId: string, status: 'open' | 'resolved') => {
-      const res = await fetch(`/api/docs/${docId}/comments/${threadId}`, {
+      const res = await apiFetch(`/api/docs/${docId}/comments/${threadId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),
@@ -216,7 +223,7 @@ export function useDocSession(docId: string) {
 
   const saveNamedVersion = useCallback(
     async (name: string) => {
-      const res = await fetch(`/api/docs/${docId}/versions`, {
+      const res = await apiFetch(`/api/docs/${docId}/versions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, createdBy: user.name }),
@@ -230,7 +237,7 @@ export function useDocSession(docId: string) {
 
   const previewVersion = useCallback(
     async (snapshotId: number): Promise<string> => {
-      const res = await fetch(`/api/docs/${docId}/versions/${snapshotId}/preview`);
+      const res = await apiFetch(`/api/docs/${docId}/versions/${snapshotId}/preview`);
       if (!res.ok) return 'Preview unavailable.';
       const data = (await res.json()) as { preview: string };
       return data.preview;
@@ -240,7 +247,7 @@ export function useDocSession(docId: string) {
 
   const restoreVersion = useCallback(
     async (snapshotId: number) => {
-      const res = await fetch(`/api/docs/${docId}/versions/${snapshotId}/restore`, {
+      const res = await apiFetch(`/api/docs/${docId}/versions/${snapshotId}/restore`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ actorName: user.name }),

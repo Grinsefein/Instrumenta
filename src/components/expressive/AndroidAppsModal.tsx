@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useSnackbar } from './SnackbarProvider';
+import { apiFetch } from '../../lib/auth';
 
 interface AndroidAppSpec {
   id: 'scripta' | 'rationes' | 'demonstratio';
@@ -84,7 +85,7 @@ export function AndroidAppsModal({ open, onClose }: AndroidAppsModalProps) {
   const handleDownload = async (app: AndroidAppSpec) => {
     setDownloading(app.id);
     try {
-      const res = await fetch(`/api/android-bundles/${app.id}`);
+      const res = await apiFetch(`/api/android-bundles/${app.id}`);
       if (!res.ok) throw new Error(`Download failed (${res.status})`);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { DocMeta, SyncStatus } from '../../lib/types';
 import { useSnackbar } from './SnackbarProvider';
+import { apiFetch } from '../../lib/auth';
 
 const OFFLINE_PINS_KEY = 'workdesk_offline_pins_v1';
 
@@ -111,7 +112,7 @@ export function OfflineCacheSheet({
   const handleSyncNow = async () => {
     setSyncing(true);
     try {
-      const res = await fetch('/api/health');
+      const res = await apiFetch('/api/v1/health');
       if (!res.ok) throw new Error('offline');
       if (isOffline) onToggleOffline();
       await loadStorageInfo();

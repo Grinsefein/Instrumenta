@@ -17,6 +17,8 @@ import {
   LayoutTemplate,
   Smartphone,
   X,
+  LogIn,
+  LogOut,
 } from 'lucide-react';
 import type { DocKind, DocMeta, TemplateCategory, TemplateItem, UserProfile } from '../lib/types';
 import { WORKSPACE_TEMPLATES } from '../lib/templates';
@@ -26,6 +28,9 @@ import { AndroidAppsModal } from '../components/expressive/AndroidAppsModal';
 import { getInitials, getLocalUserProfile, saveLocalUserProfile, pickColor } from '../lib/userProfile';
 import { importDocFile, importSheetFile } from '../lib/export/exporters';
 import { LanguageSwitcher, useI18n } from '../lib/i18n';
+import { AuthDialog } from '../components/AuthDialog';
+import { useSnackbar } from '../components/expressive/SnackbarProvider';
+import { apiFetch, authUserToProfile, logoutAccount, useAuth } from '../lib/auth';
 
 interface HomeHubProps {
   initialSection: 'all' | DocKind;
@@ -36,6 +41,8 @@ type SidebarFilter = 'all' | 'doc' | 'sheet' | 'slide' | 'starred' | 'shared' | 
 
 export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const { t } = useI18n();
+  const { showSnackbar } = useSnackbar();
+  const auth = useAuth();
   const [docs, setDocs] = useState<DocMeta[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -49,7 +56,12 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const [galleryCategory, setGalleryCategory] = useState<TemplateCategory>('all');
   const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
-  const [user, setUser] = useState<UserProfile>(() => getLocalUserProfile());
+  const [authOpen, setAuthOpen] = useState(false);
+  const [localUser, setLocalUser] = useState<UserProfile>(() => getLocalUserProfile());
+  const user = useMemo(
+    () => (auth.user ? authUserToProfile(auth.user) : localUser),
+    [auth.user, localUser]
+  );
   const [draftName, setDraftName] = useState(user.name);
   const [draftEmail, setDraftEmail] = useState(user.email);
   const [importBusy, setImportBusy] = useState(false);
@@ -63,7 +75,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/docs?trashed=1');
+      const res = await apiFetch('/api/docs?trashed=1');
       if (!res.ok) throw new Error('Could not load workspace files');
       const data = (await res.json()) as { docs: DocMeta[] };
       setDocs(data.docs);
@@ -76,7 +88,9 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
 
   useEffect(() => {
     fetchDocs();
-  }, []);
+    // Re-fetch when the session changes (sign in / sign out / stale token reset)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth.token]);
 
   const visibleDocs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -134,7 +148,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
       const title = template.name.startsWith('Blank')
         ? `Untitled ${template.kind === 'doc' ? 'document' : template.kind === 'sheet' ? 'spreadsheet' : 'presentation'}`
         : template.name;
-      const res = await fetch('/api/docs', {
+      const res = await apiFetch('/api/docs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -159,7 +173,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     e.stopPropagation();
     const next = !doc.starred;
     setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, starred: next } : d)));
-    await fetch(`/api/docs/${doc.id}`, {
+    await apiFetch(`/api/docs/${doc.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ starred: next }),
@@ -168,7 +182,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
 
   const duplicateDoc = async (doc: DocMeta, e: React.MouseEvent) => {
     e.stopPropagation();
-    const res = await fetch(`/api/docs/${doc.id}/duplicate`, {
+    const res = await apiFetch(`/api/docs/${doc.id}/duplicate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ actorName: user.name, actorEmail: user.email }),
@@ -182,7 +196,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     e.stopPropagation();
     const next = !doc.trashed;
     setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, trashed: next } : d)));
-    await fetch(`/api/docs/${doc.id}`, {
+    await apiFetch(`/api/docs/${doc.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ trashed: next }),
@@ -192,7 +206,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const deleteForever = async (doc: DocMeta, e: React.MouseEvent) => {
     e.stopPropagation();
     setDocs((prev) => prev.filter((d) => d.id !== doc.id));
-    await fetch(`/api/docs/${doc.id}`, { method: 'DELETE' });
+    await apiFetch(`/api/docs/${doc.id}`, { method: 'DELETE' });
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -206,7 +220,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
 
       if (ext === 'csv' || ext === 'xlsx') {
         const parsed = await importSheetFile(file);
-        const res = await fetch('/api/docs', {
+        const res = await apiFetch('/api/docs', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -224,7 +238,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         }
       } else {
         const sanitizedHtml = await importDocFile(file);
-        const res = await fetch('/api/docs', {
+        const res = await apiFetch('/api/docs', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -255,9 +269,16 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
       email: draftEmail.trim().toLowerCase(),
       color: pickColor(draftEmail.trim().toLowerCase()),
     };
-    setUser(next);
+    setLocalUser(next);
     saveLocalUserProfile(next);
     setProfileOpen(false);
+  };
+
+  const handleSignOut = async () => {
+    const previousName = user.name;
+    await logoutAccount();
+    setProfileOpen(false);
+    showSnackbar({ message: `Signed out of ${previousName}'s account.`, tone: 'info' });
   };
 
   const navItems: { key: SidebarFilter; label: string; icon: typeof FolderOpen; route?: string }[] = [
@@ -336,6 +357,16 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
             <span>{importBusy ? t('importing') : t('importBtn')}</span>
           </button>
 
+          {!auth.user && (
+            <button
+              type="button"
+              onClick={() => setAuthOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-[13px] font-medium text-[#0B57D0] border border-[#C2D7F5] bg-[#EDF2FA] rounded-full hover:bg-[#DCE7F9] transition-colors whitespace-nowrap"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Sign in</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -749,7 +780,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         </main>
       </div>
 
-      {/* Collaborator identity modal */}
+      {/* Account / collaborator identity modal */}
       {profileOpen && (
         <div
           role="dialog"
@@ -758,55 +789,117 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
           onClick={() => setProfileOpen(false)}
         >
-          <form
-            onSubmit={saveProfile}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden"
-          >
-            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-              <h2 id="profile-modal-title" className="font-display text-base font-semibold text-slate-900">
-                Collaborator profile
-              </h2>
-              <button type="button" onClick={() => setProfileOpen(false)} aria-label="Close profile dialog" className="p-1 text-slate-400 hover:text-slate-700">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-5 space-y-4">
-              <p className="text-xs text-slate-500">
-                Your name and email identify your live cursor and comments across open sessions.
-              </p>
-              <div>
-                <label htmlFor="profile-name" className="block text-xs font-medium text-slate-700 mb-1">Display name</label>
-                <input
-                  id="profile-name"
-                  type="text"
-                  value={draftName}
-                  onChange={(e) => setDraftName(e.target.value)}
-                  className="w-full text-sm px-3 py-2 border border-slate-200 rounded-lg focus:border-blue-500 outline-none"
-                />
+          {auth.user ? (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden"
+            >
+              <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+                <h2 id="profile-modal-title" className="font-display text-base font-semibold text-slate-900">
+                  Account
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setProfileOpen(false)}
+                  aria-label="Close account dialog"
+                  className="p-1 text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <div>
-                <label htmlFor="profile-email" className="block text-xs font-medium text-slate-700 mb-1">Email</label>
-                <input
-                  id="profile-email"
-                  type="email"
-                  value={draftEmail}
-                  onChange={(e) => setDraftEmail(e.target.value)}
-                  className="w-full text-sm px-3 py-2 border border-slate-200 rounded-lg focus:border-blue-500 outline-none"
-                />
+              <div className="p-5 space-y-4">
+                <div className="flex items-center gap-3">
+                  <div
+                    style={{ backgroundColor: user.color }}
+                    className="w-11 h-11 rounded-full text-white text-sm font-semibold flex items-center justify-center shrink-0"
+                  >
+                    {getInitials(user.name)}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-slate-900 truncate">{user.name}</div>
+                    <div className="text-xs text-slate-500 truncate">{user.email}</div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      {auth.user.role} · connected to workspace server
+                    </div>
+                  </div>
+                </div>
+                <p className="text-xs leading-relaxed text-slate-500">
+                  Documents, comments and live cursors are linked to this account. Signing out returns to the
+                  local demo identity.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100"
+                >
+                  <LogOut className="w-4 h-4" />
+                  Sign out
+                </button>
               </div>
             </div>
-            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
-              <button type="button" onClick={() => setProfileOpen(false)} className="px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-200/60 rounded-lg">
-                Cancel
-              </button>
-              <button type="submit" className="px-4 py-1.5 text-sm font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800">
-                Save profile
-              </button>
-            </div>
-          </form>
+          ) : (
+            <form
+              onSubmit={saveProfile}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden"
+            >
+              <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+                <h2 id="profile-modal-title" className="font-display text-base font-semibold text-slate-900">
+                  Collaborator profile
+                </h2>
+                <button type="button" onClick={() => setProfileOpen(false)} aria-label="Close profile dialog" className="p-1 text-slate-400 hover:text-slate-700">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="p-5 space-y-4">
+                <p className="text-xs text-slate-500">
+                  You are using a local demo identity. Your name and email identify your live cursor and comments across open sessions.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProfileOpen(false);
+                    setAuthOpen(true);
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium text-[#0B57D0] bg-[#EDF2FA] border border-[#C2D7F5] rounded-lg hover:bg-[#DCE7F9]"
+                >
+                  <LogIn className="w-4 h-4" />
+                  Sign in or create an account
+                </button>
+                <div>
+                  <label htmlFor="profile-name" className="block text-xs font-medium text-slate-700 mb-1">Display name</label>
+                  <input
+                    id="profile-name"
+                    type="text"
+                    value={draftName}
+                    onChange={(e) => setDraftName(e.target.value)}
+                    className="w-full text-sm px-3 py-2 border border-slate-200 rounded-lg focus:border-blue-500 outline-none"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="profile-email" className="block text-xs font-medium text-slate-700 mb-1">Email</label>
+                  <input
+                    id="profile-email"
+                    type="email"
+                    value={draftEmail}
+                    onChange={(e) => setDraftEmail(e.target.value)}
+                    className="w-full text-sm px-3 py-2 border border-slate-200 rounded-lg focus:border-blue-500 outline-none"
+                  />
+                </div>
+              </div>
+              <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+                <button type="button" onClick={() => setProfileOpen(false)} className="px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-200/60 rounded-lg">
+                  Cancel
+                </button>
+                <button type="submit" className="px-4 py-1.5 text-sm font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800">
+                  Save profile
+                </button>
+              </div>
+            </form>
+          )}
         </div>
       )}
+      <AuthDialog open={authOpen} onClose={() => setAuthOpen(false)} />
       <TemplateGalleryModal
         isOpen={galleryOpen}
         initialCategory={galleryCategory}

@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { HomeHub } from './pages/HomeHub';
 import { I18nProvider } from './lib/i18n';
 import { SnackbarProvider } from './components/expressive/SnackbarProvider';
+import { bootstrapAuth } from './lib/auth';
 
 const DocsEditor = lazy(() => import('./pages/DocsEditor'));
 const SheetsEditor = lazy(() => import('./pages/SheetsEditor'));
@@ -21,6 +22,10 @@ function EditorFallback() {
 
 export default function App() {
   const [pathname, setPathname] = useState<string>(() => window.location.pathname || '/');
+
+  useEffect(() => {
+    void bootstrapAuth();
+  }, []);
 
   useEffect(() => {
     const onPop = () => setPathname(window.location.pathname || '/');

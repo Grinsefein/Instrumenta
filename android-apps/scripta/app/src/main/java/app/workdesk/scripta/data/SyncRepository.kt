@@ -28,14 +28,20 @@ import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+private fun Request.Builder.withBearer(token: String): Request.Builder = apply {
+    if (token.isNotBlank()) header("Authorization", "Bearer $token")
+}
+
 private val Context.dataStore by preferencesDataStore("scripta_settings")
 
 class SettingsStore(private val context: Context) {
     private val keyServerUrl = stringPreferencesKey("server_url")
     private val keyOfflineOnly = booleanPreferencesKey("offline_only")
+    private val keyAuthToken = stringPreferencesKey("auth_token")
 
     val serverUrl: Flow<String> = context.dataStore.data.map { it[keyServerUrl] ?: "http://10.0.2.2:3000" }
     val offlineOnly: Flow<Boolean> = context.dataStore.data.map { it[keyOfflineOnly] ?: false }
+    val authToken: Flow<String> = context.dataStore.data.map { it[keyAuthToken] ?: "" }
 
     suspend fun setServerUrl(url: String) {
         context.dataStore.edit { it[keyServerUrl] = url.trim().trimEnd('/') }
@@ -43,6 +49,10 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setOfflineOnly(offline: Boolean) {
         context.dataStore.edit { it[keyOfflineOnly] = offline }
+    }
+
+    suspend fun setAuthToken(token: String) {
+        context.dataStore.edit { it[keyAuthToken] = token.trim() }
     }
 }
 
@@ -162,20 +172,66 @@ class SyncRepository(
         dao.clearUnpinnedSynced()
     }
 
+    suspend fun authenticate(identifier: String, password: String, isRegister: Boolean): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = settings.serverUrl.first()
+            val mediaType = "application/json".toMediaType()
+            val trimmed = identifier.trim()
+            require(trimmed.isNotBlank()) { "Enter your email or username" }
+            require(password.isNotBlank()) { "Enter your password" }
+            val payload = JSONObject().apply {
+                put("password", password)
+                if (isRegister) {
+                    if (trimmed.contains("@")) put("email", trimmed) else put("username", trimmed)
+                } else {
+                    put("identifier", trimmed)
+                }
+            }
+            val endpoint = if (isRegister) "$base/api/v1/auth/register" else "$base/api/v1/auth/login"
+            val req = Request.Builder()
+                .url(endpoint)
+                .post(payload.toString().toRequestBody(mediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val message = runCatching { JSONObject(body).optString("error") }.getOrNull().orEmpty()
+                        .ifBlank { "Authentication failed (${resp.code})" }
+                    error(message)
+                }
+                val json = JSONObject(body)
+                val token = json.optString("token")
+                require(token.isNotBlank()) { "Server did not return a session token" }
+                settings.setAuthToken(token)
+                val user = json.optJSONObject("user")
+                val label = user?.optString("name").orEmpty()
+                    .ifBlank { user?.optString("username").orEmpty() }
+                    .ifBlank { user?.optString("email").orEmpty() }
+                    .ifBlank { trimmed }
+                label
+            }
+        }
+    }
+
+    suspend fun signOut() = withContext(Dispatchers.IO) {
+        settings.setAuthToken("")
+    }
+
     suspend fun syncNow(): Boolean = withContext(Dispatchers.IO) {
         if (settings.offlineOnly.first()) return@withContext false
         val base = settings.serverUrl.first()
+        val token = settings.authToken.first()
         val mediaType = "application/json".toMediaType()
         try {
-            val health = client.newCall(Request.Builder().url("$base/api/health").get().build()).execute()
+            val health = client.newCall(Request.Builder().url("$base/api/v1/health").get().withBearer(token).build()).execute()
             if (!health.isSuccessful) return@withContext false
             health.close()
 
             val ops = dao.getPendingOps()
             for (op in ops) {
                 val req = when (op.operation) {
-                    "CREATE" -> Request.Builder().url("$base/api/docs").post(op.payloadJson.toRequestBody(mediaType)).build()
-                    "RENAME", "STAR" -> Request.Builder().url("$base/api/docs/${op.docId}").patch(op.payloadJson.toRequestBody(mediaType)).build()
+                    "CREATE" -> Request.Builder().url("$base/api/docs").post(op.payloadJson.toRequestBody(mediaType)).withBearer(token).build()
+                    "RENAME", "STAR" -> Request.Builder().url("$base/api/docs/${op.docId}").patch(op.payloadJson.toRequestBody(mediaType)).withBearer(token).build()
                     else -> null
                 }
                 if (req != null) {
