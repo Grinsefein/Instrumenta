@@ -16,10 +16,12 @@ export function createWorkspaceSession(options: {
   docId: string;
   user: UserProfile;
   role: DocRole;
+  /** Optional session JWT; sent as `?token=` on the WebSocket URL (browsers cannot set Authorization headers). */
+  token?: string;
   onStatus: (status: SyncStatus) => void;
   onAwareness: (users: AwarenessUser[]) => void;
 }): WorkspaceSession {
-  const { docId, user, role, onStatus, onAwareness } = options;
+  const { docId, user, role, token, onStatus, onAwareness } = options;
   const doc = new Y.Doc();
 
   let offlineMode = !navigator.onLine;
@@ -62,6 +64,7 @@ export function createWorkspaceSession(options: {
       role,
       userEmail: user.email,
       userName: user.name,
+      ...(token ? { token } : {}),
     },
   });
 

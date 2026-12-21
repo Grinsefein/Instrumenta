@@ -13,13 +13,15 @@ import type {
   SheetChart,
   SheetMeta,
   SlidePage,
-} from '../src/lib/types';
-import { DOC_TEMPLATE_HTML } from '../src/lib/templates';
-import { SLIDE_THEMES, createLayoutElements, uid } from '../src/lib/slides/themes';
-import { isValidDocId } from '../src/lib/security/sanitize';
+} from '../../src/lib/types.ts';
+import { DOC_TEMPLATE_HTML } from '../../src/lib/templates.ts';
+import { SLIDE_THEMES, createLayoutElements, uid } from '../../src/lib/slides/themes.ts';
+import { isValidDocId } from '../../src/lib/security/sanitize.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const STORE_PATH = path.join(DATA_DIR, 'workspace-store.json');
+export interface WorkspaceStoreOptions {
+  dataDir?: string;
+  storePath?: string;
+}
 
 const COMPACT_UPDATE_THRESHOLD = 200;
 const MAX_SNAPSHOTS_PER_DOC = 40;
@@ -54,9 +56,9 @@ const DEFAULT_DB: PersistedDatabase = {
   comment_thread: {},
 };
 
-function ensureDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+function ensureDir(dirPath: string) {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true });
   }
 }
 
@@ -1244,19 +1246,31 @@ export class WorkspaceStore {
   private liveDocs = new Map<string, Y.Doc>();
   private idleTimers = new Map<string, NodeJS.Timeout>();
   private persistTimer: NodeJS.Timeout | null = null;
+  private readonly dataDir: string;
+  private readonly storePath: string;
 
-  constructor() {
-    ensureDir();
+  constructor(options: WorkspaceStoreOptions = {}) {
+    this.dataDir = path.resolve(options.dataDir ?? process.env.DATA_DIR ?? path.join(process.cwd(), 'data'));
+    this.storePath = options.storePath
+      ? path.resolve(options.storePath)
+      : process.env.WORKSPACE_STORE_PATH
+        ? path.resolve(process.env.WORKSPACE_STORE_PATH)
+        : path.join(this.dataDir, 'workspace-store.json');
+    ensureDir(path.dirname(this.storePath));
     this.db = this.loadFromDisk();
     if (Object.keys(this.db.doc_meta).length === 0) {
       this.seedInitialWorkspace();
     }
   }
 
+  getStorePath(): string {
+    return this.storePath;
+  }
+
   private loadFromDisk(): PersistedDatabase {
     try {
-      if (fs.existsSync(STORE_PATH)) {
-        const raw = fs.readFileSync(STORE_PATH, 'utf8');
+      if (fs.existsSync(this.storePath)) {
+        const raw = fs.readFileSync(this.storePath, 'utf8');
         const parsed = JSON.parse(raw) as PersistedDatabase;
         return {
           ...DEFAULT_DB,
@@ -1283,10 +1297,10 @@ export class WorkspaceStore {
 
   flushToDisk() {
     try {
-      ensureDir();
-      const tmp = `${STORE_PATH}.tmp`;
+      ensureDir(path.dirname(this.storePath));
+      const tmp = `${this.storePath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(this.db));
-      fs.renameSync(tmp, STORE_PATH);
+      fs.renameSync(tmp, this.storePath);
     } catch (err) {
       console.error('Failed to persist workspace store:', err);
     }
@@ -1372,9 +1386,11 @@ export class WorkspaceStore {
   getRoleForUser(docId: string, email: string): DocRole {
     const meta = this.getDocMeta(docId);
     if (!meta) return 'viewer';
-    if (!email || email.toLowerCase() === meta.ownerEmail.toLowerCase()) return 'owner';
-    const match = meta.sharedWith.find((p) => p.email.toLowerCase() === email.toLowerCase());
-    if (match) return match.role;
+    if (email && email.toLowerCase() === meta.ownerEmail.toLowerCase()) return 'owner';
+    if (email) {
+      const match = meta.sharedWith.find((p) => p.email.toLowerCase() === email.toLowerCase());
+      if (match) return match.role;
+    }
     // Default collaborative workspace access in demo mode allows editing unless explicitly restricted
     return 'editor';
   }
@@ -1395,8 +1411,8 @@ export class WorkspaceStore {
       id,
       kind: input.kind,
       title: input.title.trim() || `Untitled ${input.kind}`,
-      ownerEmail: input.ownerEmail || 'paul@workdesk.app',
-      ownerName: input.ownerName || 'Paul Rheinert',
+      ownerEmail: input.ownerEmail || 'anonymous@workdesk.local',
+      ownerName: input.ownerName || 'Anonymous',
       starred: Boolean(input.starred),
       trashed: false,
       sharedWith: input.sharedWith ?? [],
@@ -1541,15 +1557,15 @@ export class WorkspaceStore {
       // Or compact after 5 idle minutes
       const prev = this.idleTimers.get(docId);
       if (prev) clearTimeout(prev);
-      this.idleTimers.set(
-        docId,
-        setTimeout(() => {
-          this.idleTimers.delete(docId);
-          this.saveSnapshot(docId, null, 'Auto-save');
-          const m = this.getDocMeta(docId);
-          if (m) m.updateCount = 0;
-        }, 5 * 60 * 1000)
-      );
+        this.idleTimers.set(
+          docId,
+          setTimeout(() => {
+            this.idleTimers.delete(docId);
+            this.saveSnapshot(docId, null, 'Auto-save');
+            const m = this.getDocMeta(docId);
+            if (m) m.updateCount = 0;
+          }, 5 * 60 * 1000).unref(),
+        );
     }
 
     this.schedulePersist();

@@ -1,4 +1,4 @@
-import type { SlideElement, SlideLayoutKind, SlideTheme } from '../types';
+import type { SlideElement, SlideLayoutKind, SlideTheme } from '../types.ts';
 
 export const SLIDE_WIDTH = 960;
 export const SLIDE_HEIGHT = 540;

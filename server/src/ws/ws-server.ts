@@ -1,0 +1,323 @@
+import type http from 'node:http';
+import { WebSocketServer, WebSocket } from 'ws';
+import * as encoding from 'lib0/encoding';
+import * as decoding from 'lib0/decoding';
+import * as syncProtocol from 'y-protocols/sync';
+import * as awarenessProtocol from 'y-protocols/awareness';
+import type * as Y from 'yjs';
+import type { DocRole } from '../../../src/lib/types.ts';
+import { isRoleAtLeast, isValidDocId } from '../../../src/lib/security/sanitize.ts';
+import { extractBearerToken, type AuthService, type UserRepository } from '../shared/index.ts';
+import type { WorkspaceStore } from '../store.ts';
+import {
+  resolveDocRole,
+  resolveSuppliedIdentity,
+  syntheticUserEmail,
+  type Identity,
+} from '../middleware/identity.ts';
+
+const MAX_UPDATE_BYTES = 2 * 1024 * 1024; // 2 MB update cap
+const MAX_MSGS_PER_SEC = 60;
+
+const MSG_SYNC = 0;
+const MSG_AWARENESS = 1;
+
+interface RoomConnection {
+  clientIds: Set<number>;
+  role: DocRole;
+  userEmail: string;
+  userName: string;
+  identity: Identity;
+}
+
+interface Room {
+  docId: string;
+  doc: Y.Doc;
+  awareness: awarenessProtocol.Awareness;
+  conns: Map<WebSocket, RoomConnection>;
+}
+
+export interface WsHubOptions {
+  server: http.Server;
+  store: WorkspaceStore;
+  authService: AuthService;
+  users: UserRepository;
+}
+
+export interface WsHub {
+  closeRoom: (docId: string) => void;
+  close: () => void;
+}
+
+function sendBinary(ws: WebSocket, message: Uint8Array) {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(message, (err) => {
+      if (err) {
+        ws.close();
+      }
+    });
+  }
+}
+
+export function createWsHub(options: WsHubOptions): WsHub {
+  const { server, store, authService, users } = options;
+  const rooms = new Map<string, Room>();
+  const wss = new WebSocketServer({ noServer: true });
+
+  function getOrCreateRoom(docId: string): Room {
+    const existing = rooms.get(docId);
+    if (existing) return existing;
+
+    const doc = store.getYDoc(docId);
+    const awareness = new awarenessProtocol.Awareness(doc);
+    awareness.setLocalState(null);
+
+    const room: Room = { docId, doc, awareness, conns: new Map() };
+
+    doc.on('update', (update: Uint8Array, origin: unknown) => {
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, MSG_SYNC);
+      syncProtocol.writeUpdate(encoder, update);
+      const message = encoding.toUint8Array(encoder);
+      for (const [conn] of room.conns) {
+        if (conn !== origin) {
+          sendBinary(conn, message);
+        }
+      }
+      let originMeta = 'server';
+      if (origin && typeof origin === 'object' && 'userName' in origin) {
+        originMeta = String((origin as { userName: unknown }).userName);
+      } else if (origin instanceof WebSocket) {
+        originMeta = room.conns.get(origin)?.userName ?? 'server';
+      }
+      store.appendUpdate(docId, update, originMeta);
+    });
+
+    awareness.on(
+      'update',
+      (
+        { added, updated, removed }: { added: number[]; updated: number[]; removed: number[] },
+        origin: unknown,
+      ) => {
+        const changed = added.concat(updated, removed);
+        if (origin && origin instanceof WebSocket) {
+          const info = room.conns.get(origin);
+          if (info) {
+            for (const id of added) info.clientIds.add(id);
+            for (const id of removed) info.clientIds.delete(id);
+          }
+        }
+        const encoder = encoding.createEncoder();
+        encoding.writeVarUint(encoder, MSG_AWARENESS);
+        encoding.writeVarUint8Array(
+          encoder,
+          awarenessProtocol.encodeAwarenessUpdate(awareness, changed),
+        );
+        const message = encoding.toUint8Array(encoder);
+        for (const [conn] of room.conns) {
+          if (conn !== origin) {
+            sendBinary(conn, message);
+          }
+        }
+      },
+    );
+
+    rooms.set(docId, room);
+    return room;
+  }
+
+  server.on('upgrade', (request, socket, head) => {
+    const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+    if (!url.pathname.startsWith('/ws/docs/')) {
+      if (url.pathname.startsWith('/ws/')) {
+        socket.destroy();
+      }
+      return;
+    }
+    const docId = decodeURIComponent(url.pathname.slice('/ws/docs/'.length)).split('/')[0];
+    if (!isValidDocId(docId) || !store.getDocMeta(docId)) {
+      socket.destroy();
+      return;
+    }
+    const token = extractBearerToken(
+      {
+        headers: request.headers as Record<string, unknown>,
+        query: { token: url.searchParams.get('token') ?? undefined },
+      },
+      true,
+    );
+
+    void (async () => {
+      let identity: Identity;
+      if (token) {
+        try {
+          const user = await authService.authenticateToken(token);
+          const dto = {
+            id: user.id,
+            email: user.email,
+            username: user.username,
+            name: user.name,
+            role: user.role,
+          };
+          identity = {
+            kind: 'authenticated',
+            email: syntheticUserEmail(dto),
+            name: dto.name,
+            isAuthenticated: true,
+            user: dto,
+          };
+        } catch {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      } else {
+        identity = resolveSuppliedIdentity(
+          url.searchParams.get('userEmail'),
+          url.searchParams.get('userName'),
+          users,
+        );
+      }
+
+      const serverRole = resolveDocRole(store, users, docId, identity);
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request, docId, url.searchParams, identity, serverRole);
+      });
+    })();
+  });
+
+  wss.on(
+    'connection',
+    ((
+      ws: WebSocket,
+      _req: http.IncomingMessage,
+      docId: string,
+      params: URLSearchParams,
+      identity: Identity,
+      serverRole: DocRole,
+    ) => {
+      const requestedRole = params.get('role') ?? '';
+      // Allow client to self-downgrade role for previewing Viewer/Commenter mode, never elevate
+      const role: DocRole =
+        ['viewer', 'commenter', 'editor', 'owner'].includes(requestedRole) &&
+        !isRoleAtLeast(requestedRole, serverRole)
+          ? (requestedRole as DocRole)
+          : serverRole;
+
+      const room = getOrCreateRoom(docId);
+      room.conns.set(ws, {
+        clientIds: new Set(),
+        role,
+        userEmail: identity.email,
+        userName: identity.name,
+        identity,
+      });
+
+      // Send sync step 1
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, MSG_SYNC);
+      syncProtocol.writeSyncStep1(encoder, room.doc);
+      sendBinary(ws, encoding.toUint8Array(encoder));
+
+      // Send existing awareness states
+      const awarenessStates = room.awareness.getStates();
+      if (awarenessStates.size > 0) {
+        const awEncoder = encoding.createEncoder();
+        encoding.writeVarUint(awEncoder, MSG_AWARENESS);
+        encoding.writeVarUint8Array(
+          awEncoder,
+          awarenessProtocol.encodeAwarenessUpdate(room.awareness, Array.from(awarenessStates.keys())),
+        );
+        sendBinary(ws, encoding.toUint8Array(awEncoder));
+      }
+
+      let windowStart = Date.now();
+      let windowCount = 0;
+
+      ws.on('message', (raw: Buffer | ArrayBuffer | Buffer[]) => {
+        const now = Date.now();
+        if (now - windowStart > 1000) {
+          windowStart = now;
+          windowCount = 0;
+        }
+        windowCount++;
+        if (windowCount > MAX_MSGS_PER_SEC) return;
+
+        const bytes =
+          raw instanceof Buffer
+            ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+            : raw instanceof ArrayBuffer
+              ? new Uint8Array(raw)
+              : Array.isArray(raw)
+                ? new Uint8Array(Buffer.concat(raw))
+                : new Uint8Array(raw);
+
+        if (bytes.byteLength > MAX_UPDATE_BYTES) {
+          return;
+        }
+
+        try {
+          const decoder = decoding.createDecoder(bytes);
+          const messageType = decoding.readVarUint(decoder);
+
+          if (messageType === MSG_SYNC) {
+            const peekDecoder = decoding.createDecoder(bytes);
+            decoding.readVarUint(peekDecoder);
+            const syncMsgType = decoding.readVarUint(peekDecoder);
+
+            const isWrite =
+              syncMsgType === syncProtocol.messageYjsSyncStep2 ||
+              syncMsgType === syncProtocol.messageYjsUpdate;
+            if (isWrite && !isRoleAtLeast(role, 'editor')) {
+              return;
+            }
+
+            const replyEncoder = encoding.createEncoder();
+            encoding.writeVarUint(replyEncoder, MSG_SYNC);
+            syncProtocol.readSyncMessage(decoder, replyEncoder, room.doc, {
+              ws,
+              userName: identity.name,
+            });
+            if (encoding.length(replyEncoder) > 1) {
+              sendBinary(ws, encoding.toUint8Array(replyEncoder));
+            }
+          } else if (messageType === MSG_AWARENESS) {
+            const update = decoding.readVarUint8Array(decoder);
+            if (update.byteLength <= 16384) {
+              awarenessProtocol.applyAwarenessUpdate(room.awareness, update, ws);
+            }
+          }
+        } catch {
+          // Ignore malformed binary frames gracefully
+        }
+      });
+
+      ws.on('close', () => {
+        const info = room.conns.get(ws);
+        if (info) {
+          room.conns.delete(ws);
+          awarenessProtocol.removeAwarenessStates(room.awareness, Array.from(info.clientIds), null);
+        }
+        if (room.conns.size === 0) {
+          store.flushToDisk();
+        }
+      });
+    }) as any,
+  );
+
+  return {
+    closeRoom(docId: string) {
+      const room = rooms.get(docId);
+      if (room) {
+        for (const [ws] of room.conns) ws.terminate();
+        rooms.delete(docId);
+      }
+    },
+    close() {
+      for (const room of rooms.values()) {
+        for (const [ws] of room.conns) ws.terminate();
+      }
+      wss.close();
+    },
+  };
+}

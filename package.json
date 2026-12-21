@@ -4,12 +4,17 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
-    "start": "tsx server.ts",
+    "dev": "node server/src/main.ts",
+    "start": "node server/src/main.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --test-force-exit server/test/*.test.ts"
+  },
+  "engines": {
+    "node": ">=24"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -43,6 +48,9 @@
     "docx": "^9.18.0",
     "dompurify": "^3.5.2",
     "dotenv": "^17.2.3",
+    "jose": "^6.3.1",
+    "bcryptjs": "^3.0.3",
+    "zod": "^4.6.7",
     "exceljs": "^4.4.0",
     "express": "^4.21.2",
     "fflate": "^0.8.4",

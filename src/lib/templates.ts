@@ -1,4 +1,4 @@
-import type { TemplateItem } from './types';
+import type { TemplateItem } from './types.ts';
 
 export const WORKSPACE_TEMPLATES: TemplateItem[] = [
   // Blank starters
