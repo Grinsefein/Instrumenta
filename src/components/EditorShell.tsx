@@ -1,6 +1,8 @@
-import { useState, useRef, useEffect, type ReactNode } from 'react';
+import { useState, useRef, useEffect, useMemo, type ReactNode } from 'react';
 import {
   ChevronLeft,
+  Search,
+  X,
   Star,
   MessageSquare,
   History,
@@ -114,7 +116,11 @@ export function EditorShell({
   const [openMenuIdx, setOpenMenuIdx] = useState<number | null>(null);
   const [localCompanion, setLocalCompanion] = useState<CompanionTool | null>(null);
   const [offlineSheetOpen, setOfflineSheetOpen] = useState(false);
+  const [toolFinderOpen, setToolFinderOpen] = useState(false);
+  const [toolFinderQuery, setToolFinderQuery] = useState('');
+  const [toolFinderIndex, setToolFinderIndex] = useState(0);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const toolFinderInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeCompanion = companionTool !== undefined ? companionTool : localCompanion;
   const setCompanion = (next: CompanionTool | null) => {
@@ -142,6 +148,52 @@ export function EditorShell({
       window.removeEventListener('keydown', onEsc);
     };
   }, []);
+
+  const toolFinderItems = useMemo(
+    () =>
+      menus.flatMap((menu) =>
+        menu.items
+          .filter((item) => !item.disabled)
+          .map((item) => ({ ...item, menuLabel: menu.label }))
+      ),
+    [menus]
+  );
+  const filteredToolFinderItems = useMemo(() => {
+    const query = toolFinderQuery.trim().toLocaleLowerCase();
+    if (!query) return toolFinderItems;
+    return toolFinderItems.filter(
+      (item) =>
+        item.label.toLocaleLowerCase().includes(query) ||
+        item.menuLabel.toLocaleLowerCase().includes(query)
+    );
+  }, [toolFinderItems, toolFinderQuery]);
+
+  useEffect(() => {
+    if (!toolFinderOpen) return;
+    setToolFinderIndex(0);
+    requestAnimationFrame(() => toolFinderInputRef.current?.focus());
+  }, [toolFinderOpen]);
+
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      if ((e.altKey && key === '/') || (e.altKey && e.shiftKey && key === 'z')) {
+        e.preventDefault();
+        setOpenMenuIdx(null);
+        setToolFinderOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onShortcut);
+    return () => window.removeEventListener('keydown', onShortcut);
+  }, []);
+
+  const runToolFinderItem = (index: number) => {
+    const item = filteredToolFinderItems[index];
+    if (!item) return;
+    setToolFinderOpen(false);
+    setToolFinderQuery('');
+    item.onClick();
+  };
 
   const commitTitle = () => {
     setEditingTitle(false);
@@ -278,7 +330,14 @@ export function EditorShell({
 
               {/* Compact Material 3 Menu Bar */}
               <div ref={menuRef} className="hidden md:flex items-center gap-0.5 mt-0.5 h-[24px]">
-                {menus.map((menu, idx) => (
+                {[...menus, {
+                  label: t('menuHelp'),
+                  items: [{
+                    label: t('toolFinder'),
+                    shortcut: 'Alt + / · Alt + Shift + Z',
+                    onClick: () => setToolFinderOpen(true),
+                  }],
+                }].map((menu, idx) => (
                   <div key={`${menu.label}-${idx}`} className="relative">
                     <button
                       type="button"
@@ -420,6 +479,98 @@ export function EditorShell({
             className="mt-1.5 mb-1 min-h-[38px] px-3 py-1 rounded-full flex items-center gap-1 overflow-x-auto thin-scrollbar"
           >
             {toolbar}
+          </div>
+        )}
+        {toolFinderOpen && (
+          <div
+            className="fixed inset-0 z-[80] flex items-start justify-center bg-black/20 px-4 pt-[12vh]"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) {
+                setToolFinderOpen(false);
+                setToolFinderQuery('');
+              }
+            }}
+          >
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-label={t('toolFinder')}
+              className="w-full max-w-xl overflow-hidden rounded-2xl border border-[#DADCE0] bg-white shadow-[0_12px_40px_rgba(31,31,31,0.22)]"
+            >
+              <div className="flex items-center gap-3 border-b border-[#E8EAED] px-4">
+                <Search className="h-5 w-5 shrink-0 text-[#5F6368]" />
+                <input
+                  ref={toolFinderInputRef}
+                  role="combobox"
+                  aria-expanded="true"
+                  aria-controls="tool-finder-results"
+                  aria-autocomplete="list"
+                  value={toolFinderQuery}
+                  onChange={(e) => {
+                    setToolFinderQuery(e.target.value);
+                    setToolFinderIndex(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setToolFinderOpen(false);
+                      setToolFinderQuery('');
+                    } else if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      if (filteredToolFinderItems.length > 0) {
+                        setToolFinderIndex((index) =>
+                          Math.min(index + 1, filteredToolFinderItems.length - 1)
+                        );
+                      }
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setToolFinderIndex((index) => Math.max(index - 1, 0));
+                    } else if (e.key === 'Enter') {
+                      e.preventDefault();
+                      runToolFinderItem(toolFinderIndex);
+                    }
+                  }}
+                  placeholder={t('toolFinderPlaceholder')}
+                  className="h-14 min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-[#80868B]"
+                />
+                <button
+                  type="button"
+                  aria-label={t('closePanel')}
+                  onClick={() => {
+                    setToolFinderOpen(false);
+                    setToolFinderQuery('');
+                  }}
+                  className="rounded-full p-2 text-[#5F6368] hover:bg-[#F1F3F4]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div id="tool-finder-results" role="listbox" className="max-h-[min(60vh,480px)] overflow-y-auto p-2">
+                {filteredToolFinderItems.length === 0 ? (
+                  <p className="px-3 py-8 text-center text-sm text-[#5F6368]">{t('toolFinderEmpty')}</p>
+                ) : (
+                  filteredToolFinderItems.map((item, index) => (
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={index === toolFinderIndex}
+                      key={`${item.menuLabel}-${item.label}-${index}`}
+                      onMouseEnter={() => setToolFinderIndex(index)}
+                      onClick={() => runToolFinderItem(index)}
+                      className={`flex w-full items-center justify-between gap-4 rounded-lg px-3 py-2.5 text-left text-sm ${
+                        index === toolFinderIndex ? 'bg-[#E8F0FE] text-[#174EA6]' : 'text-[#202124] hover:bg-[#F1F3F4]'
+                      }`}
+                    >
+                      <span className="min-w-0 truncate">{item.label}</span>
+                      <span className="shrink-0 text-xs text-[#5F6368]">{item.menuLabel}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+              <p className="border-t border-[#E8EAED] px-4 py-2 text-[11px] text-[#5F6368]">
+                {t('toolFinderHint')} · Alt + / · Alt + Shift + Z
+              </p>
+            </section>
           </div>
         )}
       </header>

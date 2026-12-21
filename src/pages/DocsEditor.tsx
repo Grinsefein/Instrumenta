@@ -26,6 +26,7 @@ import {
   AlignLeft,
   AlignCenter,
   AlignRight,
+  AlignJustify,
   List,
   ListOrdered,
   CheckSquare,
@@ -50,6 +51,8 @@ import {
   RemoveFormatting,
   BarChart3,
   Clock,
+  Mic,
+  MicOff,
 } from 'lucide-react';
 import { useDocSession } from '../hooks/useDocSession';
 import { EditorShell, type MenuDefinition } from '../components/EditorShell';
@@ -70,6 +73,7 @@ import {
   DocChartExtension,
   type DocChartAttrs,
 } from '../components/docs/DocChartExtension';
+import { DocPageBreakExtension } from '../components/docs/DocPageBreakExtension';
 import { DocChartModal } from '../components/docs/DocChartModal';
 import { DocOutlineSidebar, type OutlineHeading } from '../components/docs/DocOutlineSidebar';
 import { computeDocStats, WORDS_PER_MINUTE, type DocStats } from '../lib/docs/docStats';
@@ -166,6 +170,35 @@ interface InnerProps {
   onToggleOffline: () => void;
 }
 
+interface PageSetupDraft {
+  orientation: 'portrait' | 'landscape';
+  pageColor: string;
+  topMarginPx: number;
+  bottomMarginPx: number;
+  leftMarginPx: number;
+  rightMarginPx: number;
+}
+
+interface VoiceInput {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: {
+    results: ArrayLike<ArrayLike<{ transcript: string; isFinal?: boolean }>>;
+    resultIndex: number;
+  }) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type VoiceInputConstructor = new () => VoiceInput;
+type SpeechInputWindow = Window & {
+  SpeechRecognition?: VoiceInputConstructor;
+  webkitSpeechRecognition?: VoiceInputConstructor;
+};
+
 function DocsEditorInner({
   docId,
   meta,
@@ -205,6 +238,26 @@ function DocsEditorInner({
   const [findText, setFindText] = useState('');
   const [replaceText, setReplaceText] = useState('');
   const [wordCountOpen, setWordCountOpen] = useState(false);
+  const [pageSetupOpen, setPageSetupOpen] = useState(false);
+  const [specialCharactersOpen, setSpecialCharactersOpen] = useState(false);
+  const [keyboardShortcutsOpen, setKeyboardShortcutsOpen] = useState(false);
+  const [pageSettings, setPageSettings] = useState({
+    orientation: 'portrait' as 'portrait' | 'landscape',
+    pageColor: '#ffffff',
+    topMarginPx: 56,
+    bottomMarginPx: 56,
+  });
+  const [pageSetupDraft, setPageSetupDraft] = useState<PageSetupDraft>({
+    orientation: 'portrait',
+    pageColor: '#ffffff',
+    topMarginPx: 56,
+    bottomMarginPx: 56,
+    leftMarginPx: 64,
+    rightMarginPx: 64,
+  });
+  const [spellcheckEnabled, setSpellcheckEnabled] = useState(true);
+  const [voiceTypingActive, setVoiceTypingActive] = useState(false);
+  const voiceRecognitionRef = useRef<VoiceInput | null>(null);
   const [draftAnchor, setDraftAnchor] = useState('');
   const [textColor, setTextColor] = useState('#1E293B');
   const [highlightColor, setHighlightColor] = useState('#FEF08A');
@@ -242,7 +295,10 @@ function DocsEditorInner({
   const seededRef = useRef(false);
 
   const canEdit = role === 'owner' || role === 'editor';
-  const pageWidthPx = pagedMode ? 816 : 900;
+  const specialCharacters = ['—', '–', '•', '©', '®', '™', '€', '£', '¥', '§', '±', '×', '÷', '→', '←', '✓', '★', '∞', 'π', '°', 'α', 'β', 'γ', 'Δ', 'Ω'];
+  const pageWidthPx = pagedMode
+    ? pageSettings.orientation === 'landscape' ? 1056 : 816
+    : 900;
 
   onEditChartRef.current = (attrs, update) => {
     setChartModal({
@@ -265,6 +321,15 @@ function DocsEditorInner({
       const first = typeof metaMap.get('firstLineIndentPx') === 'number' ? (metaMap.get('firstLineIndentPx') as number) : 0;
       const tabs = Array.isArray(metaMap.get('tabStopsPx')) ? (metaMap.get('tabStopsPx') as number[]) : [];
       setRulerState({ leftIndentPx: left, rightIndentPx: right, firstLineIndentPx: first, tabStopsPx: tabs });
+      setPageSettings({
+        orientation: metaMap.get('orientation') === 'landscape' ? 'landscape' : 'portrait',
+        pageColor:
+          typeof metaMap.get('pageColor') === 'string' && /^#[\da-f]{6}$/i.test(metaMap.get('pageColor') as string)
+            ? (metaMap.get('pageColor') as string)
+            : '#ffffff',
+        topMarginPx: typeof metaMap.get('topMarginPx') === 'number' ? (metaMap.get('topMarginPx') as number) : 56,
+        bottomMarginPx: typeof metaMap.get('bottomMarginPx') === 'number' ? (metaMap.get('bottomMarginPx') as number) : 56,
+      });
     };
     readRuler();
     metaMap.observe(readRuler);
@@ -282,6 +347,143 @@ function DocsEditorInner({
     });
   };
 
+  const openPageSetup = () => {
+    setPageSetupDraft({
+      orientation: pageSettings.orientation,
+      pageColor: pageSettings.pageColor,
+      topMarginPx: pageSettings.topMarginPx,
+      bottomMarginPx: pageSettings.bottomMarginPx,
+      leftMarginPx: rulerState.leftIndentPx,
+      rightMarginPx: rulerState.rightIndentPx,
+    });
+    setPageSetupOpen(true);
+  };
+
+  const savePageSetup = () => {
+    const targetWidth = pageSetupDraft.orientation === 'landscape' ? 1056 : 816;
+    const maxLeftMargin = targetWidth - 164;
+    const leftMarginPx = Math.max(24, Math.min(maxLeftMargin, pageSetupDraft.leftMarginPx));
+    const rightMarginPx = Math.max(24, Math.min(targetWidth - leftMarginPx - 140, pageSetupDraft.rightMarginPx));
+    const next = {
+      ...pageSetupDraft,
+      topMarginPx: Math.max(24, Math.min(720, pageSetupDraft.topMarginPx)),
+      bottomMarginPx: Math.max(24, Math.min(720, pageSetupDraft.bottomMarginPx)),
+      leftMarginPx,
+      rightMarginPx,
+    };
+    const nextRuler = {
+      ...rulerState,
+      leftIndentPx: next.leftMarginPx,
+      rightIndentPx: next.rightMarginPx,
+    };
+    setRulerState(nextRuler);
+    setPageSettings({
+      orientation: next.orientation,
+      pageColor: next.pageColor,
+      topMarginPx: next.topMarginPx,
+      bottomMarginPx: next.bottomMarginPx,
+    });
+    const metaMap = session.doc.getMap<unknown>('meta');
+    session.doc.transact(() => {
+      metaMap.set('leftIndentPx', next.leftMarginPx);
+      metaMap.set('rightIndentPx', next.rightMarginPx);
+      metaMap.set('orientation', next.orientation);
+      metaMap.set('pageColor', next.pageColor);
+      metaMap.set('topMarginPx', next.topMarginPx);
+      metaMap.set('bottomMarginPx', next.bottomMarginPx);
+    });
+    setPageSetupOpen(false);
+  };
+
+  const pasteWithoutFormatting = async () => {
+    if (!editor) return;
+    try {
+      const text = await navigator.clipboard.readText();
+      editor.chain().focus().insertContent(text).run();
+    } catch (error) {
+      showSnackbar({
+        message: error instanceof Error ? `Clipboard access failed: ${error.message}` : 'Clipboard access failed.',
+        tone: 'error',
+      });
+    }
+  };
+
+  const downloadPlainText = () => {
+    if (!editor) return;
+    const blob = new Blob([editor.getText()], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${meta.title.replace(/[\\/:*?"<>|]+/g, '_')}.txt`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const toggleFullscreen = async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await document.documentElement.requestFullscreen();
+    } catch (error) {
+      showSnackbar({
+        message: error instanceof Error ? `Fullscreen failed: ${error.message}` : 'Fullscreen is unavailable.',
+        tone: 'error',
+      });
+    }
+  };
+
+  const toggleVoiceTyping = () => {
+    if (!editor || !canEdit) return;
+    const existing = voiceRecognitionRef.current;
+    if (existing) {
+      existing.stop();
+      voiceRecognitionRef.current = null;
+      setVoiceTypingActive(false);
+      return;
+    }
+    const SpeechRecognition =
+      (window as SpeechInputWindow).SpeechRecognition ??
+      (window as SpeechInputWindow).webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      showSnackbar({ message: 'Voice typing is not supported by this browser.', tone: 'error' });
+      return;
+    }
+    const recognition = new SpeechRecognition();
+    recognition.lang = locale === 'de' ? 'de-DE' : locale === 'es' ? 'es-ES' : locale === 'fr' ? 'fr-FR' : 'en-US';
+    recognition.continuous = true;
+    recognition.interimResults = false;
+    recognition.onresult = (event) => {
+      const transcript = Array.from(event.results)
+        .slice(event.resultIndex)
+        .filter((result) => result[0]?.isFinal !== false)
+        .map((result) => result[0]?.transcript ?? '')
+        .join('');
+      if (transcript) editor.chain().focus().insertContent(`${transcript} `).run();
+    };
+    recognition.onerror = (event) => {
+      voiceRecognitionRef.current = null;
+      setVoiceTypingActive(false);
+      showSnackbar({ message: `Voice typing failed: ${event.error}.`, tone: 'error' });
+    };
+    recognition.onend = () => {
+      if (voiceRecognitionRef.current === recognition) {
+        voiceRecognitionRef.current = null;
+        setVoiceTypingActive(false);
+      }
+    };
+    try {
+      voiceRecognitionRef.current = recognition;
+      recognition.start();
+      setVoiceTypingActive(true);
+    } catch (error) {
+      voiceRecognitionRef.current = null;
+      setVoiceTypingActive(false);
+      showSnackbar({
+        message: error instanceof Error ? `Voice typing failed: ${error.message}` : 'Voice typing failed.',
+        tone: 'error',
+      });
+    }
+  };
+
   const editor = useEditor(
     {
       editable: canEdit,
@@ -290,6 +492,7 @@ function DocsEditorInner({
           undoRedo: false,
           link: false,
           underline: false,
+          heading: { levels: [1, 2, 3, 4, 5, 6] },
         }),
         Underline,
         TextStyle,
@@ -314,6 +517,7 @@ function DocsEditorInner({
           canEdit,
           onEditChart: (attrs, update) => onEditChartRef.current(attrs, update),
         }),
+        DocPageBreakExtension,
         Placeholder.configure({ placeholder: 'Start writing, or type /chart to insert an interactive chart...' }),
         Collaboration.configure({ document: session.doc }),
         CollaborationCaret.configure({
@@ -395,6 +599,37 @@ function DocsEditorInner({
   }, [editor, canEdit]);
 
   useEffect(() => {
+    if (!editor) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase();
+      const modifier = event.ctrlKey || event.metaKey;
+      if (modifier && key === 'f') {
+        event.preventDefault();
+        setFindOpen(true);
+      } else if (modifier && key === 'k') {
+        event.preventDefault();
+        handleInsertLink();
+      } else if (modifier && event.shiftKey && key === 'v') {
+        event.preventDefault();
+        void pasteWithoutFormatting();
+      } else if (modifier && event.altKey && key === 'm') {
+        event.preventDefault();
+        handleOpenComments();
+      }
+    };
+    editor.view.dom.addEventListener('keydown', onKeyDown);
+    return () => editor.view.dom.removeEventListener('keydown', onKeyDown);
+  }, [editor]);
+
+  useEffect(() => {
+    if (editor) editor.view.dom.setAttribute('spellcheck', String(spellcheckEnabled));
+  }, [editor, spellcheckEnabled]);
+
+  useEffect(() => () => {
+    voiceRecognitionRef.current?.stop();
+  }, []);
+
+  useEffect(() => {
     if (!wordCountOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setWordCountOpen(false);
@@ -402,6 +637,27 @@ function DocsEditorInner({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [wordCountOpen]);
+
+  useEffect(() => {
+    if (!pageSetupOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPageSetupOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pageSetupOpen]);
+
+  useEffect(() => {
+    if (!specialCharactersOpen && !keyboardShortcutsOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSpecialCharactersOpen(false);
+        setKeyboardShortcutsOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [specialCharactersOpen, keyboardShortcutsOpen]);
 
   // Seed initial template HTML or imported HTML once synced
   useEffect(() => {
@@ -588,8 +844,10 @@ function DocsEditorInner({
         label: t('menuFile'),
         items: [
           { label: t('document'), onClick: () => onNavigate('/docs') },
+          { label: t('pageSetup'), onClick: openPageSetup, disabled: !canEdit, dividerBefore: true },
           { label: `${t('importBtn')} (.docx, .md, .html)...`, onClick: () => fileInputRef.current?.click(), disabled: !canEdit, dividerBefore: true },
           { label: 'Word (.docx)', onClick: () => editor && exportDocDocx(meta.title, editor.getHTML()), dividerBefore: true },
+          { label: 'Plain text (.txt)', onClick: downloadPlainText },
           { label: 'Markdown (.md)', onClick: () => editor && exportDocMarkdown(meta.title, editor.getHTML()) },
           { label: 'HTML (.html)', onClick: () => editor && exportDocHtml(meta.title, editor.getHTML()) },
           { label: t('printPdf'), shortcut: 'Ctrl+P', onClick: () => window.print() },
@@ -601,6 +859,10 @@ function DocsEditorInner({
         items: [
           { label: t('undo'), shortcut: 'Ctrl+Z', onClick: () => editor?.chain().focus().undo().run(), disabled: !canEdit },
           { label: t('redo'), shortcut: 'Ctrl+Y', onClick: () => editor?.chain().focus().redo().run(), disabled: !canEdit },
+          { label: t('cut'), shortcut: 'Ctrl+X', onClick: () => { editor?.chain().focus().run(); document.execCommand('cut'); }, disabled: !canEdit, dividerBefore: true },
+          { label: t('copy'), shortcut: 'Ctrl+C', onClick: () => { editor?.chain().focus().run(); document.execCommand('copy'); } },
+          { label: t('pasteWithoutFormatting'), shortcut: 'Ctrl+Shift+V', onClick: () => void pasteWithoutFormatting(), disabled: !canEdit },
+          { label: t('selectAll'), shortcut: 'Ctrl+A', onClick: () => editor?.chain().focus().selectAll().run() },
           { label: t('findReplace'), shortcut: 'Ctrl+F', onClick: () => setFindOpen(true), dividerBefore: true },
         ],
       },
@@ -611,6 +873,8 @@ function DocsEditorInner({
           { label: t('docsRulerToggle'), onClick: () => setShowRuler((v) => !v) },
           { label: pagedMode ? t('docsPageless') : t('docsPaged'), onClick: () => setPagedMode((v) => !v) },
           { label: t('docsSuggest'), onClick: () => setSuggestionMode((v) => !v), disabled: !canEdit },
+          { label: spellcheckEnabled ? t('disableSpellcheck') : t('enableSpellcheck'), onClick: () => setSpellcheckEnabled((v) => !v), dividerBefore: true },
+          { label: t('fullScreen'), onClick: () => void toggleFullscreen() },
         ],
       },
       {
@@ -620,7 +884,10 @@ function DocsEditorInner({
           { label: `${t('insertTable')} (3×3)`, onClick: () => editor?.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(), disabled: !canEdit },
           { label: 'Chart (Recharts)', onClick: handleOpenInsertChart, disabled: !canEdit },
           { label: t('insertLink'), shortcut: 'Ctrl+K', onClick: handleInsertLink, disabled: !canEdit },
-          { label: t('pageBreak'), onClick: () => editor?.chain().focus().setHorizontalRule().run(), disabled: !canEdit },
+          { label: t('insertHorizontalLine'), onClick: () => editor?.chain().focus().setHorizontalRule().run(), disabled: !canEdit },
+          { label: t('pageBreak'), onClick: () => editor?.chain().focus().insertContent({ type: 'docPageBreak' }).run(), disabled: !canEdit },
+          { label: t('specialCharacters'), onClick: () => setSpecialCharactersOpen(true), disabled: !canEdit, dividerBefore: true },
+          { label: t('addComment'), onClick: handleOpenComments, disabled: role === 'viewer' },
           {
             label: new Date().toLocaleDateString(locale, { month: 'short', day: 'numeric', year: 'numeric' }),
             dividerBefore: true,
@@ -646,6 +913,13 @@ function DocsEditorInner({
           { label: 'Italic', shortcut: 'Ctrl+I', onClick: () => editor?.chain().focus().toggleItalic().run(), disabled: !canEdit },
           { label: 'Underline', shortcut: 'Ctrl+U', onClick: () => editor?.chain().focus().toggleUnderline().run(), disabled: !canEdit },
           { label: 'Strikethrough', onClick: () => editor?.chain().focus().toggleStrike().run(), disabled: !canEdit },
+          ...([1, 2, 3, 4, 5, 6] as const).map((level) => ({
+            label: t('docsHeading1').replace('1', String(level)),
+            onClick: () => editor?.chain().focus().toggleHeading({ level }).run(),
+            disabled: !canEdit,
+            dividerBefore: level === 1,
+          })),
+          { label: t('alignJustified'), onClick: () => editor?.chain().focus().setTextAlign('justify').run(), disabled: !canEdit, dividerBefore: true },
           { label: t('clearFormatting'), dividerBefore: true, onClick: () => editor?.chain().focus().unsetAllMarks().clearNodes().run(), disabled: !canEdit },
         ],
       },
@@ -653,12 +927,14 @@ function DocsEditorInner({
         label: t('menuTools'),
         items: [
           { label: t('docsWordCount'), onClick: () => setWordCountOpen(true) },
+          { label: voiceTypingActive ? t('stopVoiceTyping') : t('voiceTyping'), onClick: toggleVoiceTyping, disabled: !canEdit, dividerBefore: true },
           { label: t('addComment'), onClick: handleOpenComments },
+          { label: t('keyboardShortcuts'), onClick: () => setKeyboardShortcutsOpen(true), dividerBefore: true },
         ],
       },
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [editor, meta.title, showOutline, showRuler, pagedMode, suggestionMode, canEdit, user.name, locale, t]
+    [editor, meta.title, showOutline, showRuler, pagedMode, suggestionMode, canEdit, role, user.name, locale, t, spellcheckEnabled, voiceTypingActive, pageSettings, rulerState]
   );
 
   const contextMenuItems = useMemo<ContextMenuItem[]>(
@@ -763,19 +1039,31 @@ function DocsEditorInner({
               ? 'h2'
               : editor.isActive('heading', { level: 3 })
                 ? 'h3'
-                : 'p'
+                : editor.isActive('heading', { level: 4 })
+                  ? 'h4'
+                  : editor.isActive('heading', { level: 5 })
+                    ? 'h5'
+                    : editor.isActive('heading', { level: 6 })
+                      ? 'h6'
+                      : 'p'
         }
         onChange={(val) => {
           if (val === 'p') editor.chain().focus().setParagraph().run();
           else if (val === 'h1') editor.chain().focus().toggleHeading({ level: 1 }).run();
           else if (val === 'h2') editor.chain().focus().toggleHeading({ level: 2 }).run();
           else if (val === 'h3') editor.chain().focus().toggleHeading({ level: 3 }).run();
+          else if (val === 'h4') editor.chain().focus().toggleHeading({ level: 4 }).run();
+          else if (val === 'h5') editor.chain().focus().toggleHeading({ level: 5 }).run();
+          else if (val === 'h6') editor.chain().focus().toggleHeading({ level: 6 }).run();
         }}
         options={[
           { value: 'p', label: t('docsNormalText') },
           { value: 'h1', label: t('docsHeading1'), stylePreview: { fontWeight: 700, fontSize: '14px' } },
           { value: 'h2', label: t('docsHeading2'), stylePreview: { fontWeight: 600, fontSize: '13px' } },
           { value: 'h3', label: t('docsHeading3'), stylePreview: { fontWeight: 600, fontSize: '12px' } },
+          { value: 'h4', label: t('docsHeading1').replace('1', '4'), stylePreview: { fontWeight: 600, fontSize: '11px' } },
+          { value: 'h5', label: t('docsHeading1').replace('1', '5'), stylePreview: { fontWeight: 500, fontSize: '11px' } },
+          { value: 'h6', label: t('docsHeading1').replace('1', '6'), stylePreview: { fontWeight: 500, fontSize: '10px' } },
         ]}
       />
 
@@ -851,6 +1139,7 @@ function DocsEditorInner({
       {toolbarBtn(editor.isActive({ textAlign: 'left' }), 'Align left', () => editor.chain().focus().setTextAlign('left').run(), <AlignLeft className="w-4 h-4" />)}
       {toolbarBtn(editor.isActive({ textAlign: 'center' }), 'Align center', () => editor.chain().focus().setTextAlign('center').run(), <AlignCenter className="w-4 h-4" />)}
       {toolbarBtn(editor.isActive({ textAlign: 'right' }), 'Align right', () => editor.chain().focus().setTextAlign('right').run(), <AlignRight className="w-4 h-4" />)}
+      {toolbarBtn(editor.isActive({ textAlign: 'justify' }), t('alignJustified'), () => editor.chain().focus().setTextAlign('justify').run(), <AlignJustify className="w-4 h-4" />)}
 
       <div className="w-px h-5 bg-slate-200 mx-1 shrink-0" />
       {toolbarBtn(editor.isActive('bulletList'), 'Bullet list', () => editor.chain().focus().toggleBulletList().run(), <List className="w-4 h-4" />)}
@@ -891,6 +1180,12 @@ function DocsEditorInner({
         t('docsSuggest'),
         () => setSuggestionMode((v) => !v),
         <FilePenLine className="w-4 h-4" />
+      )}
+      {toolbarBtn(
+        voiceTypingActive,
+        voiceTypingActive ? t('stopVoiceTyping') : t('voiceTyping'),
+        toggleVoiceTyping,
+        voiceTypingActive ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />
       )}
     </div>
   );
@@ -1007,15 +1302,26 @@ function DocsEditorInner({
           >
             <div
               data-testid="docs-paper"
+              data-orientation={pageSettings.orientation}
               style={{
                 width: pagedMode ? `${pageWidthPx}px` : '100%',
                 maxWidth: `${pageWidthPx}px`,
                 paddingLeft: `${rulerState.leftIndentPx}px`,
                 paddingRight: `${rulerState.rightIndentPx}px`,
+                paddingTop: `${pageSettings.topMarginPx}px`,
+                paddingBottom: `${pageSettings.bottomMarginPx}px`,
+                backgroundColor: pageSettings.pageColor,
+                minHeight: pagedMode
+                  ? pageSettings.orientation === 'landscape' ? '816px' : '1056px'
+                  : '820px',
+                '--page-margin-top': `${pageSettings.topMarginPx}px`,
+                '--page-margin-bottom': `${pageSettings.bottomMarginPx}px`,
+                '--page-margin-left': `${rulerState.leftIndentPx}px`,
+                '--page-margin-right': `${rulerState.rightIndentPx}px`,
                 textIndent: `${rulerState.firstLineIndentPx}px`,
-              }}
-              className={`relative print-only-page workdesk-doc bg-white border border-[#DADCE0] shadow-[0_1px_3px_rgba(60,64,67,0.12)] py-10 sm:py-14 ${
-                pagedMode ? 'min-h-[1056px] rounded-[2px]' : 'min-h-[820px] rounded-xl'
+              } as React.CSSProperties}
+              className={`relative print-only-page workdesk-doc border border-[#DADCE0] shadow-[0_1px_3px_rgba(60,64,67,0.12)] ${
+                pagedMode ? 'rounded-[2px]' : 'rounded-xl'
               }`}
             >
               {/* Live vertical guide line while dragging ruler handle */}
@@ -1244,6 +1550,192 @@ function DocsEditorInner({
                 Done
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {pageSetupOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="docs-page-setup-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1F1F1F]/40 backdrop-blur-[2px] p-4"
+          onClick={() => setPageSetupOpen(false)}
+        >
+          <div
+            className="w-full max-w-md space-y-5 rounded-[28px] border border-[#E1E3E1] bg-white p-6 shadow-[0_12px_40px_rgba(15,23,42,0.22)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 id="docs-page-setup-title" className="font-display text-lg font-semibold text-[#1F1F1F]">
+                {t('pageSetup')}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setPageSetupOpen(false)}
+                aria-label={t('closePanel')}
+                className="rounded-full p-1.5 text-[#444746] hover:bg-[#EDF2FA]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <label className="block space-y-1.5 text-sm font-medium text-[#444746]">
+              <span>{t('pageOrientation')}</span>
+              <select
+                value={pageSetupDraft.orientation}
+                onChange={(e) => setPageSetupDraft((draft) => ({
+                  ...draft,
+                  orientation: e.target.value === 'landscape' ? 'landscape' : 'portrait',
+                }))}
+                className="w-full rounded-xl border border-[#C4C7C5] bg-white px-3 py-2 text-sm text-[#1F1F1F]"
+              >
+                <option value="portrait">{t('pagePortrait')}</option>
+                <option value="landscape">{t('pageLandscape')}</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-4 text-sm font-medium text-[#444746]">
+              <span>{t('pageColor')}</span>
+              <input
+                type="color"
+                value={pageSetupDraft.pageColor}
+                onChange={(e) => setPageSetupDraft((draft) => ({ ...draft, pageColor: e.target.value }))}
+                aria-label={t('pageColor')}
+                className="h-9 w-14 cursor-pointer rounded-lg border border-[#C4C7C5] bg-white p-1"
+              />
+            </label>
+            <fieldset className="space-y-2">
+              <legend className="mb-1 text-sm font-medium text-[#444746]">{t('pageMargins')}</legend>
+              <div className="grid grid-cols-2 gap-3">
+                {([
+                  ['topMarginPx', t('pageMarginTop')],
+                  ['bottomMarginPx', t('pageMarginBottom')],
+                  ['leftMarginPx', t('pageMarginLeft')],
+                  ['rightMarginPx', t('pageMarginRight')],
+                ] as const).map(([field, label]) => (
+                  <label key={field} className="space-y-1 text-xs text-[#5F6368]">
+                    <span>{label}</span>
+                    <input
+                      type="number"
+                      min="0.6"
+                      max="19"
+                      step="0.1"
+                      value={(pageSetupDraft[field] / 37.8).toFixed(1)}
+                      onChange={(e) => {
+                        const cm = Number.parseFloat(e.target.value);
+                        if (!Number.isNaN(cm)) {
+                          setPageSetupDraft((draft) => ({ ...draft, [field]: cm * 37.8 }));
+                        }
+                      }}
+                      className="w-full rounded-xl border border-[#C4C7C5] px-3 py-2 text-sm text-[#1F1F1F]"
+                    />
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPageSetupOpen(false)}
+                className="min-h-10 rounded-full px-4 text-sm font-medium text-[#444746] hover:bg-[#EDF2FA]"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={savePageSetup}
+                className="min-h-10 rounded-full bg-[#0B57D0] px-5 text-sm font-medium text-white hover:bg-[#0842A0]"
+              >
+                {t('savePageSetup')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {specialCharactersOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('specialCharacters')}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1F1F1F]/40 p-4"
+          onClick={() => setSpecialCharactersOpen(false)}
+        >
+          <div
+            className="w-full max-w-sm space-y-4 rounded-[28px] border border-[#E1E3E1] bg-white p-6 shadow-[0_12px_40px_rgba(15,23,42,0.22)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-lg font-semibold text-[#1F1F1F]">{t('specialCharacters')}</h2>
+              <button
+                type="button"
+                onClick={() => setSpecialCharactersOpen(false)}
+                aria-label={t('closePanel')}
+                className="rounded-full p-1.5 text-[#444746] hover:bg-[#EDF2FA]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-5 gap-2">
+              {specialCharacters.map((character) => (
+                <button
+                  type="button"
+                  key={character}
+                  aria-label={character}
+                  onClick={() => {
+                    editor?.chain().focus().insertContent(character).run();
+                    setSpecialCharactersOpen(false);
+                  }}
+                  className="h-11 rounded-xl border border-[#E1E3E1] text-lg text-[#1F1F1F] hover:border-[#0B57D0] hover:bg-[#E8F0FE]"
+                >
+                  {character}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {keyboardShortcutsOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="docs-shortcuts-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1F1F1F]/40 p-4"
+          onClick={() => setKeyboardShortcutsOpen(false)}
+        >
+          <div
+            className="w-full max-w-md space-y-4 rounded-[28px] border border-[#E1E3E1] bg-white p-6 shadow-[0_12px_40px_rgba(15,23,42,0.22)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 id="docs-shortcuts-title" className="font-display text-lg font-semibold text-[#1F1F1F]">
+                {t('keyboardShortcuts')}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setKeyboardShortcutsOpen(false)}
+                aria-label={t('closePanel')}
+                className="rounded-full p-1.5 text-[#444746] hover:bg-[#EDF2FA]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <dl className="divide-y divide-[#EDF0F4] text-sm">
+              {[
+                ['Ctrl + B', 'Bold'],
+                ['Ctrl + I', 'Italic'],
+                ['Ctrl + U', 'Underline'],
+                ['Ctrl + K', t('insertLink')],
+                ['Ctrl + F', t('findReplace')],
+                ['Ctrl + Shift + V', t('pasteWithoutFormatting')],
+                ['Alt + / or Alt + Shift + Z', t('toolFinder')],
+              ].map(([shortcut, action]) => (
+                <div key={shortcut} className="flex items-center justify-between gap-4 py-2.5">
+                  <dt className="text-[#5F6368]">{action}</dt>
+                  <dd className="rounded-md bg-[#F1F3F4] px-2 py-1 font-mono text-xs text-[#202124]">{shortcut}</dd>
+                </div>
+              ))}
+            </dl>
           </div>
         </div>
       )}

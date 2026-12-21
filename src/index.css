@@ -164,6 +164,13 @@
   margin: 1.5rem 0;
 }
 
+.workdesk-doc .ProseMirror .workdesk-page-break {
+  display: block;
+  height: 18px;
+  margin: 18px 0;
+  border-top: 1px dashed #9aa0a6;
+}
+
 .workdesk-doc .ProseMirror img {
   max-width: 100%;
   height: auto;
@@ -294,9 +301,19 @@
     box-shadow: none !important;
     border: none !important;
     margin: 0 !important;
-    padding: 0 !important;
+    padding: var(--page-margin-top, 56px) var(--page-margin-right, 64px)
+      var(--page-margin-bottom, 56px) var(--page-margin-left, 64px) !important;
     max-width: none !important;
     width: 100% !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  .workdesk-doc .ProseMirror .workdesk-page-break {
+    height: 0;
+    margin: 0;
+    border: 0;
+    page-break-after: always;
+    break-after: page;
   }
   .print-slide-page {
     page-break-after: always;
