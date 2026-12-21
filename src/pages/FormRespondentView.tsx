@@ -18,6 +18,8 @@ import type {
 import {
   SUBMIT_SENTINEL,
   buildPrefillUrl,
+  formatAnswerValue,
+  getReachableSectionIds,
   isValidEmail,
   parsePrefillParams,
   resolveNextSectionId,
@@ -132,6 +134,11 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
     if (!form || !currentSection) return SUBMIT_SENTINEL;
     return resolveNextSectionId(form, currentSection.id, answers);
   }, [form, currentSection, answers]);
+
+  const reachablePath = useMemo(() => {
+    if (!form) return [];
+    return getReachableSectionIds(form, answers);
+  }, [form, answers]);
 
   const setAnswer = (qid: string, val: FormAnswerValue) => {
     setAnswers((prev) => ({ ...prev, [qid]: val }));
@@ -276,8 +283,11 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
   const primary = form.theme.primaryColor;
   const bgTint = form.theme.backgroundColor;
   const fontCls = formFontClass(form.theme.fontFamily);
+  const reachablePos = currentSectionId ? reachablePath.indexOf(currentSectionId) : -1;
+  const totalSteps = Math.max(1, reachablePath.length || form.sections.length);
+  const currentStep = reachablePos >= 0 ? reachablePos + 1 : sectionIndex + 1;
   const progressPct = form.sections.length > 1
-    ? Math.round(((sectionIndex + 1) / form.sections.length) * 100)
+    ? Math.min(100, Math.round((currentStep / totalSteps) * 100))
     : 100;
 
   // Closed or Already Submitted state
@@ -326,17 +336,43 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
                 <CheckCircle2 className="w-7 h-7 text-[#1E8E3E] shrink-0" />
               </div>
 
-              {result.grading && (
-                <div
-                  data-testid="quiz-score-banner"
-                  className="p-4 rounded-lg border border-[#E0E0E0] bg-[#FAF8FD] flex items-center justify-between gap-4"
-                >
-                  <span className="text-[14px] font-medium text-[#202124]">Your score</span>
-                  <span className="text-[22px] font-display font-semibold tabular-nums" style={{ color: primary }}>
-                    {result.grading.totalEarned} / {result.grading.totalPossible}
-                  </span>
-                </div>
-              )}
+              {result.grading && (() => {
+                const gradeItems = Object.values(result.grading.items);
+                const correctCount = gradeItems.filter((i) => i.isCorrect === true).length;
+                const wrongCount = gradeItems.filter((i) => i.isCorrect === false).length;
+                const pendingCount = gradeItems.filter((i) => i.isCorrect === null && i.maxPoints > 0).length;
+                const showPoints = result.grading.showPointValues !== false && result.grading.totalPossible > 0;
+                const pct = showPoints
+                  ? Math.round((result.grading.totalEarned / result.grading.totalPossible) * 100)
+                  : null;
+                return (
+                  <div
+                    data-testid="quiz-score-banner"
+                    className="p-4 rounded-lg border border-[#E0E0E0] bg-[#FAF8FD] space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="text-[14px] font-medium text-[#202124]">
+                        {showPoints ? 'Your score' : 'Quiz submitted'}
+                      </span>
+                      {showPoints && (
+                        <span className="text-[22px] font-display font-semibold tabular-nums" style={{ color: primary }}>
+                          {result.grading.totalEarned} / {result.grading.totalPossible}
+                          {pct !== null && (
+                            <span className="text-[13.5px] font-medium text-[#5F6368] ml-2">({pct}%)</span>
+                          )}
+                        </span>
+                      )}
+                    </div>
+                    {(correctCount > 0 || wrongCount > 0 || pendingCount > 0) && (
+                      <div className="flex flex-wrap items-center gap-3 text-[12px] tabular-nums">
+                        {correctCount > 0 && <span className="text-[#137333] font-medium">{correctCount} correct</span>}
+                        {wrongCount > 0 && <span className="text-[#D93025] font-medium">{wrongCount} incorrect</span>}
+                        {pendingCount > 0 && <span className="text-[#5F6368]">{pendingCount} pending review</span>}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="flex flex-wrap items-center gap-4 pt-2 text-[13.5px]">
                 {result.allowResponseEdit && (
@@ -374,15 +410,20 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
                 const g = result.grading?.items[q.id];
                 if (!g) return null;
                 const safeUrl = g.feedbackUrl ? sanitizeUrl(g.feedbackUrl) : '#';
+                const submittedText = formatAnswerValue(answers[q.id]);
+                const isPartial = g.isCorrect === false && g.earnedPoints > 0 && g.earnedPoints < g.maxPoints;
                 return (
                   <div
                     key={q.id}
+                    data-testid={`quiz-feedback-card-${q.id}`}
                     className={`bg-white rounded-[8px] border p-5 space-y-2 ${
                       g.isCorrect === true
                         ? 'border-[#CEEAD6]'
-                        : g.isCorrect === false
-                          ? 'border-[#FAD2CF]'
-                          : 'border-[#DADCE0]'
+                        : isPartial
+                          ? 'border-[#FDE293]'
+                          : g.isCorrect === false
+                            ? 'border-[#FAD2CF]'
+                            : 'border-[#DADCE0]'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-3">
@@ -390,7 +431,7 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
                         {g.isCorrect === true ? (
                           <CheckCircle2 className="w-4.5 h-4.5 text-[#1E8E3E] shrink-0 mt-0.5" />
                         ) : g.isCorrect === false ? (
-                          <XCircle className="w-4.5 h-4.5 text-[#D93025] shrink-0 mt-0.5" />
+                          <XCircle className={`w-4.5 h-4.5 shrink-0 mt-0.5 ${isPartial ? 'text-[#E37400]' : 'text-[#D93025]'}`} />
                         ) : null}
                         <span className="text-[14.5px] font-medium text-[#202124]">{q.title}</span>
                       </div>
@@ -401,9 +442,15 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
                       )}
                     </div>
 
+                    {submittedText && (
+                      <p className="text-[13px] text-[#3C4043] bg-[#F8F9FA] rounded-md px-3 py-1.5">
+                        Your answer: {submittedText}
+                      </p>
+                    )}
+
                     {g.isCorrect === false && g.correctAnswers && g.correctAnswers.length > 0 && (
                       <p className="text-[13px] text-[#137333]">
-                        Correct answer: {g.correctAnswers.join(', ')}
+                        Correct answer: {g.correctAnswers.map((a) => a.replace('::', ' → ')).join(', ')}
                       </p>
                     )}
 
@@ -888,7 +935,7 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
                 />
               </div>
               <span className="text-[12.5px] text-[#5F6368] tabular-nums shrink-0">
-                Page {sectionIndex + 1} of {form.sections.length}
+                Page {currentStep} of {totalSteps}
               </span>
             </div>
           )}

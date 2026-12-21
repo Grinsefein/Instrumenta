@@ -6,6 +6,8 @@ import {
   buildPrefillUrl,
   computeFormSummary,
   createSchemaSnapshot,
+  detectBranchingIssues,
+  evaluateBranchRule,
   gradeFormSubmission,
   isSafeRegexPattern,
   parsePrefillParams,
@@ -154,4 +156,133 @@ test('prefill URL round-trips string, array, and grid values', () => {
   assert.equal(parsed.name, 'Sam');
   assert.deepEqual(parsed.tags, ['A', 'B']);
   assert.deepEqual(parsed.grid, { Docs: 'Great' });
+});
+
+test('advanced AND/OR branching rules override option routes and detect cycles/unreachable sections', () => {
+  const form = buildSeedFormDefinition('branch-adv', 'form-blank');
+  form.sections = [
+    {
+      id: 's1',
+      title: 'Start',
+      description: '',
+      branchRules: [
+        {
+          id: 'r_vip',
+          match: 'all',
+          conditions: [
+            { questionId: 'q_role', operator: 'equals', value: 'Enterprise' },
+            { questionId: 'q_score', operator: 'greater_than', value: '7' },
+          ],
+          goToSectionId: 's_vip',
+        },
+        {
+          id: 'r_any',
+          match: 'any',
+          conditions: [
+            { questionId: 'q_tags', operator: 'includes_all', values: ['Security', 'SSO'] },
+            { questionId: 'q_note', operator: 'contains', value: 'urgent' },
+          ],
+          goToSectionId: SUBMIT_SENTINEL,
+        },
+      ],
+    },
+    { id: 's_std', title: 'Standard', description: '', goToSectionId: SUBMIT_SENTINEL },
+    { id: 's_vip', title: 'VIP', description: '', goToSectionId: SUBMIT_SENTINEL },
+    { id: 's_orphan', title: 'Orphan', description: '' },
+  ];
+  form.questions = [
+    { id: 'q_role', sectionId: 's1', type: 'multiple_choice', title: 'Role', description: '', required: false, shuffleOptions: false, options: [{ id: 'o1', label: 'Enterprise' }, { id: 'o2', label: 'Personal' }] },
+    { id: 'q_score', sectionId: 's1', type: 'linear_scale', title: 'Score', description: '', required: false, shuffleOptions: false, scaleMin: 1, scaleMax: 10 },
+    { id: 'q_tags', sectionId: 's1', type: 'checkboxes', title: 'Tags', description: '', required: false, shuffleOptions: false, options: [{ id: 't1', label: 'Security' }, { id: 't2', label: 'SSO' }] },
+    { id: 'q_note', sectionId: 's1', type: 'short_text', title: 'Note', description: '', required: false, shuffleOptions: false },
+  ];
+
+  // AND rule matches
+  assert.equal(resolveNextSectionId(form, 's1', { q_role: 'Enterprise', q_score: '9' }), 's_vip');
+  // AND rule fails on score, falls through to next sequential section
+  assert.equal(resolveNextSectionId(form, 's1', { q_role: 'Enterprise', q_score: '5' }), 's_std');
+  // OR rule matches via contains
+  assert.equal(resolveNextSectionId(form, 's1', { q_note: 'Need URGENT help' }), SUBMIT_SENTINEL);
+  // OR rule matches via includes_all
+  assert.equal(
+    evaluateBranchRule(form.sections[0].branchRules![1], { q_tags: ['Security', 'SSO'] }),
+    true,
+  );
+  assert.equal(
+    evaluateBranchRule(form.sections[0].branchRules![1], { q_tags: ['Security'] }),
+    false,
+  );
+
+  // Detect orphan unreachable section
+  const issues = detectBranchingIssues(form);
+  assert.ok(issues.some((i) => i.kind === 'unreachable' && i.sectionId === 's_orphan'));
+
+  // Detect cycle when s_vip jumps back to s1
+  form.sections[2].goToSectionId = 's1';
+  const cycleIssues = detectBranchingIssues(form);
+  assert.ok(cycleIssues.some((i) => i.kind === 'cycle'));
+});
+
+test('branch-aware quiz grading supports partial credit, case sensitivity, and showPointValues=false', () => {
+  const form = buildSeedFormDefinition('quiz-adv', 'form-blank');
+  form.settings.isQuiz = true;
+  form.settings.releaseMode = 'immediate';
+  form.settings.showPointValues = true;
+  form.sections = [
+    { id: 's1', title: 'Core', description: '' },
+    { id: 's2', title: 'Skipped Bonus', description: '' },
+  ];
+  form.sections[0].goToSectionId = SUBMIT_SENTINEL;
+  form.questions = [
+    {
+      id: 'q_cb',
+      sectionId: 's1',
+      type: 'checkboxes',
+      title: 'Pick A and B',
+      description: '',
+      required: false,
+      shuffleOptions: false,
+      options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }, { id: 'c', label: 'C' }],
+      quiz: { points: 10, correctAnswers: ['A', 'B'], partialCredit: true, feedbackIncorrect: 'Review A and B' },
+    },
+    {
+      id: 'q_cs',
+      sectionId: 's1',
+      type: 'short_text',
+      title: 'Exact code',
+      description: '',
+      required: false,
+      shuffleOptions: false,
+      quiz: { points: 5, correctAnswers: ['AbC'], caseSensitive: true },
+    },
+    {
+      id: 'q_skip',
+      sectionId: 's2',
+      type: 'short_text',
+      title: 'Unvisited bonus',
+      description: '',
+      required: false,
+      shuffleOptions: false,
+      quiz: { points: 20, correctAnswers: ['yes'] },
+    },
+  ];
+
+  const grading = gradeFormSubmission(form, { q_cb: ['A'], q_cs: 'abc' });
+  // Only reachable s1 counted (10 + 5 = 15, NOT 35!)
+  assert.equal(grading.totalPossible, 15);
+  assert.equal(grading.items.q_skip, undefined);
+  // Partial credit: 1 hit / 2 expected = 5 pts
+  assert.equal(grading.items.q_cb.earnedPoints, 5);
+  assert.equal(grading.items.q_cb.feedback, 'Review A and B');
+  // Case sensitive mismatch = 0 pts
+  assert.equal(grading.items.q_cs.isCorrect, false);
+  assert.equal(grading.totalEarned, 5);
+
+  // Hiding point values strips totals too
+  form.settings.showPointValues = false;
+  const hidden = stripPrivateGradingForRespondent(form, grading);
+  assert.ok(hidden);
+  assert.equal(hidden.totalEarned, 0);
+  assert.equal(hidden.totalPossible, 0);
+  assert.equal(hidden.showPointValues, false);
 });

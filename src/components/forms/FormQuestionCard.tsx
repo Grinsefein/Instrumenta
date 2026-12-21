@@ -150,6 +150,22 @@ export function FormQuestionCard({
     onChange({ ...question, options: curr.filter((o) => o.id !== optId) });
   };
 
+  const patchQuiz = (patch: Partial<NonNullable<FormQuestion['quiz']>>) => {
+    onChange({
+      ...question,
+      quiz: {
+        points: question.quiz?.points ?? 10,
+        correctAnswers: question.quiz?.correctAnswers ?? [],
+        feedbackCorrect: question.quiz?.feedbackCorrect,
+        feedbackIncorrect: question.quiz?.feedbackIncorrect,
+        feedbackUrl: question.quiz?.feedbackUrl,
+        caseSensitive: question.quiz?.caseSensitive,
+        partialCredit: question.quiz?.partialCredit,
+        ...patch,
+      },
+    });
+  };
+
   const toggleCorrectAnswer = (val: string) => {
     const curr = question.quiz?.correctAnswers ?? [];
     const exists = curr.includes(val);
@@ -161,16 +177,15 @@ export function FormQuestionCard({
         : exists
           ? curr.filter((x) => x !== val)
           : [...curr, val];
-    onChange({
-      ...question,
-      quiz: {
-        points: question.quiz?.points ?? 10,
-        correctAnswers: nextAnswers,
-        feedbackCorrect: question.quiz?.feedbackCorrect,
-        feedbackIncorrect: question.quiz?.feedbackIncorrect,
-        feedbackUrl: question.quiz?.feedbackUrl,
-      },
-    });
+    patchQuiz({ correctAnswers: nextAnswers });
+  };
+
+  const describeBranchTarget = (targetId: string | null | undefined): string | null => {
+    if (!targetId) return null;
+    if (targetId === SUBMIT_SENTINEL) return 'Submit form';
+    const idx = sections.findIndex((s) => s.id === targetId);
+    if (idx < 0) return 'Missing section';
+    return sections[idx].title || `Section ${idx + 1}`;
   };
 
   const regexStatus =
@@ -270,15 +285,8 @@ export function FormQuestionCard({
                   max={1000}
                   value={question.quiz?.points ?? 0}
                   onChange={(e) =>
-                    onChange({
-                      ...question,
-                      quiz: {
-                        points: Math.max(0, Math.min(1000, Math.round(Number(e.target.value) || 0))),
-                        correctAnswers: question.quiz?.correctAnswers ?? [],
-                        feedbackCorrect: question.quiz?.feedbackCorrect,
-                        feedbackIncorrect: question.quiz?.feedbackIncorrect,
-                        feedbackUrl: question.quiz?.feedbackUrl,
-                      },
+                    patchQuiz({
+                      points: Math.max(0, Math.min(1000, Math.round(Number(e.target.value) || 0))),
                     })
                   }
                   aria-label="Question points"
@@ -333,31 +341,35 @@ export function FormQuestionCard({
             )}
 
             {isTextType(question.type) && (
-              <div className="space-y-1.5">
-                <label className="text-[12px] font-medium text-[#5F6368]">
-                  Accepted exact answers (comma-separated; leave blank for manual grading)
-                </label>
-                <input
-                  type="text"
-                  value={(question.quiz?.correctAnswers ?? []).join(', ')}
-                  onChange={(e) =>
-                    onChange({
-                      ...question,
-                      quiz: {
-                        points: question.quiz?.points ?? 0,
+              <div className="space-y-2.5">
+                <div className="space-y-1.5">
+                  <label className="text-[12px] font-medium text-[#5F6368]">
+                    Accepted exact answers (comma-separated; leave blank for manual grading)
+                  </label>
+                  <input
+                    type="text"
+                    value={(question.quiz?.correctAnswers ?? []).join(', ')}
+                    onChange={(e) =>
+                      patchQuiz({
                         correctAnswers: e.target.value
                           .split(',')
                           .map((s) => s.trim())
                           .filter(Boolean),
-                        feedbackCorrect: question.quiz?.feedbackCorrect,
-                        feedbackIncorrect: question.quiz?.feedbackIncorrect,
-                        feedbackUrl: question.quiz?.feedbackUrl,
-                      },
-                    })
-                  }
-                  placeholder="e.g. CSV, comma-separated values"
-                  className="w-full h-9 px-3 rounded-lg border border-[#DADCE0] bg-white text-[13px] outline-none"
-                />
+                      })
+                    }
+                    placeholder="e.g. CSV, comma-separated values"
+                    className="w-full h-9 px-3 rounded-lg border border-[#DADCE0] bg-white text-[13px] outline-none"
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-[12.5px] text-[#3C4043]">Case-sensitive matching</span>
+                  <FormSwitch
+                    checked={Boolean(question.quiz?.caseSensitive)}
+                    onChange={(v) => patchQuiz({ caseSensitive: v })}
+                    label="Case-sensitive matching"
+                    accent={primaryColor}
+                  />
+                </div>
               </div>
             )}
 
@@ -381,16 +393,7 @@ export function FormQuestionCard({
                               : question.type === 'mc_grid'
                                 ? [...curr.filter((x) => !x.startsWith(`${row}::`)), pair]
                                 : [...curr, pair];
-                            onChange({
-                              ...question,
-                              quiz: {
-                                points: question.quiz?.points ?? 0,
-                                correctAnswers: next,
-                                feedbackCorrect: question.quiz?.feedbackCorrect,
-                                feedbackIncorrect: question.quiz?.feedbackIncorrect,
-                                feedbackUrl: question.quiz?.feedbackUrl,
-                              },
-                            });
+                            patchQuiz({ correctAnswers: next });
                           }}
                           className={`px-2.5 py-1 rounded-md border text-[12px] cursor-pointer ${
                             checked ? 'bg-[#E6F4EA] border-[#1E8E3E] text-[#137333]' : 'bg-white border-[#DADCE0]'
@@ -405,24 +408,28 @@ export function FormQuestionCard({
               </div>
             )}
 
+            {(question.type === 'checkboxes' || isGridType(question.type)) && (
+              <div className="flex items-center justify-between gap-3 pt-1">
+                <div>
+                  <div className="text-[12.5px] font-medium text-[#3C4043]">Allow partial credit</div>
+                  <div className="text-[11.5px] text-[#5F6368]">Award proportional points for each correct selection minus wrong picks.</div>
+                </div>
+                <FormSwitch
+                  checked={Boolean(question.quiz?.partialCredit)}
+                  onChange={(v) => patchQuiz({ partialCredit: v })}
+                  label="Allow partial credit"
+                  accent={primaryColor}
+                />
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-[#5F6368]">Feedback for correct answer</label>
                 <input
                   type="text"
                   value={question.quiz?.feedbackCorrect ?? ''}
-                  onChange={(e) =>
-                    onChange({
-                      ...question,
-                      quiz: {
-                        points: question.quiz?.points ?? 0,
-                        correctAnswers: question.quiz?.correctAnswers ?? [],
-                        feedbackCorrect: e.target.value,
-                        feedbackIncorrect: question.quiz?.feedbackIncorrect,
-                        feedbackUrl: question.quiz?.feedbackUrl,
-                      },
-                    })
-                  }
+                  onChange={(e) => patchQuiz({ feedbackCorrect: e.target.value })}
                   placeholder="Optional feedback text"
                   className="w-full h-9 px-3 rounded-lg border border-[#DADCE0] bg-white text-[13px] outline-none"
                 />
@@ -432,18 +439,7 @@ export function FormQuestionCard({
                 <input
                   type="text"
                   value={question.quiz?.feedbackIncorrect ?? ''}
-                  onChange={(e) =>
-                    onChange({
-                      ...question,
-                      quiz: {
-                        points: question.quiz?.points ?? 0,
-                        correctAnswers: question.quiz?.correctAnswers ?? [],
-                        feedbackCorrect: question.quiz?.feedbackCorrect,
-                        feedbackIncorrect: e.target.value,
-                        feedbackUrl: question.quiz?.feedbackUrl,
-                      },
-                    })
-                  }
+                  onChange={(e) => patchQuiz({ feedbackIncorrect: e.target.value })}
                   placeholder="Optional hint or explanation"
                   className="w-full h-9 px-3 rounded-lg border border-[#DADCE0] bg-white text-[13px] outline-none"
                 />
@@ -455,18 +451,7 @@ export function FormQuestionCard({
               <input
                 type="url"
                 value={question.quiz?.feedbackUrl ?? ''}
-                onChange={(e) =>
-                  onChange({
-                    ...question,
-                    quiz: {
-                      points: question.quiz?.points ?? 0,
-                      correctAnswers: question.quiz?.correctAnswers ?? [],
-                      feedbackCorrect: question.quiz?.feedbackCorrect,
-                      feedbackIncorrect: question.quiz?.feedbackIncorrect,
-                      feedbackUrl: e.target.value,
-                    },
-                  })
-                }
+                onChange={(e) => patchQuiz({ feedbackUrl: e.target.value })}
                 placeholder="https://example.com/learn-more"
                 className="w-full h-9 px-3 rounded-lg border border-[#DADCE0] bg-white text-[13px] outline-none"
               />
@@ -509,6 +494,17 @@ export function FormQuestionCard({
                         />
                       ) : (
                         <span className="text-[14px] text-[#3C4043] truncate">{opt.label}</span>
+                      )}
+                      {isQuiz && (question.quiz?.correctAnswers ?? []).includes(opt.label) && (
+                        <Check
+                          className="w-4 h-4 text-[#1E8E3E] shrink-0"
+                          aria-label="Correct answer"
+                        />
+                      )}
+                      {!active && (question.type === 'multiple_choice' || question.type === 'dropdown') && describeBranchTarget(opt.goToSectionId) && (
+                        <span className="text-[11px] text-[#5F6368] bg-[#F1F3F4] px-2 py-0.5 rounded shrink-0">
+                          → {describeBranchTarget(opt.goToSectionId)}
+                        </span>
                       )}
                       {active && (question.options?.length ?? 0) > 1 && (
                         <button
@@ -860,10 +856,19 @@ export function FormQuestionCard({
                   </span>
                 </button>
               )}
-              {showBranching && (
-                <span className="text-[12px] text-[#5F6368] inline-flex items-center gap-1">
-                  <GitBranch className="w-3.5 h-3.5" /> Branching on
-                </span>
+              {(question.type === 'multiple_choice' || question.type === 'dropdown') && (
+                <button
+                  type="button"
+                  data-testid={`branch-toggle-btn-${question.id}`}
+                  onClick={() => setShowBranching((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[12.5px] font-medium transition-colors cursor-pointer ${
+                    showBranching ? 'bg-[#F0EBF8]' : 'text-[#5F6368] hover:bg-[#F1F3F4]'
+                  }`}
+                  style={showBranching ? { color: primaryColor } : undefined}
+                >
+                  <GitBranch className="w-3.5 h-3.5" />
+                  <span>{showBranching ? 'Branching on' : 'Branching'}</span>
+                </button>
               )}
               {question.shuffleOptions && (
                 <span className="text-[12px] text-[#5F6368] inline-flex items-center gap-1">

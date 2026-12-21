@@ -85,12 +85,29 @@ if [[ "$NODE_OK" != "yes" ]]; then
   exit 1
 fi
 
-if [[ ! -d node_modules ]]; then
+MISSING_DEPS="$(node -e "
+const fs = require('fs');
+const path = require('path');
+const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+const names = Object.keys({ ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) });
+const missing = names.filter((n) => !fs.existsSync(path.join('node_modules', n)));
+if (missing.length) process.stdout.write(missing.join(', '));
+")"
+
+if [[ ! -d node_modules || -n "$MISSING_DEPS" ]]; then
   if [[ "$SKIP_INSTALL" -eq 1 ]]; then
-    echo "Error: node_modules is missing and --skip-install was passed." >&2
+    if [[ ! -d node_modules ]]; then
+      echo "Error: node_modules is missing and --skip-install was passed." >&2
+    else
+      echo "Error: Missing dependencies in node_modules ($MISSING_DEPS) and --skip-install was passed. Run: npm install --legacy-peer-deps" >&2
+    fi
     exit 1
   fi
-  echo "==> Installing dependencies (npm install --legacy-peer-deps)..."
+  if [[ -n "$MISSING_DEPS" && -d node_modules ]]; then
+    echo "==> Missing dependencies detected ($MISSING_DEPS); syncing node_modules (npm install --legacy-peer-deps)..."
+  else
+    echo "==> Installing dependencies (npm install --legacy-peer-deps)..."
+  fi
   npm install --legacy-peer-deps
 fi
 

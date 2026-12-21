@@ -26,6 +26,7 @@ export interface FormSettings {
   showMissedQuestions: boolean;
   showCorrectAnswers: boolean;
   showPointValues: boolean;
+  defaultQuestionPoints?: number;
   showProgressBar: boolean;
   shuffleQuestions: boolean;
   confirmationMessage: string;
@@ -65,6 +66,42 @@ export interface FormQuizKey {
   feedbackCorrect?: string;
   feedbackIncorrect?: string;
   feedbackUrl?: string;
+  caseSensitive?: boolean;
+  partialCredit?: boolean;
+}
+
+export type FormBranchOperator =
+  | 'equals'
+  | 'not_equals'
+  | 'contains'
+  | 'not_contains'
+  | 'includes_any'
+  | 'includes_all'
+  | 'greater_than'
+  | 'less_than'
+  | 'between'
+  | 'is_answered'
+  | 'is_empty';
+
+export interface FormBranchCondition {
+  questionId: string;
+  operator: FormBranchOperator;
+  value?: string;
+  valueMax?: string;
+  values?: string[];
+}
+
+export interface FormBranchRule {
+  id: string;
+  match: 'all' | 'any';
+  conditions: FormBranchCondition[];
+  goToSectionId: string; // section id or '__SUBMIT__'
+}
+
+export interface FormBranchingIssue {
+  kind: 'cycle' | 'unreachable' | 'invalid_target' | 'missing_question';
+  sectionId: string;
+  message: string;
 }
 
 export interface FormQuestion {
@@ -91,6 +128,7 @@ export interface FormSection {
   title: string;
   description: string;
   goToSectionId?: string | null; // section id, '__SUBMIT__', or null for next section
+  branchRules?: FormBranchRule[];
 }
 
 export interface FormDefinition {
@@ -167,6 +205,7 @@ export interface FormGradingResult {
   totalEarned: number;
   totalPossible: number;
   released: boolean;
+  showPointValues?: boolean;
   items: Record<string, FormQuestionGrade>;
 }
 

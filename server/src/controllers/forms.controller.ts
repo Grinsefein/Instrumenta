@@ -3,6 +3,9 @@ import type { Express, Request, Response } from 'express';
 import { isRoleAtLeast, isValidDocId, sanitizeUrl } from '../../../src/lib/security/sanitize.ts';
 import type { DocRole } from '../../../src/lib/types.ts';
 import type {
+  FormBranchCondition,
+  FormBranchOperator,
+  FormBranchRule,
   FormDefinition,
   FormQuestion,
   FormResponse,
@@ -45,6 +48,19 @@ const VALID_TYPES = new Set([
 const VALID_BANNER = new Set(['solid', 'gradient', 'geometric', 'minimal']);
 const VALID_FONT = new Set(['sans', 'serif', 'display', 'mono']);
 const VALID_VALIDATION = new Set(['none', 'email', 'url', 'number', 'integer', 'length', 'regex', 'checkbox_count']);
+const VALID_BRANCH_OPS = new Set<string>([
+  'equals',
+  'not_equals',
+  'contains',
+  'not_contains',
+  'includes_any',
+  'includes_all',
+  'greater_than',
+  'less_than',
+  'between',
+  'is_answered',
+  'is_empty',
+]);
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_SUBMISSIONS = 25;
@@ -76,6 +92,9 @@ function sanitizeIncomingDefinition(existing: FormDefinition, body: Record<strin
     showMissedQuestions: typeof rawSettings.showMissedQuestions === 'boolean' ? rawSettings.showMissedQuestions : existing.settings.showMissedQuestions,
     showCorrectAnswers: typeof rawSettings.showCorrectAnswers === 'boolean' ? rawSettings.showCorrectAnswers : existing.settings.showCorrectAnswers,
     showPointValues: typeof rawSettings.showPointValues === 'boolean' ? rawSettings.showPointValues : existing.settings.showPointValues,
+    defaultQuestionPoints: typeof rawSettings.defaultQuestionPoints === 'number' && Number.isFinite(rawSettings.defaultQuestionPoints)
+      ? Math.max(0, Math.min(1000, Math.round(rawSettings.defaultQuestionPoints)))
+      : (existing.settings.defaultQuestionPoints ?? 10),
     showProgressBar: typeof rawSettings.showProgressBar === 'boolean' ? rawSettings.showProgressBar : existing.settings.showProgressBar,
     shuffleQuestions: typeof rawSettings.shuffleQuestions === 'boolean' ? rawSettings.shuffleQuestions : existing.settings.shuffleQuestions,
     confirmationMessage: typeof rawSettings.confirmationMessage === 'string'
@@ -99,11 +118,47 @@ function sanitizeIncomingDefinition(existing: FormDefinition, body: Record<strin
     const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim().slice(0, 64) : `sec_${sections.length + 1}`;
     if (sectionIds.has(id)) continue;
     sectionIds.add(id);
+    const rawRules = Array.isArray(obj.branchRules) ? obj.branchRules : [];
+    const branchRules: FormBranchRule[] = [];
+    for (const r of rawRules.slice(0, 30)) {
+      if (!r || typeof r !== 'object') continue;
+      const ro = r as Record<string, unknown>;
+      const ruleId = typeof ro.id === 'string' && ro.id.trim() ? ro.id.trim().slice(0, 64) : `rule_${branchRules.length + 1}`;
+      const match: 'all' | 'any' = ro.match === 'any' ? 'any' : 'all';
+      const goToSectionId = typeof ro.goToSectionId === 'string' && ro.goToSectionId.trim()
+        ? ro.goToSectionId.trim().slice(0, 64)
+        : '';
+      if (!goToSectionId) continue;
+      const rawConds = Array.isArray(ro.conditions) ? ro.conditions : [];
+      const conditions: FormBranchCondition[] = [];
+      for (const c of rawConds.slice(0, 12)) {
+        if (!c || typeof c !== 'object') continue;
+        const co = c as Record<string, unknown>;
+        const questionId = typeof co.questionId === 'string' ? co.questionId.trim().slice(0, 64) : '';
+        const operator = typeof co.operator === 'string' && VALID_BRANCH_OPS.has(co.operator)
+          ? (co.operator as FormBranchOperator)
+          : 'equals';
+        if (!questionId) continue;
+        conditions.push({
+          questionId,
+          operator,
+          value: typeof co.value === 'string' ? co.value.slice(0, 300) : undefined,
+          valueMax: typeof co.valueMax === 'string' ? co.valueMax.slice(0, 300) : undefined,
+          values: Array.isArray(co.values)
+            ? co.values.map((v) => String(v ?? '').slice(0, 300)).filter(Boolean).slice(0, 40)
+            : undefined,
+        });
+      }
+      if (conditions.length === 0) continue;
+      branchRules.push({ id: ruleId, match, conditions, goToSectionId });
+    }
+
     sections.push({
       id,
       title: typeof obj.title === 'string' ? obj.title.slice(0, 200) : '',
       description: typeof obj.description === 'string' ? obj.description.slice(0, 1000) : '',
       goToSectionId: typeof obj.goToSectionId === 'string' && obj.goToSectionId.trim() ? obj.goToSectionId.trim().slice(0, 64) : null,
+      branchRules: branchRules.length > 0 ? branchRules : undefined,
     });
   }
   if (sections.length === 0) return { ok: false, error: 'At least one valid section is required.' };
@@ -163,6 +218,8 @@ function sanitizeIncomingDefinition(existing: FormDefinition, body: Record<strin
         feedbackCorrect: typeof qz.feedbackCorrect === 'string' ? qz.feedbackCorrect.slice(0, 500) : undefined,
         feedbackIncorrect: typeof qz.feedbackIncorrect === 'string' ? qz.feedbackIncorrect.slice(0, 500) : undefined,
         feedbackUrl: safeUrl && safeUrl !== '#' ? safeUrl : undefined,
+        caseSensitive: typeof qz.caseSensitive === 'boolean' ? qz.caseSensitive : undefined,
+        partialCredit: typeof qz.partialCredit === 'boolean' ? qz.partialCredit : undefined,
       };
     }
 

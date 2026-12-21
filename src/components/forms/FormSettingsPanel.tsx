@@ -6,6 +6,7 @@ interface FormSettingsPanelProps {
   settings: FormSettings;
   primaryColor: string;
   onChange: (next: FormSettings) => void;
+  onApplyDefaultPoints?: (points: number) => void;
   onOpenPrefill: () => void;
 }
 
@@ -13,6 +14,7 @@ export function FormSettingsPanel({
   settings,
   primaryColor,
   onChange,
+  onApplyDefaultPoints,
   onOpenPrefill,
 }: FormSettingsPanelProps) {
   const update = <K extends keyof FormSettings>(key: K, value: FormSettings[K]) => {
@@ -101,6 +103,40 @@ export function FormSettingsPanel({
                     label="Show point values"
                     accent={primaryColor}
                   />
+                </div>
+                <div className="pt-2 border-t border-[#E8EAED] flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[13.5px] text-[#3C4043]">Default question point value</div>
+                    <div className="text-[12px] text-[#5F6368]">Points assigned automatically to new quiz questions.</div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={0}
+                      max={1000}
+                      data-testid="setting-default-points"
+                      value={settings.defaultQuestionPoints ?? 10}
+                      onChange={(e) =>
+                        update(
+                          'defaultQuestionPoints',
+                          Math.max(0, Math.min(1000, Math.round(Number(e.target.value) || 0))),
+                        )
+                      }
+                      aria-label="Default question point value"
+                      className="w-20 h-9 px-2.5 rounded-lg border border-[#DADCE0] bg-white text-[13.5px] text-right tabular-nums outline-none"
+                    />
+                    <span className="text-[12.5px] text-[#5F6368]">pts</span>
+                    {onApplyDefaultPoints && (
+                      <button
+                        type="button"
+                        onClick={() => onApplyDefaultPoints(settings.defaultQuestionPoints ?? 10)}
+                        className="px-3 h-9 rounded-full border border-[#DADCE0] text-[12px] font-medium hover:bg-[#F1F3F4] cursor-pointer"
+                        style={{ color: primaryColor }}
+                      >
+                        Apply to all
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>

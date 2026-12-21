@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Eye,
+  GitBranch,
   Palette,
   Plus,
   Redo2,
@@ -21,7 +22,7 @@ import type {
   FormSummary,
   FormTheme,
 } from '../lib/forms/types';
-import { SUBMIT_SENTINEL, makeFormId } from '../lib/forms/engine';
+import { SUBMIT_SENTINEL, detectBranchingIssues, makeFormId } from '../lib/forms/engine';
 import { apiFetch } from '../lib/auth';
 import { KindGlyph } from '../components/AppIcons';
 import { useSnackbar } from '../components/expressive/SnackbarProvider';
@@ -32,6 +33,7 @@ import { FormQuestionCard } from '../components/forms/FormQuestionCard';
 import { FormResponsesPanel } from '../components/forms/FormResponsesPanel';
 import { FormSettingsPanel } from '../components/forms/FormSettingsPanel';
 import { FormSendDialog } from '../components/forms/FormSendDialog';
+import { FormBranchFlowMap, SectionBranchRulesEditor } from '../components/forms/FormBranchingPanel';
 
 interface FormsEditorProps {
   docId: string;
@@ -52,6 +54,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   const [activeQuestionId, setActiveQuestionId] = useState<string | null>(null);
   const [themeOpen, setThemeOpen] = useState(false);
   const [sendOpen, setSendOpen] = useState(false);
+  const [showFlowMap, setShowFlowMap] = useState(false);
 
   // Responses state
   const [responses, setResponses] = useState<FormResponse[]>([]);
@@ -234,6 +237,14 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
       required: false,
       shuffleOptions: false,
       options: [{ id: makeFormId('opt'), label: 'Option 1' }],
+      ...(form.settings.isQuiz
+        ? {
+            quiz: {
+              points: form.settings.defaultQuestionPoints ?? 10,
+              correctAnswers: [],
+            },
+          }
+        : {}),
     };
     commitForm((prev) => {
       const insertAfter = prev.questions.findIndex((q) => q.id === activeQuestionId);
@@ -434,6 +445,10 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   const fontCls = formFontClass(form.theme.fontFamily);
   const responseCount = doc.responseCount ?? summary?.responseCount ?? 0;
   const totalPoints = form.questions.reduce((s, q) => s + Math.max(0, Number(q.quiz?.points ?? 0)), 0);
+  const gradedCount = form.questions.filter((q) => (q.quiz?.correctAnswers?.length ?? 0) > 0).length;
+  const manualCount = form.questions.filter((q) => (q.quiz?.points ?? 0) > 0 && (q.quiz?.correctAnswers?.length ?? 0) === 0).length;
+  const branchingIssues = detectBranchingIssues(form);
+  const hasAnyRules = form.sections.some((s) => (s.branchRules?.length ?? 0) > 0);
 
   return (
     <div className={`min-h-screen flex flex-col ${fontCls}`} style={{ backgroundColor: bgTint }}>
@@ -611,12 +626,23 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
                     className="w-full text-[14px] text-[#5F6368] border-b border-transparent focus:border-[#DADCE0] outline-none pb-1"
                   />
                   {form.settings.isQuiz && (
-                    <div className="pt-1 text-[12.5px] font-medium tabular-nums" style={{ color: primary }}>
-                      Quiz mode enabled · Total points: {totalPoints}
+                    <div className="pt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] font-medium tabular-nums" style={{ color: primary }}>
+                      <span>Quiz mode · Total points: {totalPoints}</span>
+                      <span className="text-[#5F6368] font-normal">
+                        ({gradedCount} auto-graded{manualCount > 0 ? `, ${manualCount} manual review` : ''})
+                      </span>
                     </div>
                   )}
                 </div>
               </div>
+
+              {showFlowMap && (
+                <FormBranchFlowMap
+                  form={form}
+                  issues={branchingIssues}
+                  primaryColor={primary}
+                />
+              )}
 
               {/* Sections & Question Cards */}
               {form.sections.map((section, sIdx) => {
@@ -697,6 +723,21 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
                               />
                             </div>
                           </div>
+                          <SectionBranchRulesEditor
+                            section={section}
+                            sectionIndex={sIdx}
+                            sections={form.sections}
+                            questions={form.questions}
+                            primaryColor={primary}
+                            onChange={(branchRules) =>
+                              commitForm((prev) => ({
+                                ...prev,
+                                sections: prev.sections.map((s) =>
+                                  s.id === section.id ? { ...s, branchRules } : s,
+                                ),
+                              }))
+                            }
+                          />
                         </div>
                       </div>
                     )}
@@ -759,6 +800,24 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
               >
                 <Rows3 className="w-5 h-5" />
               </button>
+              {(form.sections.length > 1 || hasAnyRules) && (
+                <button
+                  type="button"
+                  data-testid="toggle-flow-map-btn"
+                  onClick={() => setShowFlowMap((v) => !v)}
+                  title="Logic flow overview"
+                  aria-label="Toggle logic flow overview"
+                  className={`relative w-10 h-10 rounded-full flex items-center justify-center hover:bg-[#F1F3F4] cursor-pointer ${
+                    showFlowMap ? 'bg-[#F0EBF8]' : 'text-[#5F6368]'
+                  }`}
+                  style={showFlowMap ? { color: primary } : undefined}
+                >
+                  <GitBranch className="w-5 h-5" />
+                  {branchingIssues.length > 0 && (
+                    <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#D93025]" />
+                  )}
+                </button>
+              )}
             </div>
 
             {/* Mobile Docked Bottom Action Bar */}
@@ -813,6 +872,24 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
             onChange={(nextSettings: FormSettings) =>
               commitForm((prev) => ({ ...prev, settings: nextSettings }))
             }
+            onApplyDefaultPoints={(pts) => {
+              commitForm((prev) => ({
+                ...prev,
+                questions: prev.questions.map((q) => ({
+                  ...q,
+                  quiz: {
+                    points: pts,
+                    correctAnswers: q.quiz?.correctAnswers ?? [],
+                    feedbackCorrect: q.quiz?.feedbackCorrect,
+                    feedbackIncorrect: q.quiz?.feedbackIncorrect,
+                    feedbackUrl: q.quiz?.feedbackUrl,
+                    caseSensitive: q.quiz?.caseSensitive,
+                    partialCredit: q.quiz?.partialCredit,
+                  },
+                })),
+              }));
+              showSnackbar({ message: `Set ${pts} pts on all questions.`, tone: 'success' });
+            }}
             onOpenPrefill={() => onNavigate(`/forms/${encodeURIComponent(docId)}/view?prefill=1`)}
           />
         )}

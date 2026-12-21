@@ -1,6 +1,10 @@
 import { escapeCsvCell, sanitizeUrl } from '../security/sanitize.ts';
 import type {
   FormAnswerValue,
+  FormBranchCondition,
+  FormBranchOperator,
+  FormBranchRule,
+  FormBranchingIssue,
   FormDefinition,
   FormGradingResult,
   FormQuestion,
@@ -110,7 +114,15 @@ export function sanitizePublicForm(
     description: def.description,
     theme: { ...def.theme },
     settings: { ...def.settings },
-    sections: def.sections.map((s) => ({ ...s })),
+    sections: def.sections.map((s) => ({
+      ...s,
+      branchRules: s.branchRules
+        ? s.branchRules.map((r) => ({
+            ...r,
+            conditions: r.conditions.map((c) => ({ ...c, values: c.values ? [...c.values] : undefined })),
+          }))
+        : undefined,
+    })),
     questions,
     alreadySubmitted,
   };
@@ -342,6 +354,126 @@ export function validateFormAnswer(
   return { ok: true, value };
 }
 
+export const BRANCH_OPERATOR_OPTIONS: { value: FormBranchOperator; label: string }[] = [
+  { value: 'equals', label: 'equals' },
+  { value: 'not_equals', label: 'does not equal' },
+  { value: 'contains', label: 'contains' },
+  { value: 'not_contains', label: 'does not contain' },
+  { value: 'includes_any', label: 'includes any of' },
+  { value: 'includes_all', label: 'includes all of' },
+  { value: 'greater_than', label: 'is greater than' },
+  { value: 'less_than', label: 'is less than' },
+  { value: 'between', label: 'is between' },
+  { value: 'is_answered', label: 'is answered' },
+  { value: 'is_empty', label: 'is empty' },
+];
+
+export function getBranchOperatorsForType(type: FormQuestionType): { value: FormBranchOperator; label: string }[] {
+  if (type === 'multiple_choice' || type === 'dropdown') {
+    return BRANCH_OPERATOR_OPTIONS.filter((o) =>
+      ['equals', 'not_equals', 'includes_any', 'is_answered', 'is_empty'].includes(o.value),
+    );
+  }
+  if (type === 'checkboxes') {
+    return BRANCH_OPERATOR_OPTIONS.filter((o) =>
+      ['includes_any', 'includes_all', 'contains', 'not_contains', 'is_answered', 'is_empty'].includes(o.value),
+    );
+  }
+  if (type === 'linear_scale') {
+    return BRANCH_OPERATOR_OPTIONS.filter((o) =>
+      ['equals', 'not_equals', 'greater_than', 'less_than', 'between', 'is_answered', 'is_empty'].includes(o.value),
+    );
+  }
+  if (type === 'date' || type === 'time') {
+    return BRANCH_OPERATOR_OPTIONS.filter((o) =>
+      ['equals', 'not_equals', 'greater_than', 'less_than', 'between', 'is_answered', 'is_empty'].includes(o.value),
+    );
+  }
+  if (type === 'mc_grid' || type === 'checkbox_grid') {
+    return BRANCH_OPERATOR_OPTIONS.filter((o) =>
+      ['contains', 'not_contains', 'is_answered', 'is_empty'].includes(o.value),
+    );
+  }
+  // short_text / paragraph
+  return BRANCH_OPERATOR_OPTIONS.filter((o) =>
+    ['equals', 'not_equals', 'contains', 'not_contains', 'greater_than', 'less_than', 'between', 'is_answered', 'is_empty'].includes(o.value),
+  );
+}
+
+export function evaluateBranchCondition(
+  cond: FormBranchCondition,
+  answer: FormAnswerValue | undefined,
+): boolean {
+  const empty = answer === undefined || isEmptyAnswer(answer);
+  if (cond.operator === 'is_answered') return !empty;
+  if (cond.operator === 'is_empty') return empty;
+  if (empty) return cond.operator === 'not_equals' || cond.operator === 'not_contains';
+
+  const targetVal = (cond.value ?? '').trim();
+  const targetMax = (cond.valueMax ?? '').trim();
+  const targetList = (cond.values && cond.values.length > 0 ? cond.values : targetVal ? [targetVal] : [])
+    .map((v) => v.trim().toLowerCase())
+    .filter(Boolean);
+  const answerText = formatAnswerValue(answer).trim();
+  const answerLower = answerText.toLowerCase();
+  const targetLower = targetVal.toLowerCase();
+
+  if (cond.operator === 'equals') {
+    if (Array.isArray(answer)) return answer.length === 1 && answer[0].trim().toLowerCase() === targetLower;
+    return answerLower === targetLower;
+  }
+  if (cond.operator === 'not_equals') {
+    if (Array.isArray(answer)) return !(answer.length === 1 && answer[0].trim().toLowerCase() === targetLower);
+    return answerLower !== targetLower;
+  }
+  if (cond.operator === 'contains') {
+    return Boolean(targetLower) && answerLower.includes(targetLower);
+  }
+  if (cond.operator === 'not_contains') {
+    return !targetLower || !answerLower.includes(targetLower);
+  }
+  if (cond.operator === 'includes_any') {
+    if (targetList.length === 0) return false;
+    const items = Array.isArray(answer)
+      ? answer.map((x) => x.trim().toLowerCase())
+      : [answerLower];
+    return targetList.some((t) => items.includes(t));
+  }
+  if (cond.operator === 'includes_all') {
+    if (targetList.length === 0) return false;
+    const items = Array.isArray(answer)
+      ? answer.map((x) => x.trim().toLowerCase())
+      : [answerLower];
+    return targetList.every((t) => items.includes(t));
+  }
+  if (cond.operator === 'greater_than' || cond.operator === 'less_than' || cond.operator === 'between') {
+    const aNum = Number(answerText);
+    const tNum = Number(targetVal);
+    if (Number.isFinite(aNum) && targetVal !== '' && Number.isFinite(tNum)) {
+      if (cond.operator === 'greater_than') return aNum > tNum;
+      if (cond.operator === 'less_than') return aNum < tNum;
+      const mNum = Number(targetMax);
+      return targetMax !== '' && Number.isFinite(mNum) ? aNum >= Math.min(tNum, mNum) && aNum <= Math.max(tNum, mNum) : aNum >= tNum;
+    }
+    // Lexicographical comparison for YYYY-MM-DD dates and HH:MM times
+    if (cond.operator === 'greater_than') return Boolean(targetVal) && answerText > targetVal;
+    if (cond.operator === 'less_than') return Boolean(targetVal) && answerText < targetVal;
+    return Boolean(targetVal && targetMax) && answerText >= targetVal && answerText <= targetMax;
+  }
+  return false;
+}
+
+export function evaluateBranchRule(
+  rule: FormBranchRule,
+  answers: Record<string, FormAnswerValue>,
+): boolean {
+  if (!rule.conditions || rule.conditions.length === 0) return false;
+  if (rule.match === 'any') {
+    return rule.conditions.some((c) => evaluateBranchCondition(c, answers[c.questionId]));
+  }
+  return rule.conditions.every((c) => evaluateBranchCondition(c, answers[c.questionId]));
+}
+
 export function resolveNextSectionId(
   def: Pick<FormDefinition, 'sections' | 'questions'>,
   currentSectionId: string,
@@ -352,7 +484,17 @@ export function resolveNextSectionId(
   const currentSection = def.sections[sectionIdx];
   const validIds = new Set(def.sections.map((s) => s.id));
 
-  // Option-level branching: last matching choice question in this section wins
+  // 1. Advanced conditional branching rules (evaluated in priority order; first match wins)
+  const rules = currentSection.branchRules ?? [];
+  for (const rule of rules) {
+    if (!evaluateBranchRule(rule, answers)) continue;
+    if (rule.goToSectionId === SUBMIT_SENTINEL) return SUBMIT_SENTINEL;
+    if (rule.goToSectionId && validIds.has(rule.goToSectionId) && rule.goToSectionId !== currentSectionId) {
+      return rule.goToSectionId;
+    }
+  }
+
+  // 2. Option-level branching: last matching choice question in this section wins
   const sectionQuestions = def.questions.filter((q) => q.sectionId === currentSectionId);
   for (let i = sectionQuestions.length - 1; i >= 0; i--) {
     const q = sectionQuestions[i];
@@ -365,6 +507,7 @@ export function resolveNextSectionId(
     if (target && validIds.has(target) && target !== currentSectionId) return target;
   }
 
+  // 3. Default section destination
   if (currentSection.goToSectionId === SUBMIT_SENTINEL) return SUBMIT_SENTINEL;
   if (currentSection.goToSectionId && validIds.has(currentSection.goToSectionId) && currentSection.goToSectionId !== currentSectionId) {
     return currentSection.goToSectionId;
@@ -372,6 +515,119 @@ export function resolveNextSectionId(
 
   const nextSection = def.sections[sectionIdx + 1];
   return nextSection ? nextSection.id : SUBMIT_SENTINEL;
+}
+
+export function detectBranchingIssues(
+  def: Pick<FormDefinition, 'sections' | 'questions'>,
+): FormBranchingIssue[] {
+  const issues: FormBranchingIssue[] = [];
+  if (def.sections.length === 0) return issues;
+
+  const validSectionIds = new Set(def.sections.map((s) => s.id));
+  const validQuestionIds = new Set(def.questions.map((q) => q.id));
+  const adj = new Map<string, Set<string>>();
+
+  for (let i = 0; i < def.sections.length; i++) {
+    const sec = def.sections[i];
+    const edges = new Set<string>();
+    const addTarget = (target: string | null | undefined, label: string) => {
+      if (!target || target === SUBMIT_SENTINEL) return;
+      if (!validSectionIds.has(target)) {
+        issues.push({
+          kind: 'invalid_target',
+          sectionId: sec.id,
+          message: `${label} points to a missing section.`,
+        });
+        return;
+      }
+      if (target !== sec.id) edges.add(target);
+    };
+
+    let alwaysSubmits = false;
+    for (const rule of sec.branchRules ?? []) {
+      for (const c of rule.conditions) {
+        if (!validQuestionIds.has(c.questionId)) {
+          issues.push({
+            kind: 'missing_question',
+            sectionId: sec.id,
+            message: `A rule in "${sec.title || `Section ${i + 1}`}" references a deleted question.`,
+          });
+        }
+      }
+      addTarget(rule.goToSectionId, `A rule in "${sec.title || `Section ${i + 1}`}"`);
+    }
+
+    const secQuestions = def.questions.filter((q) => q.sectionId === sec.id);
+    for (const q of secQuestions) {
+      if (q.type !== 'multiple_choice' && q.type !== 'dropdown') continue;
+      for (const opt of q.options ?? []) {
+        addTarget(opt.goToSectionId, `Option "${opt.label}" in "${q.title || 'Untitled'}"`);
+      }
+    }
+
+    if (sec.goToSectionId) {
+      if (sec.goToSectionId === SUBMIT_SENTINEL) alwaysSubmits = true;
+      else addTarget(sec.goToSectionId, `After "${sec.title || `Section ${i + 1}`}"`);
+    }
+    if (!alwaysSubmits && !sec.goToSectionId && def.sections[i + 1]) {
+      edges.add(def.sections[i + 1].id);
+    }
+
+    adj.set(sec.id, edges);
+  }
+
+  // BFS reachability from first section
+  const reachable = new Set<string>([def.sections[0].id]);
+  const queue = [def.sections[0].id];
+  while (queue.length > 0) {
+    const curr = queue.shift()!;
+    for (const next of adj.get(curr) ?? []) {
+      if (!reachable.has(next)) {
+        reachable.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  def.sections.forEach((sec, idx) => {
+    if (!reachable.has(sec.id)) {
+      issues.push({
+        kind: 'unreachable',
+        sectionId: sec.id,
+        message: `"${sec.title || `Section ${idx + 1}`}" cannot be reached from Section 1.`,
+      });
+    }
+  });
+
+  // DFS cycle detection
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const reportedCycles = new Set<string>();
+  const dfs = (id: string) => {
+    visiting.add(id);
+    for (const next of adj.get(id) ?? []) {
+      if (visiting.has(next)) {
+        if (!reportedCycles.has(next)) {
+          reportedCycles.add(next);
+          const targetIdx = def.sections.findIndex((s) => s.id === next);
+          const targetTitle = def.sections[targetIdx]?.title || `Section ${targetIdx + 1}`;
+          issues.push({
+            kind: 'cycle',
+            sectionId: next,
+            message: `Potential loop detected returning to "${targetTitle}".`,
+          });
+        }
+      } else if (!visited.has(next)) {
+        dfs(next);
+      }
+    }
+    visiting.delete(id);
+    visited.add(id);
+  };
+  for (const sec of def.sections) {
+    if (!visited.has(sec.id)) dfs(sec.id);
+  }
+
+  return issues;
 }
 
 export function getReachableSectionIds(
@@ -429,16 +685,24 @@ export function gradeFormSubmission(
   answers: Record<string, FormAnswerValue>,
 ): FormGradingResult {
   const items: Record<string, FormQuestionGrade> = {};
+  const reachable = new Set(getReachableSectionIds(def, answers));
   let totalEarned = 0;
   let totalPossible = 0;
 
   for (const q of def.questions) {
+    // Only grade questions in sections the respondent actually traversed
+    if (reachable.size > 0 && !reachable.has(q.sectionId)) continue;
+
     const maxPoints = Math.max(0, Number(q.quiz?.points ?? 0));
     const key = (q.quiz?.correctAnswers ?? []).map((a) => a.trim()).filter(Boolean);
     const ans = answers[q.id];
+    const allowPartial = Boolean(q.quiz?.partialCredit);
+    const caseSensitive = Boolean(q.quiz?.caseSensitive);
     totalPossible += maxPoints;
 
     let isCorrect: boolean | null = null;
+    let earnedPoints = 0;
+
     if (q.type === 'paragraph' && key.length === 0) {
       isCorrect = null;
     } else if (maxPoints === 0 && key.length === 0) {
@@ -446,17 +710,33 @@ export function gradeFormSubmission(
     } else if (q.type === 'multiple_choice' || q.type === 'dropdown' || q.type === 'linear_scale') {
       if (key.length > 0) {
         isCorrect = typeof ans === 'string' && key.includes(ans.trim());
+        earnedPoints = isCorrect ? maxPoints : 0;
       }
     } else if (q.type === 'checkboxes') {
       if (key.length > 0) {
-        const picked = Array.isArray(ans) ? [...ans].map((x) => x.trim()).sort() : [];
-        const expected = [...key].sort();
-        isCorrect = picked.length === expected.length && picked.every((v, i) => v === expected[i]);
+        const picked = Array.isArray(ans) ? Array.from(new Set(ans.map((x) => x.trim()).filter(Boolean))).sort() : [];
+        const expected = Array.from(new Set(key)).sort();
+        const exact = picked.length === expected.length && picked.every((v, i) => v === expected[i]);
+        if (exact) {
+          isCorrect = true;
+          earnedPoints = maxPoints;
+        } else if (allowPartial && expected.length > 0) {
+          const expectedSet = new Set(expected);
+          const hits = picked.filter((v) => expectedSet.has(v)).length;
+          const wrong = picked.filter((v) => !expectedSet.has(v)).length;
+          const ratio = Math.max(0, (hits - wrong) / expected.length);
+          earnedPoints = Math.round(ratio * maxPoints * 100) / 100;
+          isCorrect = earnedPoints >= maxPoints;
+        } else {
+          isCorrect = false;
+          earnedPoints = 0;
+        }
       }
     } else if (q.type === 'short_text' || q.type === 'date' || q.type === 'time') {
       if (key.length > 0) {
-        const norm = typeof ans === 'string' ? ans.trim().toLowerCase() : '';
-        isCorrect = Boolean(norm) && key.some((k) => k.toLowerCase() === norm);
+        const raw = typeof ans === 'string' ? ans.trim() : '';
+        isCorrect = Boolean(raw) && key.some((k) => (caseSensitive ? k === raw : k.toLowerCase() === raw.toLowerCase()));
+        earnedPoints = isCorrect ? maxPoints : 0;
       }
     } else if (q.type === 'mc_grid' || q.type === 'checkbox_grid') {
       if (key.length > 0) {
@@ -468,14 +748,27 @@ export function gradeFormSubmission(
             else if (v) actualPairs.push(`${r}::${v}`);
           }
         }
-        const aSorted = actualPairs.sort();
-        const kSorted = [...key].sort();
-        isCorrect = aSorted.length === kSorted.length && aSorted.every((v, i) => v === kSorted[i]);
+        const aSorted = Array.from(new Set(actualPairs)).sort();
+        const kSorted = Array.from(new Set(key)).sort();
+        const exact = aSorted.length === kSorted.length && aSorted.every((v, i) => v === kSorted[i]);
+        if (exact) {
+          isCorrect = true;
+          earnedPoints = maxPoints;
+        } else if (allowPartial && kSorted.length > 0) {
+          const expectedSet = new Set(kSorted);
+          const hits = aSorted.filter((v) => expectedSet.has(v)).length;
+          const wrong = aSorted.filter((v) => !expectedSet.has(v)).length;
+          const ratio = Math.max(0, (hits - wrong) / kSorted.length);
+          earnedPoints = Math.round(ratio * maxPoints * 100) / 100;
+          isCorrect = earnedPoints >= maxPoints;
+        } else {
+          isCorrect = false;
+          earnedPoints = 0;
+        }
       }
     }
 
-    const earnedPoints = isCorrect === true ? maxPoints : 0;
-    totalEarned += earnedPoints;
+    totalEarned = Math.round((totalEarned + earnedPoints) * 100) / 100;
 
     const rawFeedback =
       isCorrect === true
@@ -501,6 +794,7 @@ export function gradeFormSubmission(
     totalEarned,
     totalPossible,
     released: def.settings.releaseMode === 'immediate',
+    showPointValues: def.settings.showPointValues,
     items,
   };
 }
@@ -511,13 +805,15 @@ export function stripPrivateGradingForRespondent(
 ): FormGradingResult | null {
   if (!def.settings.isQuiz || !grading.released) return null;
   const items: Record<string, FormQuestionGrade> = {};
+  const showPoints = def.settings.showPointValues;
+  const showCorrect = def.settings.showCorrectAnswers;
+  const showMissed = def.settings.showMissedQuestions;
+
   for (const [qid, item] of Object.entries(grading.items)) {
-    const showCorrect = def.settings.showCorrectAnswers;
-    const showMissed = def.settings.showMissedQuestions;
     items[qid] = {
       questionId: qid,
-      earnedPoints: def.settings.showPointValues ? item.earnedPoints : 0,
-      maxPoints: def.settings.showPointValues ? item.maxPoints : 0,
+      earnedPoints: showPoints ? item.earnedPoints : 0,
+      maxPoints: showPoints ? item.maxPoints : 0,
       isCorrect: showMissed ? item.isCorrect : null,
       feedback: item.feedback,
       feedbackUrl: item.feedbackUrl,
@@ -525,9 +821,10 @@ export function stripPrivateGradingForRespondent(
     };
   }
   return {
-    totalEarned: grading.totalEarned,
-    totalPossible: grading.totalPossible,
+    totalEarned: showPoints ? grading.totalEarned : 0,
+    totalPossible: showPoints ? grading.totalPossible : 0,
     released: true,
+    showPointValues: showPoints,
     items,
   };
 }
