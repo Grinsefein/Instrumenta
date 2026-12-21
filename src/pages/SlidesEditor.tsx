@@ -1457,6 +1457,9 @@ function SlidesEditorInner({
                     value={activeSlide.background ?? theme.background}
                     defaultHex={theme.background}
                     accent="#C2591A"
+                    contrastAgainst={theme.text}
+                    previewText="Aa"
+                    previewMode="background"
                     onChange={(hex) => updateSlideAt(activeSlideIdx, (s) => ({ ...s, background: hex }))}
                   />
                 </div>
@@ -1577,16 +1580,102 @@ function SlidesEditorInner({
                       <div className="space-y-1">
                         <span className="block text-[#444746]">Fill color</span>
                         <ExpressiveColorPicker
+                          testId="slides-shape-fill"
                           variant="pill"
-                          label="Fill color"
+                          label="Shape fill color"
                           ariaLabel="Fill color"
                           disabled={!canEdit}
-                          value={selectedEl.style.fill ?? '#E2E8F0'}
+                          value={
+                            selectedEl.style.fill && selectedEl.style.fill !== 'transparent'
+                              ? selectedEl.style.fill
+                              : '#E2E8F0'
+                          }
                           defaultHex="#E2E8F0"
                           accent="#C2591A"
+                          contrastAgainst={selectedEl.style.stroke ?? activeSlide.background ?? theme.background}
+                          previewText="Aa"
+                          previewMode="background"
+                          isEmpty={selectedEl.style.fill === 'transparent'}
                           onChange={(hex) => updateElementStyle(selectedEl.id, { fill: hex })}
+                          onClear={() => updateElementStyle(selectedEl.id, { fill: 'transparent' })}
+                          clearLabel="Transparent"
                         />
                       </div>
+                      <div className="space-y-1">
+                        <span className="block text-[#444746]">Border color</span>
+                        <ExpressiveColorPicker
+                          testId="slides-shape-stroke"
+                          variant="pill"
+                          label="Shape border color"
+                          ariaLabel="Border color"
+                          disabled={!canEdit}
+                          value={selectedEl.style.stroke ?? theme.accent}
+                          defaultHex={theme.accent}
+                          accent="#C2591A"
+                          contrastAgainst={
+                            selectedEl.style.fill && selectedEl.style.fill !== 'transparent'
+                              ? selectedEl.style.fill
+                              : activeSlide.background ?? theme.background
+                          }
+                          previewText="Aa"
+                          isEmpty={!selectedEl.style.stroke || (selectedEl.style.strokeWidth ?? 0) === 0}
+                          onChange={(hex) =>
+                            updateElementStyle(selectedEl.id, {
+                              stroke: hex,
+                              strokeWidth: Math.max(2, selectedEl.style.strokeWidth ?? 2),
+                            })
+                          }
+                          onClear={() => updateElementStyle(selectedEl.id, { stroke: undefined, strokeWidth: 0 })}
+                          clearLabel="No border"
+                        />
+                      </div>
+                      {selectedEl.style.stroke && (selectedEl.style.strokeWidth ?? 0) > 0 && (
+                        <ExpressiveSlider
+                          label="Border width"
+                          min={1}
+                          max={12}
+                          step={1}
+                          disabled={!canEdit}
+                          value={selectedEl.style.strokeWidth ?? 2}
+                          formatValue={(v) => `${v}px`}
+                          accent="#C2591A"
+                          trackBg="#EFE4D7"
+                          onChange={(v) => updateElementStyle(selectedEl.id, { strokeWidth: v })}
+                        />
+                      )}
+                    </>
+                  )}
+
+                  {selectedEl.type === 'line' && (
+                    <>
+                      <div className="space-y-1">
+                        <span className="block text-[#444746]">Line color</span>
+                        <ExpressiveColorPicker
+                          testId="slides-line-color"
+                          variant="pill"
+                          label="Line color"
+                          ariaLabel="Line color"
+                          disabled={!canEdit}
+                          value={selectedEl.style.stroke ?? '#1A73E8'}
+                          defaultHex="#1A73E8"
+                          accent="#C2591A"
+                          contrastAgainst={activeSlide.background ?? theme.background}
+                          previewText="—"
+                          onChange={(hex) => updateElementStyle(selectedEl.id, { stroke: hex })}
+                        />
+                      </div>
+                      <ExpressiveSlider
+                        label="Line weight"
+                        min={1}
+                        max={12}
+                        step={1}
+                        disabled={!canEdit}
+                        value={selectedEl.style.strokeWidth ?? 2}
+                        formatValue={(v) => `${v}px`}
+                        accent="#C2591A"
+                        trackBg="#EFE4D7"
+                        onChange={(v) => updateElementStyle(selectedEl.id, { strokeWidth: v })}
+                      />
                     </>
                   )}
 
@@ -1627,6 +1716,7 @@ function SlidesEditorInner({
                         <div>
                           <span className="block text-[#444746] mb-1">Color</span>
                           <ExpressiveColorPicker
+                            testId="slides-text-color"
                             variant="pill"
                             label="Text color"
                             ariaLabel="Text color"
@@ -1634,6 +1724,8 @@ function SlidesEditorInner({
                             value={selectedEl.style.color ?? '#0F172A'}
                             defaultHex="#0F172A"
                             accent="#C2591A"
+                            contrastAgainst={activeSlide.background ?? theme.background}
+                            previewText="Aa"
                             onChange={(hex) => updateElementStyle(selectedEl.id, { color: hex })}
                           />
                         </div>

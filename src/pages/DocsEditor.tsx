@@ -195,6 +195,7 @@ function DocsEditorInner({
   const [wordCountOpen, setWordCountOpen] = useState(false);
   const [draftAnchor, setDraftAnchor] = useState('');
   const [textColor, setTextColor] = useState('#1E293B');
+  const [highlightColor, setHighlightColor] = useState('#FEF08A');
   const [fontFamily, setFontFamily] = useState('DM Sans');
   const [headings, setHeadings] = useState<{ level: number; text: string; pos: number }[]>([]);
   const [stats, setStats] = useState({ words: 0, chars: 0 });
@@ -648,7 +649,26 @@ function DocsEditorInner({
       {toolbarBtn(editor.isActive('underline'), 'Underline', () => editor.chain().focus().toggleUnderline().run(), <UnderlineIcon className="w-4 h-4" />)}
       {toolbarBtn(editor.isActive('strike'), 'Strikethrough', () => editor.chain().focus().toggleStrike().run(), <Strikethrough className="w-4 h-4" />)}
       {toolbarBtn(editor.isActive('code'), 'Inline code', () => editor.chain().focus().toggleCode().run(), <Code className="w-4 h-4" />)}
-      {toolbarBtn(editor.isActive('highlight'), 'Highlight', () => editor.chain().focus().toggleHighlight({ color: '#FEF08A' }).run(), <Highlighter className="w-4 h-4" />)}
+      <ExpressiveColorPicker
+        testId="docs-highlight-color"
+        ariaLabel="Highlight color"
+        label="Highlight color"
+        disabled={!canEdit}
+        value={highlightColor}
+        defaultHex="#FEF08A"
+        accent="#0B57D0"
+        contrastAgainst="#1E293B"
+        previewText="Aa"
+        previewMode="background"
+        isEmpty={!editor.isActive('highlight')}
+        triggerIcon={<Highlighter className="w-3.5 h-3.5 text-[#1F1F1F]" />}
+        onChange={(hex) => {
+          setHighlightColor(hex);
+          editor.chain().focus().setHighlight({ color: hex }).run();
+        }}
+        onClear={() => editor.chain().focus().unsetHighlight().run()}
+        clearLabel="No highlight"
+      />
       {toolbarBtn(editor.isActive('subscript'), 'Subscript', () => editor.chain().focus().toggleSubscript().run(), <SubIcon className="w-4 h-4" />)}
       {toolbarBtn(editor.isActive('superscript'), 'Superscript', () => editor.chain().focus().toggleSuperscript().run(), <SupIcon className="w-4 h-4" />)}
 
@@ -660,6 +680,8 @@ function DocsEditorInner({
         value={textColor}
         defaultHex="#1E293B"
         accent="#0B57D0"
+        contrastAgainst={editor.isActive('highlight') ? highlightColor : '#FFFFFF'}
+        previewText="Aa"
         onChange={(hex) => {
           setTextColor(hex);
           editor.chain().focus().setColor(hex).run();
@@ -890,8 +912,9 @@ function DocsEditorInner({
           </button>
           <button
             type="button"
-            onClick={() => editor.chain().focus().toggleHighlight({ color: '#FEF08A' }).run()}
-            className={`p-1.5 rounded-full ${editor.isActive('highlight') ? 'bg-[#FEF08A] text-[#1F1F1F]' : 'text-[#444746] hover:bg-[#EDF2FA]'}`}
+            onClick={() => editor.chain().focus().toggleHighlight({ color: highlightColor }).run()}
+            className={`p-1.5 rounded-full ${editor.isActive('highlight') ? 'text-[#1F1F1F]' : 'text-[#444746] hover:bg-[#EDF2FA]'}`}
+            style={editor.isActive('highlight') ? { backgroundColor: highlightColor } : undefined}
             aria-label={t('docsHighlight')}
           >
             <Highlighter className="w-3.5 h-3.5" />

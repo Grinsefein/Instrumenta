@@ -1354,6 +1354,8 @@ function SheetsEditorInner({
         value={activeCellStyle.color ?? '#0F172A'}
         defaultHex="#0F172A"
         accent="#137333"
+        contrastAgainst={activeCellStyle.bg ?? '#FFFFFF'}
+        previewText="123"
         onChange={(hex) => applyStyleToSelection({ color: hex })}
       />
       <ExpressiveColorPicker
@@ -1364,8 +1366,14 @@ function SheetsEditorInner({
         value={activeCellStyle.bg ?? '#FFFFFF'}
         defaultHex="#FFFFFF"
         accent="#137333"
+        contrastAgainst={activeCellStyle.color ?? '#0F172A'}
+        previewText="Aa"
+        previewMode="background"
+        isEmpty={!activeCellStyle.bg}
         triggerIcon={<Palette className="w-3.5 h-3.5 text-[#1F1F1F]" />}
         onChange={(hex) => applyStyleToSelection({ bg: hex })}
+        onClear={() => applyStyleToSelection({ bg: undefined })}
+        clearLabel="No fill"
       />
 
       <div className="w-px h-5 bg-[#C5D1C8] mx-1 shrink-0" />
