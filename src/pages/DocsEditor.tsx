@@ -60,6 +60,7 @@ import { DocsRuler, type DocsRulerState } from '../components/DocsRuler';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
 import { useI18n } from '../lib/i18n';
+import { apiFetch } from '../lib/auth';
 import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
 import { ExpressiveColorPicker } from '../components/expressive/ExpressiveColorPicker';
 import { LinkInputDialog } from '../components/expressive/ExpressiveDialog';
@@ -72,22 +73,56 @@ import {
 } from '../components/docs/DocChartExtension';
 import { DocChartModal } from '../components/docs/DocChartModal';
 import { DocOutlineSidebar, type OutlineHeading } from '../components/docs/DocOutlineSidebar';
-import { PageBreakExtension } from '../components/docs/PageBreakExtension';
-import { computeDocStats, WORDS_PER_MINUTE, type DocStats } from '../lib/docs/docStats';
 import {
-  computePagination,
+  DocsMenuDialogs,
+  type DocsDialogKind,
+  type DocsLayoutSettings,
+} from '../components/docs/DocsMenuDialogs';
+import { PageBreakExtension } from '../components/docs/PageBreakExtension';
+import { PageLineSpacerExtension } from '../components/docs/PageLineSpacerExtension';
+import { computeDocStats, WORDS_PER_MINUTE, type DocStats } from '../lib/docs/docStats';
+import { applyDomPagination, clearDomPagination } from '../lib/docs/applyDomPagination';
+import { buildDocsMenus } from '../lib/docs/buildDocsMenus';
+import {
+  MARGIN_PRESETS,
+  type DocColumns,
+  type DocLineSpacing,
+  type DocMarginPreset,
+  type DocOrientation,
+  type DocPageNumberPos,
+} from '../lib/docs/docMenuHelpers';
+import {
   getPageNumberForOffset,
   PAGE_FORMATS,
   PAGE_GAP_PX,
-  PAGE_MARGIN_BOTTOM_PX,
-  PAGE_MARGIN_TOP_PX,
-  type PageBlockMeasure,
   type PageSizeKey,
 } from '../lib/docs/pagination';
-import { exportDocDocx, exportDocHtml, exportDocMarkdown, importDocFile } from '../lib/export/exporters';
+import { importDocFile } from '../lib/export/exporters';
 import { sanitizeUrl } from '../lib/security/sanitize';
 import type { WorkspaceSession } from '../lib/crdt/workspaceDoc';
 import type { DocMeta, DocRole, SyncStatus, UserProfile } from '../lib/types';
+
+const DOCS_PREFS_STORAGE_KEY = 'workdesk_docs_prefs_v1';
+
+interface StoredDocsPrefs {
+  columns?: DocColumns;
+  lineSpacing?: DocLineSpacing;
+  showNonPrinting?: boolean;
+  showLineNumbers?: boolean;
+  spellcheckEnabled?: boolean;
+  zenMode?: boolean;
+  showStatusBar?: boolean;
+}
+
+function readStoredDocsPrefs(): StoredDocsPrefs {
+  try {
+    const raw = localStorage.getItem(DOCS_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as StoredDocsPrefs;
+  } catch {
+    return {};
+  }
+}
 
 interface DocsEditorProps {
   docId: string;
@@ -204,12 +239,28 @@ function DocsEditorInner({
   const { showSnackbar } = useSnackbar();
   const [rightPanel, setRightPanel] = useState<'none' | 'comments' | 'history'>('none');
   const [companionTool, setCompanionTool] = useState<CompanionTool | null>(null);
+  const [storedPrefs] = useState<StoredDocsPrefs>(() => readStoredDocsPrefs());
   const [showOutline, setShowOutline] = useState(() =>
     typeof window === 'undefined' ? true : window.innerWidth >= 1024
   );
   const [showRuler, setShowRuler] = useState(true);
   const [pagedMode, setPagedMode] = useState(true);
   const [pageSize, setPageSize] = useState<PageSizeKey>('letter');
+  const [orientation, setOrientation] = useState<DocOrientation>('portrait');
+  const [marginPreset, setMarginPreset] = useState<DocMarginPreset>('normal');
+  const [pageNumberPos, setPageNumberPos] = useState<DocPageNumberPos>('bottom-right');
+  const [headerText, setHeaderText] = useState('');
+  const [footerText, setFooterText] = useState('');
+  const [watermarkText, setWatermarkText] = useState('');
+  const [docLanguage, setDocLanguage] = useState('en');
+  const [columns, setColumns] = useState<DocColumns>(storedPrefs.columns ?? 1);
+  const [lineSpacing, setLineSpacing] = useState<DocLineSpacing>(storedPrefs.lineSpacing ?? '1.5');
+  const [showNonPrinting, setShowNonPrinting] = useState(Boolean(storedPrefs.showNonPrinting));
+  const [showLineNumbers, setShowLineNumbers] = useState(Boolean(storedPrefs.showLineNumbers));
+  const [spellcheckEnabled, setSpellcheckEnabled] = useState(storedPrefs.spellcheckEnabled !== false);
+  const [zenMode, setZenMode] = useState(Boolean(storedPrefs.zenMode));
+  const [showStatusBar, setShowStatusBar] = useState(storedPrefs.showStatusBar !== false);
+  const [activeDialog, setActiveDialog] = useState<DocsDialogKind>(null);
   const [pageCount, setPageCount] = useState(1);
   const [currentPage, setCurrentPage] = useState(1);
   const [suggestionMode, setSuggestionMode] = useState(false);
@@ -261,7 +312,14 @@ function DocsEditorInner({
   const seededRef = useRef(false);
 
   const canEdit = role === 'owner' || role === 'editor';
-  const pageFormat = PAGE_FORMATS[pageSize];
+  const baseFormat = PAGE_FORMATS[pageSize];
+  const pageFormat =
+    orientation === 'landscape'
+      ? { ...baseFormat, widthPx: baseFormat.heightPx, heightPx: baseFormat.widthPx }
+      : baseFormat;
+  const marginDef = MARGIN_PRESETS[marginPreset];
+  const pageMarginTopPx = marginDef.topPx;
+  const pageMarginBottomPx = marginDef.bottomPx;
   const pageWidthPx = pagedMode ? pageFormat.widthPx : 900;
   const pageHeightPx = pageFormat.heightPx;
   const totalPaperHeightPx = pageCount * pageHeightPx + Math.max(0, pageCount - 1) * PAGE_GAP_PX;
@@ -278,7 +336,7 @@ function DocsEditorInner({
     });
   };
 
-  // Sync ruler margins, tab stops & page size via Yjs meta map
+  // Sync ruler margins, tab stops & page setup metadata via Yjs meta map
   useEffect(() => {
     const metaMap = session.doc.getMap<unknown>('meta');
     const readMeta = () => {
@@ -286,22 +344,139 @@ function DocsEditorInner({
       const right = typeof metaMap.get('rightIndentPx') === 'number' ? (metaMap.get('rightIndentPx') as number) : 64;
       const first = typeof metaMap.get('firstLineIndentPx') === 'number' ? (metaMap.get('firstLineIndentPx') as number) : 0;
       const tabs = Array.isArray(metaMap.get('tabStopsPx')) ? (metaMap.get('tabStopsPx') as number[]) : [];
-      const size = metaMap.get('pageSize');
       setRulerState({ leftIndentPx: left, rightIndentPx: right, firstLineIndentPx: first, tabStopsPx: tabs });
-      if (size === 'letter' || size === 'a4') {
-        setPageSize(size);
+
+      const size = metaMap.get('pageSize');
+      if (size === 'letter' || size === 'a4') setPageSize(size);
+      const orient = metaMap.get('orientation');
+      if (orient === 'portrait' || orient === 'landscape') setOrientation(orient);
+      const margin = metaMap.get('marginPreset');
+      if (margin === 'normal' || margin === 'narrow' || margin === 'wide') setMarginPreset(margin);
+      const pPos = metaMap.get('pageNumberPos');
+      if (pPos === 'off' || pPos === 'bottom-right' || pPos === 'bottom-center' || pPos === 'top-right') {
+        setPageNumberPos(pPos);
       }
+      if (typeof metaMap.get('headerText') === 'string') setHeaderText(metaMap.get('headerText') as string);
+      if (typeof metaMap.get('footerText') === 'string') setFooterText(metaMap.get('footerText') as string);
+      if (typeof metaMap.get('watermarkText') === 'string') setWatermarkText(metaMap.get('watermarkText') as string);
+      if (typeof metaMap.get('docLanguage') === 'string') setDocLanguage(metaMap.get('docLanguage') as string);
     };
     readMeta();
     metaMap.observe(readMeta);
     return () => metaMap.unobserve(readMeta);
   }, [session.doc]);
 
-  const commitPageSize = useCallback(
-    (next: PageSizeKey) => {
-      setPageSize(next);
+  // Persist user-level UI preferences locally
+  useEffect(() => {
+    try {
+      const prefs: StoredDocsPrefs = {
+        columns,
+        lineSpacing,
+        showNonPrinting,
+        showLineNumbers,
+        spellcheckEnabled,
+        zenMode,
+        showStatusBar,
+      };
+      localStorage.setItem(DOCS_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore storage errors
+    }
+  }, [columns, lineSpacing, showNonPrinting, showLineNumbers, spellcheckEnabled, zenMode, showStatusBar]);
+
+  const settings = useMemo<DocsLayoutSettings>(
+    () => ({
+      pagedMode,
+      pageSize,
+      orientation,
+      marginPreset,
+      pageNumberPos,
+      headerText,
+      footerText,
+      watermarkText,
+      columns,
+      lineSpacing,
+      showNonPrinting,
+      showLineNumbers,
+      spellcheckEnabled,
+      docLanguage,
+      showRuler,
+      showOutline,
+      zenMode,
+      showStatusBar,
+    }),
+    [
+      pagedMode,
+      pageSize,
+      orientation,
+      marginPreset,
+      pageNumberPos,
+      headerText,
+      footerText,
+      watermarkText,
+      columns,
+      lineSpacing,
+      showNonPrinting,
+      showLineNumbers,
+      spellcheckEnabled,
+      docLanguage,
+      showRuler,
+      showOutline,
+      zenMode,
+      showStatusBar,
+    ]
+  );
+
+  const handleUpdateSettings = useCallback(
+    (patch: Partial<DocsLayoutSettings>) => {
+      const metaMap = session.doc.getMap<unknown>('meta');
+      if (patch.pagedMode !== undefined) setPagedMode(patch.pagedMode);
+      if (patch.pageSize !== undefined) {
+        setPageSize(patch.pageSize);
+        metaMap.set('pageSize', patch.pageSize);
+      }
+      if (patch.orientation !== undefined) {
+        setOrientation(patch.orientation);
+        metaMap.set('orientation', patch.orientation);
+      }
+      if (patch.marginPreset !== undefined) {
+        setMarginPreset(patch.marginPreset);
+        metaMap.set('marginPreset', patch.marginPreset);
+        const side = MARGIN_PRESETS[patch.marginPreset].sidePx;
+        setRulerState((prev) => ({ ...prev, leftIndentPx: side, rightIndentPx: side }));
+        metaMap.set('leftIndentPx', side);
+        metaMap.set('rightIndentPx', side);
+      }
+      if (patch.pageNumberPos !== undefined) {
+        setPageNumberPos(patch.pageNumberPos);
+        metaMap.set('pageNumberPos', patch.pageNumberPos);
+      }
+      if (patch.headerText !== undefined) {
+        setHeaderText(patch.headerText);
+        metaMap.set('headerText', patch.headerText);
+      }
+      if (patch.footerText !== undefined) {
+        setFooterText(patch.footerText);
+        metaMap.set('footerText', patch.footerText);
+      }
+      if (patch.watermarkText !== undefined) {
+        setWatermarkText(patch.watermarkText);
+        metaMap.set('watermarkText', patch.watermarkText);
+      }
+      if (patch.docLanguage !== undefined) {
+        setDocLanguage(patch.docLanguage);
+        metaMap.set('docLanguage', patch.docLanguage);
+      }
+      if (patch.columns !== undefined) setColumns(patch.columns);
+      if (patch.lineSpacing !== undefined) setLineSpacing(patch.lineSpacing);
+      if (patch.showNonPrinting !== undefined) setShowNonPrinting(patch.showNonPrinting);
+      if (patch.showLineNumbers !== undefined) setShowLineNumbers(patch.showLineNumbers);
+      if (patch.spellcheckEnabled !== undefined) setSpellcheckEnabled(patch.spellcheckEnabled);
+      if (patch.showRuler !== undefined) setShowRuler(patch.showRuler);
+      if (patch.showOutline !== undefined) setShowOutline(patch.showOutline);
+      if (patch.zenMode !== undefined) setZenMode(patch.zenMode);
+      if (patch.showStatusBar !== undefined) setShowStatusBar(patch.showStatusBar);
       lastPaginationSigRef.current = '';
-      session.doc.getMap<unknown>('meta').set('pageSize', next);
     },
     [session.doc]
   );
@@ -346,6 +521,7 @@ function DocsEditorInner({
         TaskList,
         TaskItem.configure({ nested: true }),
         PageBreakExtension,
+        PageLineSpacerExtension,
         DocChartExtension.configure({
           canEdit,
           onEditChart: (attrs, update) => onEditChartRef.current(attrs, update),
@@ -499,66 +675,30 @@ function DocsEditorInner({
     const pm = paper.querySelector('.ProseMirror') as HTMLElement | null;
     if (!pm) return;
 
-    const children = Array.from(pm.children) as HTMLElement[];
-
     if (!pagedMode) {
-      for (const el of children) {
-        if (el.dataset.pageSpacer) {
-          el.style.removeProperty('margin-top');
-          delete el.dataset.pageSpacer;
-        }
-      }
+      clearDomPagination(pm, editor);
       lastPaginationSigRef.current = 'pageless';
       setPageCount(1);
       setCurrentPage(1);
       return;
     }
 
-    // Clear our own spacer overrides before measuring natural block heights & margins
-    for (const el of children) {
-      if (el.dataset.pageSpacer) {
-        el.style.removeProperty('margin-top');
-        delete el.dataset.pageSpacer;
-      }
-    }
-
-    const measures: PageBlockMeasure[] = children.map((el) => {
-      const style = window.getComputedStyle(el);
-      const isPageBreak = el.getAttribute('data-type') === 'page-break';
-      return {
-        height: isPageBreak ? 0 : el.getBoundingClientRect().height,
-        marginTop: isPageBreak ? 0 : Number.parseFloat(style.marginTop) || 0,
-        marginBottom: isPageBreak ? 0 : Number.parseFloat(style.marginBottom) || 0,
-        isPageBreak,
-      };
-    });
-
-    const sig = `${pageSize}:${pageHeightPx}:${rulerState.leftIndentPx}:${rulerState.rightIndentPx}:${measures
-      .map((m) => `${Math.round(m.height)}/${Math.round(m.marginTop)}/${Math.round(m.marginBottom)}/${m.isPageBreak ? 1 : 0}`)
-      .join('|')}`;
-
-    const result = computePagination(measures, {
+    const result = applyDomPagination(paper, editor, {
       pageHeightPx,
-      marginTopPx: PAGE_MARGIN_TOP_PX,
-      marginBottomPx: PAGE_MARGIN_BOTTOM_PX,
+      pageWidthPx,
+      pageSize,
+      marginTopPx: pageMarginTopPx,
+      marginBottomPx: pageMarginBottomPx,
       gapPx: PAGE_GAP_PX,
     });
+    if (!result) return;
 
-    for (let i = 0; i < children.length; i++) {
-      const el = children[i];
-      const override = result.marginTopOverrides[i];
-      if (override !== null && override !== undefined) {
-        el.style.marginTop = `${override}px`;
-        el.dataset.pageSpacer = '1';
-      }
-    }
-
-    if (sig !== lastPaginationSigRef.current) {
-      lastPaginationSigRef.current = sig;
+    if (result.signature !== lastPaginationSigRef.current) {
+      lastPaginationSigRef.current = result.signature;
       setPageCount(result.pageCount);
       setCurrentPage((prev) => Math.min(result.pageCount, Math.max(1, prev)));
     }
-  }, [pagedMode, pageSize, pageHeightPx, rulerState.leftIndentPx, rulerState.rightIndentPx]);
+  }, [editor, pagedMode, pageSize, pageHeightPx, pageWidthPx, pageMarginTopPx, pageMarginBottomPx]);
 
   const schedulePagination = useCallback(() => {
     if (paginationRafRef.current) return;
@@ -583,8 +723,14 @@ function DocsEditorInner({
       return () => clearTimeout(timer);
     }
 
+    let lastObservedWidth = Math.round(pm.getBoundingClientRect().width);
     const ro = new ResizeObserver(() => {
-      schedulePagination();
+      const nextWidth = Math.round(pm.getBoundingClientRect().width);
+      if (Math.abs(nextWidth - lastObservedWidth) >= 1) {
+        lastObservedWidth = nextWidth;
+        lastPaginationSigRef.current = '';
+        schedulePagination();
+      }
     });
     ro.observe(pm);
 
@@ -614,7 +760,7 @@ function DocsEditorInner({
         paginationRafRef.current = 0;
       }
     };
-  }, [editor, pagedMode, pageSize, rulerState.leftIndentPx, rulerState.rightIndentPx, schedulePagination]);
+  }, [editor, pagedMode, pageSize, orientation, marginPreset, lineSpacing, columns, rulerState.leftIndentPx, rulerState.rightIndentPx, schedulePagination]);
 
   // Update active outline heading and current page number while scrolling the canvas
   useEffect(() => {
@@ -748,98 +894,192 @@ function DocsEditorInner({
     editor.commands.setContent(sanitized);
   };
 
-  const menus = useMemo<MenuDefinition[]>(
-    () => [
-      {
-        label: t('menuFile'),
-        items: [
-          { label: t('document'), onClick: () => onNavigate('/docs') },
-          { label: `${t('importBtn')} (.docx, .md, .html)...`, onClick: () => fileInputRef.current?.click(), disabled: !canEdit, dividerBefore: true },
-          { label: 'Word (.docx)', onClick: () => editor && exportDocDocx(meta.title, editor.getHTML()), dividerBefore: true },
-          { label: 'Markdown (.md)', onClick: () => editor && exportDocMarkdown(meta.title, editor.getHTML()) },
-          { label: 'HTML (.html)', onClick: () => editor && exportDocHtml(meta.title, editor.getHTML()) },
-          { label: t('printPdf'), shortcut: 'Ctrl+P', onClick: () => window.print() },
-          { label: t('versionHistory'), onClick: () => { setCompanionTool(null); setRightPanel('history'); }, dividerBefore: true },
-        ],
-      },
-      {
-        label: t('menuEdit'),
-        items: [
-          { label: t('undo'), shortcut: 'Ctrl+Z', onClick: () => editor?.chain().focus().undo().run(), disabled: !canEdit },
-          { label: t('redo'), shortcut: 'Ctrl+Y', onClick: () => editor?.chain().focus().redo().run(), disabled: !canEdit },
-          { label: t('findReplace'), shortcut: 'Ctrl+F', onClick: () => setFindOpen(true), dividerBefore: true },
-        ],
-      },
-      {
-        label: t('menuView'),
-        items: [
-          { label: `${t('docsOutline')}`, onClick: () => setShowOutline((v) => !v) },
-          { label: t('docsRulerToggle'), onClick: () => setShowRuler((v) => !v) },
-          { label: pagedMode ? t('docsPageless') : t('docsPaged'), onClick: () => setPagedMode((v) => !v), dividerBefore: true },
-          {
-            label: `${pageSize === 'letter' ? '✓ ' : ''}Page size: ${PAGE_FORMATS.letter.label} (${PAGE_FORMATS.letter.sublabel})`,
-            onClick: () => {
-              setPagedMode(true);
-              commitPageSize('letter');
-            },
-          },
-          {
-            label: `${pageSize === 'a4' ? '✓ ' : ''}Page size: ${PAGE_FORMATS.a4.label} (${PAGE_FORMATS.a4.sublabel})`,
-            onClick: () => {
-              setPagedMode(true);
-              commitPageSize('a4');
-            },
-          },
-          { label: t('docsSuggest'), onClick: () => setSuggestionMode((v) => !v), disabled: !canEdit, dividerBefore: true },
-        ],
-      },
-      {
-        label: t('menuInsert'),
-        items: [
-          { label: t('insertImage'), onClick: () => imageInputRef.current?.click(), disabled: !canEdit },
-          { label: `${t('insertTable')} (3×3)`, onClick: () => editor?.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(), disabled: !canEdit },
-          { label: 'Chart (Recharts)', onClick: handleOpenInsertChart, disabled: !canEdit },
-          { label: t('insertLink'), shortcut: 'Ctrl+K', onClick: handleInsertLink, disabled: !canEdit },
-          { label: 'Horizontal line', onClick: () => editor?.chain().focus().setHorizontalRule().run(), disabled: !canEdit },
-          { label: t('pageBreak'), shortcut: 'Ctrl+Enter', onClick: () => editor?.chain().focus().setPageBreak().run(), disabled: !canEdit },
-          {
-            label: new Date().toLocaleDateString(locale, { month: 'short', day: 'numeric', year: 'numeric' }),
-            dividerBefore: true,
-            onClick: () =>
-              editor
-                ?.chain()
-                .focus()
-                .insertContent(`<span class="workdesk-chip">${new Date().toLocaleDateString(locale, { month: 'short', day: 'numeric', year: 'numeric' })}</span> `)
-                .run(),
-            disabled: !canEdit,
-          },
-          {
-            label: `@${user.name}`,
-            onClick: () => editor?.chain().focus().insertContent(`<span class="workdesk-chip">@${user.name}</span> `).run(),
-            disabled: !canEdit,
-          },
-        ],
-      },
-      {
-        label: t('menuFormat'),
-        items: [
-          { label: 'Bold', shortcut: 'Ctrl+B', onClick: () => editor?.chain().focus().toggleBold().run(), disabled: !canEdit },
-          { label: 'Italic', shortcut: 'Ctrl+I', onClick: () => editor?.chain().focus().toggleItalic().run(), disabled: !canEdit },
-          { label: 'Underline', shortcut: 'Ctrl+U', onClick: () => editor?.chain().focus().toggleUnderline().run(), disabled: !canEdit },
-          { label: 'Strikethrough', onClick: () => editor?.chain().focus().toggleStrike().run(), disabled: !canEdit },
-          { label: t('clearFormatting'), dividerBefore: true, onClick: () => editor?.chain().focus().unsetAllMarks().clearNodes().run(), disabled: !canEdit },
-        ],
-      },
-      {
-        label: t('menuTools'),
-        items: [
-          { label: t('docsWordCount'), onClick: () => setWordCountOpen(true) },
-          { label: t('addComment'), onClick: handleOpenComments },
-        ],
-      },
-    ],
+  const handleCreateNewDoc = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/docs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'doc',
+          title: 'Untitled document',
+          ownerName: user.name,
+          ownerEmail: user.email,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { doc: DocMeta };
+        onNavigate(`/docs/${data.doc.id}`);
+      } else {
+        showSnackbar({ message: 'Could not create a new document.', tone: 'error' });
+      }
+    } catch {
+      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
+    }
+  }, [user.name, user.email, onNavigate, showSnackbar]);
+
+  const handleMakeCopy = useCallback(async () => {
+    try {
+      const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}/duplicate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actorName: user.name, actorEmail: user.email }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { doc: DocMeta };
+        showSnackbar({ message: `Created copy “${data.doc.title}”.`, tone: 'success' });
+        onNavigate(`/docs/${data.doc.id}`);
+      } else {
+        showSnackbar({ message: 'Could not duplicate this document.', tone: 'error' });
+      }
+    } catch {
+      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
+    }
+  }, [meta.id, user.name, user.email, onNavigate, showSnackbar]);
+
+  const handleConfirmDelete = useCallback(async () => {
+    try {
+      const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trashed: true }),
+      });
+      if (res.ok) {
+        showSnackbar({ message: `Moved “${meta.title}” to Trash.`, tone: 'info' });
+        onNavigate('/docs');
+      } else {
+        showSnackbar({ message: 'Could not move document to Trash.', tone: 'error' });
+      }
+    } catch {
+      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
+    }
+  }, [meta.id, meta.title, onNavigate, showSnackbar]);
+
+  const handlePastePlain = useCallback(async () => {
+    if (!editor || !canEdit) return;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        editor.chain().focus().insertContent(text).run();
+      }
+    } catch {
+      showSnackbar({ message: 'Clipboard access blocked by browser. Use Ctrl+Shift+V directly.', tone: 'info' });
+    }
+  }, [editor, canEdit, showSnackbar]);
+
+  const handleToggleFullscreen = useCallback(() => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }, []);
+
+  const handleJumpRename = useCallback(() => {
+    const btn = document.querySelector<HTMLButtonElement>('[data-testid="editor-title-btn"]');
+    btn?.click();
+  }, []);
+
+  const handleNotify = useCallback(
+    (message: string) => {
+      showSnackbar({ message, tone: 'info' });
+    },
+    [showSnackbar]
+  );
+
+  // Global Docs top-bar keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (e.altKey && e.key === '/') {
+        e.preventDefault();
+        setActiveDialog('menuSearch');
+      } else if (mod && e.key === '/') {
+        e.preventDefault();
+        setActiveDialog('shortcuts');
+      } else if (mod && e.shiftKey && (e.key === 'P' || e.key === 'p')) {
+        e.preventDefault();
+        handleUpdateSettings({ showNonPrinting: !showNonPrinting });
+      } else if (mod && e.shiftKey && (e.key === 'C' || e.key === 'c')) {
+        e.preventDefault();
+        setWordCountOpen(true);
+      } else if (mod && !e.shiftKey && !e.altKey && (e.key === 'h' || e.key === 'H')) {
+        e.preventDefault();
+        setFindOpen(true);
+      } else if (mod && !e.shiftKey && e.key === '\\') {
+        e.preventDefault();
+        if (canEdit) editor?.chain().focus().unsetAllMarks().clearNodes().run();
+      } else if (mod && e.altKey && (e.key === 'm' || e.key === 'M')) {
+        e.preventDefault();
+        handleOpenComments();
+      } else if (mod && e.altKey && (e.key === 'a' || e.key === 'A')) {
+        e.preventDefault();
+        setShowOutline((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [editor, meta.title, showOutline, showRuler, pagedMode, pageSize, commitPageSize, suggestionMode, canEdit, user.name, locale, t]
+  }, [editor, canEdit, showNonPrinting, handleUpdateSettings]);
+
+  const menus = useMemo<MenuDefinition[]>(
+    () =>
+      buildDocsMenus({
+        editor,
+        meta,
+        settings,
+        suggestionMode,
+        canEdit,
+        userName: user.name,
+        locale,
+        t,
+        onNavigate,
+        onUpdateSettings: handleUpdateSettings,
+        onToggleSuggestionMode: () => setSuggestionMode((v) => !v),
+        onOpenDialog: setActiveDialog,
+        onOpenImport: () => fileInputRef.current?.click(),
+        onOpenImageUpload: () => imageInputRef.current?.click(),
+        onOpenLink: handleInsertLink,
+        onOpenChart: handleOpenInsertChart,
+        onOpenFind: () => setFindOpen(true),
+        onOpenWordCount: () => setWordCountOpen(true),
+        onOpenComments: handleOpenComments,
+        onOpenHistory: () => {
+          setCompanionTool(null);
+          setRightPanel('history');
+        },
+        onOpenShare: () => setShareOpen(true),
+        onMakeCopy: () => {
+          void handleMakeCopy();
+        },
+        onCreateNewDoc: () => {
+          void handleCreateNewDoc();
+        },
+        onPastePlain: () => {
+          void handlePastePlain();
+        },
+        onToggleFullscreen: handleToggleFullscreen,
+        onJumpRename: handleJumpRename,
+        onNotify: handleNotify,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      editor,
+      meta,
+      settings,
+      suggestionMode,
+      canEdit,
+      user.name,
+      locale,
+      t,
+      onNavigate,
+      handleUpdateSettings,
+      handleMakeCopy,
+      handleCreateNewDoc,
+      handlePastePlain,
+      handleToggleFullscreen,
+      handleJumpRename,
+      handleNotify,
+    ]
   );
 
   const contextMenuItems = useMemo<ContextMenuItem[]>(
@@ -1188,24 +1428,32 @@ function DocsEditorInner({
           >
             <div
               ref={paperRef}
+              lang={docLanguage}
+              spellCheck={spellcheckEnabled}
               data-testid="docs-paper"
               data-page-count={pagedMode ? pageCount : 1}
               data-page-size={pagedMode ? pageSize : 'pageless'}
-              style={{
-                width: pagedMode ? `${pageWidthPx}px` : '100%',
-                maxWidth: `${pageWidthPx}px`,
-                minHeight: pagedMode ? `${totalPaperHeightPx}px` : '820px',
-                paddingTop: `${PAGE_MARGIN_TOP_PX}px`,
-                paddingBottom: `${PAGE_MARGIN_BOTTOM_PX}px`,
-                paddingLeft: `${rulerState.leftIndentPx}px`,
-                paddingRight: `${rulerState.rightIndentPx}px`,
-                textIndent: `${rulerState.firstLineIndentPx}px`,
-              }}
+              data-orientation={orientation}
+              style={
+                {
+                  width: pagedMode ? `${pageWidthPx}px` : '100%',
+                  maxWidth: `${pageWidthPx}px`,
+                  minHeight: pagedMode ? `${totalPaperHeightPx}px` : '820px',
+                  paddingTop: `${pageMarginTopPx}px`,
+                  paddingBottom: `${pageMarginBottomPx}px`,
+                  paddingLeft: `${rulerState.leftIndentPx}px`,
+                  paddingRight: `${rulerState.rightIndentPx}px`,
+                  textIndent: `${rulerState.firstLineIndentPx}px`,
+                  '--wd-line-height': lineSpacing,
+                } as React.CSSProperties
+              }
               className={`relative print-only-page workdesk-doc ${
                 pagedMode
                   ? 'workdesk-doc-paged'
                   : 'workdesk-doc-pageless bg-white border border-[#DADCE0] shadow-[0_1px_3px_rgba(60,64,67,0.12)] rounded-xl'
-              }`}
+              } ${showNonPrinting ? 'workdesk-show-invisibles' : ''} ${
+                showLineNumbers ? 'workdesk-line-numbers' : ''
+              } ${columns === 2 ? 'workdesk-doc-cols-2' : columns === 3 ? 'workdesk-doc-cols-3' : ''}`}
             >
               {/* Discrete stacked printed page sheets in Paged mode */}
               {pagedMode &&
@@ -1218,27 +1466,105 @@ function DocsEditorInner({
                       top: `${idx * (pageHeightPx + PAGE_GAP_PX)}px`,
                       height: `${pageHeightPx}px`,
                     }}
-                    className="no-print pointer-events-none absolute inset-x-0 z-0 bg-white border border-[#DADCE0] shadow-[0_1px_3px_rgba(60,64,67,0.14)] rounded-[2px]"
+                    className="no-print pointer-events-none absolute inset-x-0 z-0 bg-white border border-[#DADCE0] shadow-[0_1px_3px_rgba(60,64,67,0.12),0_2px_6px_rgba(60,64,67,0.06)] rounded-[2px]"
                   >
-                    <span className="absolute bottom-5 right-8 text-[11px] font-medium text-[#80868B] tabular-nums select-none">
-                      Page {idx + 1} of {pageCount}
-                    </span>
+                    {watermarkText.trim() && (
+                      <div className="workdesk-watermark">
+                        <span>{watermarkText.trim()}</span>
+                      </div>
+                    )}
+                    {headerText.trim() && (
+                      <span className="absolute top-5 left-8 right-8 text-[11px] font-medium text-[#80868B] truncate select-none">
+                        {headerText.trim()}
+                      </span>
+                    )}
+                    {pageNumberPos === 'top-right' && (
+                      <span className="absolute top-5 right-8 text-[11px] font-medium text-[#80868B] tabular-nums select-none">
+                        Page {idx + 1} of {pageCount}
+                      </span>
+                    )}
+                    {footerText.trim() && (
+                      <span className="absolute bottom-5 left-8 max-w-[60%] text-[11px] font-medium text-[#80868B] truncate select-none">
+                        {footerText.trim()}
+                      </span>
+                    )}
+                    {pageNumberPos === 'bottom-right' && (
+                      <span className="absolute bottom-5 right-8 text-[11px] font-medium text-[#80868B] tabular-nums select-none">
+                        Page {idx + 1} of {pageCount}
+                      </span>
+                    )}
+                    {pageNumberPos === 'bottom-center' && (
+                      <span className="absolute bottom-5 left-1/2 -translate-x-1/2 text-[11px] font-medium text-[#80868B] tabular-nums select-none">
+                        Page {idx + 1} of {pageCount}
+                      </span>
+                    )}
                   </div>
                 ))}
 
-              {/* Grey canvas gap bands between sheets so oversized blocks split cleanly */}
+              {/* Clean white page margin bands + cool-gray desk gutters framed with crisp sheet edges (4px clearance outside usable text zone) */}
               {pagedMode &&
-                Array.from({ length: Math.max(0, pageCount - 1) }, (_, idx) => (
-                  <div
-                    key={`gap-${idx}`}
-                    aria-hidden="true"
-                    style={{
-                      top: `${idx * (pageHeightPx + PAGE_GAP_PX) + pageHeightPx}px`,
-                      height: `${PAGE_GAP_PX}px`,
-                    }}
-                    className="no-print pointer-events-none absolute -inset-x-[2px] z-[15] bg-[#F1F3F4]"
-                  />
-                ))}
+                Array.from({ length: Math.max(0, pageCount - 1) }, (_, idx) => {
+                  const bottomSheetEdge = idx * (pageHeightPx + PAGE_GAP_PX) + pageHeightPx;
+                  const nextSheetTop = bottomSheetEdge + PAGE_GAP_PX;
+                  return (
+                    <div key={`gutter-${idx}`} aria-hidden="true" className="no-print pointer-events-none">
+                      {/* Bottom white margin mask above Page N edge */}
+                      <div
+                        style={{
+                          top: `${bottomSheetEdge - pageMarginBottomPx + 4}px`,
+                          height: `${Math.max(0, pageMarginBottomPx - 5)}px`,
+                        }}
+                        className="absolute inset-x-[1px] z-[12] bg-white"
+                      >
+                        {footerText.trim() && (
+                          <span className="absolute bottom-[19px] left-[31px] max-w-[60%] text-[11px] font-medium text-[#80868B] truncate select-none">
+                            {footerText.trim()}
+                          </span>
+                        )}
+                        {pageNumberPos === 'bottom-right' && (
+                          <span className="absolute bottom-[19px] right-[31px] text-[11px] font-medium text-[#80868B] tabular-nums select-none">
+                            Page {idx + 1} of {pageCount}
+                          </span>
+                        )}
+                        {pageNumberPos === 'bottom-center' && (
+                          <span className="absolute bottom-[19px] left-1/2 -translate-x-1/2 text-[11px] font-medium text-[#80868B] tabular-nums select-none">
+                            Page {idx + 1} of {pageCount}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Cool-gray desk gutter framing both Page N bottom shadow and Page N+1 top hairline */}
+                      <div
+                        data-testid={`docs-page-gutter-${idx + 1}`}
+                        style={{
+                          top: `${bottomSheetEdge}px`,
+                          height: `${PAGE_GAP_PX}px`,
+                        }}
+                        className="absolute -inset-x-[1px] z-[15] bg-[#F1F3F4] border-t border-b border-[#DADCE0] shadow-[inset_0_2px_4px_-2px_rgba(60,64,67,0.12)]"
+                      />
+
+                      {/* Top white margin mask below Page N+1 edge */}
+                      <div
+                        style={{
+                          top: `${nextSheetTop + 1}px`,
+                          height: `${Math.max(0, pageMarginTopPx - 5)}px`,
+                        }}
+                        className="absolute inset-x-[1px] z-[12] bg-white"
+                      >
+                        {headerText.trim() && (
+                          <span className="absolute top-[19px] left-[31px] max-w-[60%] text-[11px] font-medium text-[#80868B] truncate select-none">
+                            {headerText.trim()}
+                          </span>
+                        )}
+                        {pageNumberPos === 'top-right' && (
+                          <span className="absolute top-[19px] right-[31px] text-[11px] font-medium text-[#80868B] tabular-nums select-none">
+                            Page {idx + 2} of {pageCount}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
 
               {/* Live vertical guide line while dragging ruler handle */}
               {rulerGuideX !== null && (
@@ -1256,6 +1582,7 @@ function DocsEditorInner({
         </div>
 
         {/* Real-time Status Bar (top-docked on mobile to stay clear of MobileFloatingToolbar, bottom-docked on tablet/desktop) */}
+        {showStatusBar && (
         <footer
           data-testid="docs-status-bar"
           className="no-print order-first md:order-last shrink-0 h-8 md:h-9 px-3 sm:px-5 bg-[#F8FAFD] border-b md:border-b-0 md:border-t border-[#E1E3E1] flex items-center justify-between gap-3 text-[12px] text-[#444746] tabular-nums"
@@ -1313,6 +1640,7 @@ function DocsEditorInner({
             )}
           </div>
         </footer>
+        )}
       </div>
 
       {/* Floating Selection Quick-Action Bubble Bar */}
@@ -1500,6 +1828,25 @@ function DocsEditorInner({
         onClose={() => setLinkDialogOpen(false)}
         onSubmit={applyLinkUrl}
         accent="#0B57D0"
+      />
+
+      <DocsMenuDialogs
+        active={activeDialog}
+        onClose={() => setActiveDialog(null)}
+        editor={editor}
+        meta={meta}
+        role={role}
+        syncStatus={syncStatus}
+        pageCount={pagedMode ? pageCount : 1}
+        words={stats.words}
+        chars={stats.chars}
+        headingsCount={stats.headings}
+        chartsCount={stats.charts}
+        settings={settings}
+        onUpdateSettings={handleUpdateSettings}
+        onConfirmDelete={handleConfirmDelete}
+        menus={menus}
+        canEdit={canEdit}
       />
 
       {editor && (

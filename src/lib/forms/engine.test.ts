@@ -105,11 +105,17 @@ test('quiz auto-grading scores objective answers and keeps paragraph manual', ()
     q_quiz_1: 'AVERAGE',
     q_quiz_2: ['GET', 'PATCH'],
     q_quiz_3: 'csv',
+    q_quiz_drop: "Leading apostrophe (')",
+    q_quiz_5: 'To merge concurrent and offline edits deterministically without a central transform lock',
+    q_quiz_6: 'ctrl+enter',
     q_quiz_4: 'Keyboard shortcuts',
   });
-  assert.equal(grading.totalEarned, 25);
-  assert.equal(grading.totalPossible, 30);
+  assert.equal(grading.totalEarned, 45);
+  assert.equal(grading.totalPossible, 50);
   assert.equal(grading.items.q_quiz_1.isCorrect, true);
+  assert.equal(grading.items.q_quiz_drop.isCorrect, true);
+  assert.equal(grading.items.q_quiz_5.isCorrect, true);
+  assert.equal(grading.items.q_quiz_6.isCorrect, true);
   assert.equal(grading.items.q_quiz_4.isCorrect, null);
 
   // Hide correct answers when disabled

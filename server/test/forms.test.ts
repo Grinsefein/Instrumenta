@@ -80,14 +80,17 @@ test('Forms end-to-end API: create, strip public keys, submit, limit-1, grade, C
           q_quiz_1: 'AVERAGE',
           q_quiz_2: ['GET', 'PATCH'],
           q_quiz_3: 'CSV',
+          q_quiz_drop: "Leading apostrophe (')",
+          q_quiz_5: 'To merge concurrent and offline edits deterministically without a central transform lock',
+          q_quiz_6: 'Ctrl+Enter',
           q_quiz_4: '=1+1 formula text',
         },
       }),
     });
     assert.equal(goodSubmit.status, 201);
     const submitted = await goodSubmit.json();
-    assert.equal(submitted.grading.totalEarned, 25);
-    assert.equal(submitted.grading.totalPossible, 30);
+    assert.equal(submitted.grading.totalEarned, 45);
+    assert.equal(submitted.grading.totalPossible, 50);
 
     // 5. Link to a live workspace Sheet
     const linkRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/link-sheet`, { method: 'POST' });
@@ -114,7 +117,7 @@ test('Forms end-to-end API: create, strip public keys, submit, limit-1, grade, C
     );
     assert.equal(gradeRes.status, 200);
     const graded = await gradeRes.json();
-    assert.equal(graded.response.grading.totalEarned, 30);
+    assert.equal(graded.response.grading.totalEarned, 50);
 
     // 8. Delete response cleans up list
     const delRes = await fetch(
@@ -143,7 +146,14 @@ test('Forms end-to-end API: create, strip public keys, submit, limit-1, grade, C
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Form-Respondent-Token': 'unique_tok_999' },
       body: JSON.stringify({
-        answers: { q_quiz_1: 'AVERAGE', q_quiz_2: ['GET', 'PATCH'], q_quiz_3: 'CSV' },
+        answers: {
+          q_quiz_1: 'AVERAGE',
+          q_quiz_2: ['GET', 'PATCH'],
+          q_quiz_3: 'CSV',
+          q_quiz_drop: "Leading apostrophe (')",
+          q_quiz_5: 'To merge concurrent and offline edits deterministically without a central transform lock',
+          q_quiz_6: 'Ctrl+Enter',
+        },
       }),
     });
     assert.equal(first.status, 201);
@@ -152,7 +162,14 @@ test('Forms end-to-end API: create, strip public keys, submit, limit-1, grade, C
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Form-Respondent-Token': 'unique_tok_999' },
       body: JSON.stringify({
-        answers: { q_quiz_1: 'AVERAGE', q_quiz_2: ['GET', 'PATCH'], q_quiz_3: 'CSV' },
+        answers: {
+          q_quiz_1: 'AVERAGE',
+          q_quiz_2: ['GET', 'PATCH'],
+          q_quiz_3: 'CSV',
+          q_quiz_drop: "Leading apostrophe (')",
+          q_quiz_5: 'To merge concurrent and offline edits deterministically without a central transform lock',
+          q_quiz_6: 'Ctrl+Enter',
+        },
       }),
     });
     assert.equal(second.status, 409);

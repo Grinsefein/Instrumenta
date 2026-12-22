@@ -432,7 +432,7 @@ function MiniPreviewArt({ template, aspect }: { template: TemplateItem; aspect: 
         <div className="w-full h-full bg-[#F0EBF8] p-2.5 flex flex-col gap-1.5 overflow-hidden text-left">
           <div className="bg-white rounded-[3px] border-t-[4px] border-t-[#673AB7] p-2 flex items-center justify-between">
             <span className="text-[7.5px] font-display font-semibold text-[#202124]">Pop Quiz</span>
-            <span className="text-[5.5px] font-mono font-semibold text-[#673AB7]">30 pts</span>
+            <span className="text-[5.5px] font-mono font-semibold text-[#673AB7]">50 pts</span>
           </div>
           <div className="bg-white rounded-[3px] p-2 space-y-1.5 flex-1">
             <div className="flex items-center gap-1.5">
@@ -446,6 +446,107 @@ function MiniPreviewArt({ template, aspect }: { template: TemplateItem; aspect: 
           </div>
         </div>
       );
+
+    case 'doc-rich':
+      return (
+        <div className="w-full h-full bg-white p-3.5 flex flex-col gap-1.5 text-left overflow-hidden">
+          <div className="h-1 w-7 rounded-full" style={{ backgroundColor: template.accent }} />
+          <div className="text-[8.5px] font-display font-bold text-[#202124] leading-tight line-clamp-2">
+            {template.name}
+          </div>
+          <div className="text-[5.5px] text-[#5F6368] leading-tight truncate">{template.subtitle}</div>
+          <div className="h-px bg-[#E0E0E0] my-0.5" />
+          <div className="space-y-1">
+            <div className="h-[2.5px] w-full bg-[#DADCE0] rounded-full" />
+            <div className="h-[2.5px] w-[88%] bg-[#E8EAED] rounded-full" />
+            <div className="h-[2.5px] w-[72%] bg-[#E8EAED] rounded-full" />
+          </div>
+          <div className="grid grid-cols-3 gap-1 pt-1">
+            <div className="h-3 rounded-[2px] bg-[#F1F3F4] border border-[#E0E0E0]" />
+            <div className="h-3 rounded-[2px] bg-[#F1F3F4] border border-[#E0E0E0]" />
+            <div className="h-3 rounded-[2px] bg-[#F1F3F4] border border-[#E0E0E0]" />
+          </div>
+          <div className="mt-auto space-y-1">
+            <div className="h-[2.5px] w-[92%] bg-[#E8EAED] rounded-full" />
+            <div className="h-[2.5px] w-[66%] bg-[#DADCE0] rounded-full" />
+          </div>
+        </div>
+      );
+
+    case 'sheet-rich':
+      return (
+        <div className="w-full h-full bg-white p-2.5 flex flex-col gap-1.5 text-left overflow-hidden">
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[7.5px] font-display font-semibold text-[#202124] truncate">{template.name}</span>
+            <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: template.accent }} />
+          </div>
+          <div className="grid grid-cols-4 gap-px bg-[#E0E0E0] border border-[#E0E0E0] rounded-[2px] overflow-hidden flex-1">
+            {[0, 1, 2, 3].map((i) => (
+              <div key={`h-${i}`} className="h-2.5" style={{ backgroundColor: i === 0 ? `${template.accent}22` : '#F1F3F4' }} />
+            ))}
+            {Array.from({ length: 12 }).map((_, i) => (
+              <div key={`c-${i}`} className="bg-white h-2.5 flex items-center px-0.5">
+                <div className={`h-[2px] rounded-full ${i % 4 === 3 ? 'w-3/5 bg-[#CEEAD6]' : 'w-4/5 bg-[#E8EAED]'}`} />
+              </div>
+            ))}
+          </div>
+          <div className="flex items-end gap-1 h-4 pt-0.5">
+            {[42, 74, 58, 92, 66, 80].map((h, i) => (
+              <div key={i} className="flex-1 rounded-t-[1px]" style={{ height: `${h}%`, backgroundColor: i % 2 === 0 ? template.accent : `${template.accent}88` }} />
+            ))}
+          </div>
+        </div>
+      );
+
+    case 'slide-dark':
+    case 'slide-warm':
+    case 'slide-rich': {
+      const isDark = template.previewVariant === 'slide-dark';
+      const isWarm = template.previewVariant === 'slide-warm';
+      const bg = isDark ? '#0F172A' : isWarm ? '#FAF8F5' : '#112240';
+      const titleColor = isWarm ? '#1C1917' : '#FFFFFF';
+      const subColor = isWarm ? '#78716C' : '#CBD5E1';
+      return (
+        <div className="w-full h-full p-3 flex flex-col justify-between text-left overflow-hidden" style={{ backgroundColor: bg }}>
+          <div className="flex items-center justify-between">
+            <div className="w-6 h-1 rounded-full" style={{ backgroundColor: isDark || !isWarm ? '#38BDF8' : template.accent }} />
+            <span className="text-[5px] font-mono opacity-80" style={{ color: subColor }}>5 slides</span>
+          </div>
+          <div className="space-y-0.5">
+            <div className="text-[9.5px] font-display font-bold leading-tight line-clamp-2" style={{ color: titleColor }}>
+              {template.name}
+            </div>
+            <div className="text-[5.5px] leading-tight truncate" style={{ color: subColor }}>
+              {template.subtitle}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    case 'form-rich':
+    case 'form-quiz-rich': {
+      const isQuiz = template.previewVariant === 'form-quiz-rich';
+      return (
+        <div className="w-full h-full p-2.5 flex flex-col gap-1.5 overflow-hidden text-left" style={{ backgroundColor: `${template.accent}16` }}>
+          <div className="bg-white rounded-[3px] border-t-[4px] p-2 flex items-center justify-between gap-1" style={{ borderTopColor: template.accent }}>
+            <span className="text-[7px] font-display font-semibold text-[#202124] truncate">{template.name}</span>
+            {isQuiz && <span className="text-[5px] font-mono font-semibold shrink-0" style={{ color: template.accent }}>40 pts</span>}
+          </div>
+          <div className="bg-white rounded-[3px] p-2 space-y-1.5 flex-1">
+            <div className="flex items-center gap-1.5">
+              <div className="w-2 h-2 rounded-full border shrink-0" style={{ borderColor: template.accent, backgroundColor: isQuiz ? '#1E8E3E' : 'transparent' }} />
+              <div className="h-[2px] w-2/3 bg-[#DADCE0] rounded-full" />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <div className="w-2 h-2 rounded-full border border-[#9AA0A6] shrink-0" />
+              <div className="h-[2px] w-1/2 bg-[#E8EAED] rounded-full" />
+            </div>
+            <div className="h-[2px] w-4/5 bg-[#F1F3F4] rounded-full mt-auto" />
+          </div>
+        </div>
+      );
+    }
 
     default:
       return (

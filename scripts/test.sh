@@ -8,6 +8,7 @@ cd "$ROOT_DIR"
 SKIP_BUILD=0
 SKIP_INSTALL=0
 RUN_SMOKE=0
+RUN_VISUAL=0
 
 usage() {
   cat <<'EOF'
@@ -19,11 +20,13 @@ Runs Workdesk verification checks:
   3. Frontend library unit tests (src/lib/**/*.test.ts)
   4. Production frontend build (npm run build)
   5. Optional live HTTP smoke test (--smoke)
+  6. Optional Playwright visual smoke suites (--visual)
 
 Options:
   --skip-build     Skip the Vite production build step
   --skip-install   Do not run npm install if node_modules is missing
   --smoke          Start a temporary server on an ephemeral port and verify HTTP endpoints
+  --visual         Run 4-suite headless browser visual smoke checks (Docs pagination, editors, mobile, templates)
   -h, --help       Show this help message
 EOF
 }
@@ -40,6 +43,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --smoke)
       RUN_SMOKE=1
+      shift
+      ;;
+    --visual)
+      RUN_VISUAL=1
       shift
       ;;
     -h|--help)
@@ -168,6 +175,11 @@ if [[ "$RUN_SMOKE" -eq 1 ]]; then
     curl -fsS "http://127.0.0.1:${SMOKE_PORT}/" | grep -q '<div id="root">'
   fi
   echo "    Smoke checks passed on port ${SMOKE_PORT}."
+fi
+
+if [[ "$RUN_VISUAL" -eq 1 ]]; then
+  echo "==> Running Playwright visual smoke test suites..."
+  node scripts/visual-smoke.mjs
 fi
 
 echo ""

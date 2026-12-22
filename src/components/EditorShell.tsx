@@ -19,15 +19,22 @@ import { LanguageSwitcher, useI18n } from '../lib/i18n';
 import { CompanionRail, type CompanionTool } from './CompanionRail';
 import { OfflineCacheSheet } from './expressive/OfflineCacheSheet';
 
+import { ChevronRight, Check } from 'lucide-react';
+
+export interface MenuItem {
+  label: string;
+  shortcut?: string;
+  onClick?: () => void;
+  disabled?: boolean;
+  dividerBefore?: boolean;
+  checked?: boolean;
+  sublabel?: string;
+  children?: MenuItem[];
+}
+
 export interface MenuDefinition {
   label: string;
-  items: {
-    label: string;
-    shortcut?: string;
-    onClick: () => void;
-    disabled?: boolean;
-    dividerBefore?: boolean;
-  }[];
+  items: MenuItem[];
 }
 
 export function getAppAccent(kind: DocKind): {
@@ -112,6 +119,7 @@ export function EditorShell({
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(meta.title);
   const [openMenuIdx, setOpenMenuIdx] = useState<number | null>(null);
+  const [openSubPath, setOpenSubPath] = useState<string | null>(null);
   const [localCompanion, setLocalCompanion] = useState<CompanionTool | null>(null);
   const [offlineSheetOpen, setOfflineSheetOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -130,10 +138,14 @@ export function EditorShell({
     const onOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setOpenMenuIdx(null);
+        setOpenSubPath(null);
       }
     };
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenMenuIdx(null);
+      if (e.key === 'Escape') {
+        setOpenMenuIdx(null);
+        setOpenSubPath(null);
+      }
     };
     window.addEventListener('mousedown', onOutside);
     window.addEventListener('keydown', onEsc);
@@ -204,6 +216,7 @@ export function EditorShell({
                 ) : (
                   <button
                     type="button"
+                    data-testid="editor-title-btn"
                     onClick={() => canEdit && setEditingTitle(true)}
                     title={canEdit ? t('renameFile') : t('readOnlyTitle')}
                     className="font-display text-[17px] font-medium text-[#1F1F1F] hover:bg-[#E8EDF5] px-2 py-0.5 rounded-md truncate max-w-[220px] sm:max-w-[360px] text-left leading-tight transition-colors"
@@ -276,17 +289,25 @@ export function EditorShell({
                 )}
               </div>
 
-              {/* Compact Material 3 Menu Bar */}
+              {/* Compact Material 3 Menu Bar with Nested Submenus */}
               <div ref={menuRef} className="hidden md:flex items-center gap-0.5 mt-0.5 h-[24px]">
                 {menus.map((menu, idx) => (
                   <div key={`${menu.label}-${idx}`} className="relative">
                     <button
                       type="button"
-                      onClick={() => setOpenMenuIdx(openMenuIdx === idx ? null : idx)}
-                      onMouseEnter={() => {
-                        if (openMenuIdx !== null) setOpenMenuIdx(idx);
+                      data-testid={`menubar-${menu.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
+                      onClick={() => {
+                        const next = openMenuIdx === idx ? null : idx;
+                        setOpenMenuIdx(next);
+                        setOpenSubPath(null);
                       }}
-                      className={`px-2 py-0.5 text-[13px] rounded-md transition-colors whitespace-nowrap leading-5 ${
+                      onMouseEnter={() => {
+                        if (openMenuIdx !== null && openMenuIdx !== idx) {
+                          setOpenMenuIdx(idx);
+                          setOpenSubPath(null);
+                        }
+                      }}
+                      className={`px-1.5 lg:px-2 py-0.5 text-[12px] lg:text-[13px] rounded-md transition-colors whitespace-nowrap leading-5 ${
                         openMenuIdx === idx
                           ? 'bg-[#E1E7F0] text-[#1F1F1F] font-medium'
                           : 'text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F]'
@@ -297,30 +318,97 @@ export function EditorShell({
                     {openMenuIdx === idx && (
                       <div
                         role="menu"
-                        className="absolute left-0 top-full mt-1 min-w-[236px] bg-white border border-[#E1E3E1] rounded-xl shadow-[0_8px_24px_rgba(31,31,31,0.14)] py-1.5 z-50"
+                        className="absolute left-0 top-full mt-1 min-w-[252px] bg-white border border-[#E1E3E1] rounded-xl shadow-[0_8px_24px_rgba(31,31,31,0.14)] py-1.5 z-50 overflow-visible"
                       >
-                        {menu.items.map((item, i) => (
-                          <div key={i}>
-                            {item.dividerBefore && <div className="my-1 border-t border-[#E8EAED]" />}
-                            <button
-                              type="button"
-                              role="menuitem"
-                              disabled={item.disabled}
-                              onClick={() => {
-                                setOpenMenuIdx(null);
-                                item.onClick();
-                              }}
-                              className="w-full flex items-center justify-between gap-4 px-3.5 py-1.5 text-left text-[13px] text-[#1F1F1F] hover:bg-[#EDF2FA] disabled:opacity-40 disabled:cursor-not-allowed"
+                        {menu.items.map((item, i) => {
+                          const hasChildren = Boolean(item.children && item.children.length > 0);
+                          const pathKey = `${idx}:${i}`;
+                          const isSubOpen = hasChildren && openSubPath === pathKey;
+                          return (
+                            <div
+                              key={i}
+                              className="relative"
+                              onMouseEnter={() => setOpenSubPath(hasChildren ? pathKey : null)}
                             >
-                              <span className="truncate">{item.label}</span>
-                              {item.shortcut && (
-                                <span className="text-[11px] text-[#5F6368] font-mono shrink-0">
-                                  {item.shortcut}
+                              {item.dividerBefore && <div className="my-1 border-t border-[#E8EAED]" />}
+                              <button
+                                type="button"
+                                role="menuitem"
+                                aria-haspopup={hasChildren ? 'menu' : undefined}
+                                aria-expanded={hasChildren ? isSubOpen : undefined}
+                                disabled={item.disabled}
+                                onClick={() => {
+                                  if (hasChildren) {
+                                    setOpenSubPath(isSubOpen ? null : pathKey);
+                                    return;
+                                  }
+                                  setOpenMenuIdx(null);
+                                  setOpenSubPath(null);
+                                  item.onClick?.();
+                                }}
+                                className={`w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left text-[13px] text-[#1F1F1F] disabled:opacity-40 disabled:cursor-not-allowed ${
+                                  isSubOpen ? 'bg-[#EDF2FA]' : 'hover:bg-[#EDF2FA]'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <span className="w-3.5 h-3.5 shrink-0 flex items-center justify-center text-[#0B57D0]">
+                                    {item.checked ? <Check className="w-3.5 h-3.5" /> : null}
+                                  </span>
+                                  <span className="truncate">{item.label}</span>
                                 </span>
+                                <span className="flex items-center gap-1.5 shrink-0">
+                                  {item.shortcut && (
+                                    <span className="text-[11px] text-[#5F6368] font-mono">
+                                      {item.shortcut}
+                                    </span>
+                                  )}
+                                  {hasChildren && <ChevronRight className="w-3.5 h-3.5 text-[#5F6368]" />}
+                                </span>
+                              </button>
+
+                              {isSubOpen && item.children && (
+                                <div
+                                  role="menu"
+                                  className="absolute left-full top-[-6px] ml-0.5 min-w-[236px] max-h-[380px] overflow-y-auto thin-scrollbar bg-white border border-[#E1E3E1] rounded-xl shadow-[0_8px_24px_rgba(31,31,31,0.14)] py-1.5 z-[60]"
+                                >
+                                  {item.children.map((sub, j) => (
+                                    <div key={j}>
+                                      {sub.dividerBefore && <div className="my-1 border-t border-[#E8EAED]" />}
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        disabled={sub.disabled}
+                                        onClick={() => {
+                                          setOpenMenuIdx(null);
+                                          setOpenSubPath(null);
+                                          sub.onClick?.();
+                                        }}
+                                        className="w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left text-[13px] text-[#1F1F1F] hover:bg-[#EDF2FA] disabled:opacity-40 disabled:cursor-not-allowed"
+                                      >
+                                        <span className="flex items-center gap-2 min-w-0">
+                                          <span className="w-3.5 h-3.5 shrink-0 flex items-center justify-center text-[#0B57D0]">
+                                            {sub.checked ? <Check className="w-3.5 h-3.5" /> : null}
+                                          </span>
+                                          <span className="truncate">
+                                            {sub.label}
+                                            {sub.sublabel ? (
+                                              <span className="ml-1.5 text-[11px] text-[#5F6368]">{sub.sublabel}</span>
+                                            ) : null}
+                                          </span>
+                                        </span>
+                                        {sub.shortcut && (
+                                          <span className="text-[11px] text-[#5F6368] font-mono shrink-0">
+                                            {sub.shortcut}
+                                          </span>
+                                        )}
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
                               )}
-                            </button>
-                          </div>
-                        ))}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>

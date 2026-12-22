@@ -25,15 +25,19 @@ export const PAGE_FORMATS: Record<PageSizeKey, PageFormat> = {
   },
 };
 
-export const PAGE_GAP_PX = 24;
-export const PAGE_MARGIN_TOP_PX = 56;
-export const PAGE_MARGIN_BOTTOM_PX = 60;
+export const PAGE_GAP_PX = 28;
+export const PAGE_MARGIN_TOP_PX = 64;
+export const PAGE_MARGIN_BOTTOM_PX = 64;
 
 export interface PageBlockMeasure {
   height: number;
   marginTop: number;
   marginBottom: number;
   isPageBreak: boolean;
+  isHeading?: boolean;
+  keepWithNext?: boolean;
+  /** Minimum height of the immediately following content to keep attached to a heading. */
+  minKeepNextHeight?: number;
 }
 
 export interface PaginationOptions {
@@ -55,6 +59,212 @@ export interface PaginationResult {
    * 0-based page index where each top-level block begins.
    */
   blockPages: number[];
+}
+
+export interface SubBlockMeasure {
+  height: number;
+  marginTop: number;
+  marginBottom: number;
+}
+
+export interface SubBlockPaginationResult {
+  /** Resolved margin-top / padding-top spacer (px) for each item, or null to leave untouched. */
+  itemSpacerOverrides: (number | null)[];
+  /** 0-based page index where each item begins. */
+  itemPages: number[];
+  endPage: number;
+  endY: number;
+}
+
+export interface LineBoxRect {
+  top: number;
+  bottom: number;
+}
+
+export interface LineSplitCandidate {
+  lineIndex: number;
+  breakTopY: number;
+  spacerHeightPx: number;
+}
+
+export function getPageBounds(
+  pageIndex: number,
+  options: PaginationOptions
+): { sheetTop: number; sheetBottom: number; contentTop: number; contentBottom: number; stride: number; usableHeight: number } {
+  const pageHeightPx = Math.max(120, options.pageHeightPx);
+  const marginTopPx = Math.max(0, options.marginTopPx ?? PAGE_MARGIN_TOP_PX);
+  const marginBottomPx = Math.max(0, options.marginBottomPx ?? PAGE_MARGIN_BOTTOM_PX);
+  const gapPx = Math.max(0, options.gapPx ?? PAGE_GAP_PX);
+  const stride = pageHeightPx + gapPx;
+  const sheetTop = pageIndex * stride;
+  const sheetBottom = sheetTop + pageHeightPx;
+  return {
+    sheetTop,
+    sheetBottom,
+    contentTop: sheetTop + marginTopPx,
+    contentBottom: sheetBottom - marginBottomPx,
+    stride,
+    usableHeight: Math.max(40, pageHeightPx - marginTopPx - marginBottomPx),
+  };
+}
+
+export function getPageIndexForY(y: number, options: PaginationOptions): number {
+  const stride = Math.max(1, Math.max(120, options.pageHeightPx) + Math.max(0, options.gapPx ?? PAGE_GAP_PX));
+  return Math.max(0, Math.floor(Math.max(0, y) / stride));
+}
+
+function computeKeepNextPeekHeight(
+  blocks: PageBlockMeasure[],
+  headingIndex: number,
+  usableHeight: number
+): number {
+  const heading = blocks[headingIndex];
+  if (heading.minKeepNextHeight !== undefined) {
+    return Math.min(usableHeight * 0.6, Math.max(0, heading.minKeepNextHeight));
+  }
+
+  let peek = 0;
+  let cursor = headingIndex + 1;
+  let chainedHeadings = 0;
+
+  while (cursor < blocks.length) {
+    const next = blocks[cursor];
+    if (next.isPageBreak) return 0;
+    const natTop = Math.max(0, next.marginTop);
+    const natBottom = Math.max(0, next.marginBottom);
+
+    if ((next.isHeading || next.keepWithNext) && chainedHeadings < 2) {
+      peek += natTop + Math.max(0, next.height) + natBottom;
+      chainedHeadings += 1;
+      cursor += 1;
+      continue;
+    }
+
+    const bodyPeek =
+      next.minKeepNextHeight !== undefined
+        ? Math.max(0, next.minKeepNextHeight)
+        : Math.min(Math.max(0, next.height), 48);
+    peek += natTop + bodyPeek;
+    break;
+  }
+
+  return Math.min(usableHeight * 0.65, peek);
+}
+
+/**
+ * Pure solver for splitting sequential child items (list items or table rows)
+ * across fixed-height pages without slicing any item mid-height.
+ */
+export function computeSubBlockBreaks(
+  items: SubBlockMeasure[],
+  startY: number,
+  options: PaginationOptions
+): SubBlockPaginationResult {
+  const pageHeightPx = Math.max(120, options.pageHeightPx);
+  const marginTopPx = Math.max(0, options.marginTopPx ?? PAGE_MARGIN_TOP_PX);
+  const marginBottomPx = Math.max(0, options.marginBottomPx ?? PAGE_MARGIN_BOTTOM_PX);
+  const gapPx = Math.max(0, options.gapPx ?? PAGE_GAP_PX);
+  const usableHeight = Math.max(40, pageHeightPx - marginTopPx - marginBottomPx);
+
+  const itemSpacerOverrides: (number | null)[] = [];
+  const itemPages: number[] = [];
+
+  let currentPage = getPageIndexForY(startY, options);
+  let prevBottom = startY;
+  let hasPlacedOnPage = startY > getPageBounds(currentPage, options).contentTop + 2;
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const height = Math.max(0, item.height);
+    const natTop = Math.max(0, item.marginTop);
+    const natBottom = Math.max(0, item.marginBottom);
+
+    const bounds = getPageBounds(currentPage, options);
+    const candidateTop = i === 0 ? prevBottom : prevBottom + Math.max(natTop, i > 0 ? Math.max(0, items[i - 1].marginBottom) : 0);
+    const candidateBottom = candidateTop + height;
+
+    const startsInFooterOrGap = candidateTop >= bounds.contentBottom || candidateTop < bounds.contentTop - 1;
+    const straddlesBottom = candidateBottom > bounds.contentBottom && height <= usableHeight;
+
+    if ((hasPlacedOnPage && straddlesBottom) || (startsInFooterOrGap && candidateTop >= bounds.contentBottom)) {
+      currentPage += 1;
+      const nextBounds = getPageBounds(currentPage, options);
+      const override = Math.max(0, Math.ceil(nextBounds.contentTop - prevBottom));
+      itemSpacerOverrides.push(override);
+      itemPages.push(currentPage);
+      prevBottom = nextBounds.contentTop + height;
+      hasPlacedOnPage = true;
+    } else {
+      itemSpacerOverrides.push(null);
+      itemPages.push(currentPage);
+      prevBottom = candidateBottom;
+      hasPlacedOnPage = true;
+    }
+
+    // Advance currentPage if a single item is taller than an entire page
+    const endBounds = getPageBounds(currentPage, options);
+    if (prevBottom > endBounds.contentBottom && height > usableHeight) {
+      const endPage = getPageIndexForY(prevBottom, options);
+      currentPage = endPage;
+    }
+
+    if (i === items.length - 1) {
+      prevBottom += natBottom;
+    }
+  }
+
+  return {
+    itemSpacerOverrides,
+    itemPages,
+    endPage: currentPage,
+    endY: prevBottom,
+  };
+}
+
+/**
+ * Given sorted client line rects (relative to paper top) for a block taller than one page,
+ * returns the first safe inter-line split pushing the crossing line to the next page top.
+ */
+export function findSafeLineSplit(
+  lineRects: LineBoxRect[],
+  options: PaginationOptions,
+  tolerancePx = 1
+): LineSplitCandidate | null {
+  if (lineRects.length < 2) return null;
+
+  // Group fragments that share the same visual line row
+  const lines: LineBoxRect[] = [];
+  for (const rect of lineRects) {
+    if (rect.bottom <= rect.top) continue;
+    const last = lines[lines.length - 1];
+    if (last && Math.abs(rect.top - last.top) < Math.min(8, Math.max(3, (last.bottom - last.top) * 0.45))) {
+      last.top = Math.min(last.top, rect.top);
+      last.bottom = Math.max(last.bottom, rect.bottom);
+    } else {
+      lines.push({ top: rect.top, bottom: rect.bottom });
+    }
+  }
+
+  if (lines.length < 2) return null;
+
+  const firstPage = getPageIndexForY(lines[0].top, options);
+  const bounds = getPageBounds(firstPage, options);
+
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.bottom > bounds.contentBottom + tolerancePx) {
+      const nextBounds = getPageBounds(firstPage + 1, options);
+      const breakTopY = line.top;
+      const spacerHeightPx = Math.max(0, Math.ceil(nextBounds.contentTop - breakTopY));
+      return {
+        lineIndex: i,
+        breakTopY,
+        spacerHeightPx,
+      };
+    }
+  }
+
+  return null;
 }
 
 export function computePagination(
@@ -83,8 +293,6 @@ export function computePagination(
     const height = Math.max(0, block.height);
 
     if (block.isPageBreak) {
-      // Keep the page break marker snug on the current page and push the
-      // following block to the top margin of the next page.
       marginTopOverrides.push(0);
       blockPages.push(currentPage);
       prevEndY += height;
@@ -127,11 +335,22 @@ export function computePagination(
     let candidateTop = prevEndY + effectiveTopGap;
     let candidateBottom = candidateTop + height;
 
-    // Guard if the previous oversized block pushed prevEndY past this page's usable bottom
+    // Keep-with-next protection for headings so headings never orphan at page bottom
+    const shouldKeepWithNext = Boolean(block.isHeading || block.keepWithNext);
+    const keepNextPeek =
+      shouldKeepWithNext && !atTopOfPage
+        ? computeKeepNextPeekHeight(blocks, i, usableHeight)
+        : 0;
+    const totalNeededWithNext = height + natBottom + keepNextPeek;
+
     const landsInFooterOrGap = candidateTop >= pageUsableBottom || candidateTop < pageContentTop;
     const overflowsPage = candidateBottom > pageUsableBottom && height <= usableHeight;
+    const orphansHeading =
+      keepNextPeek > 0 &&
+      candidateBottom + natBottom + keepNextPeek > pageUsableBottom &&
+      totalNeededWithNext <= usableHeight;
 
-    if ((!atTopOfPage && overflowsPage) || (landsInFooterOrGap && candidateTop >= pageUsableBottom)) {
+    if ((!atTopOfPage && (overflowsPage || orphansHeading)) || (landsInFooterOrGap && candidateTop >= pageUsableBottom)) {
       currentPage += 1;
       const nextPageContentTop = currentPage * stride + marginTopPx;
       const override = Math.max(0, Math.round(nextPageContentTop - prevEndY));
@@ -156,9 +375,7 @@ export function computePagination(
       continue;
     }
 
-    // Normal fit on current page
     if (atTopOfPage && natTop > 0) {
-      // Collapse top heading margin at top of a page so lines align with the page margin
       marginTopOverrides.push(0);
       effectiveTopGap = 0;
       candidateTop = prevEndY;
@@ -171,7 +388,6 @@ export function computePagination(
     prevEndY = candidateBottom + natBottom;
     atTopOfPage = false;
 
-    // Update currentPage if an oversized block spans across multiple pages
     if (candidateBottom > pageUsableBottom) {
       const endPage = Math.max(currentPage, Math.floor(Math.max(0, candidateBottom - marginTopPx) / stride));
       const endPageUsableBottom = endPage * stride + pageHeightPx - marginBottomPx;
@@ -185,7 +401,6 @@ export function computePagination(
     }
   }
 
-  // Avoid adding a trailing blank phantom page if a manual break or tall block is at the very end
   const highestUsedPage = blockPages.length > 0 ? Math.max(...blockPages) : 0;
   const pageCount = Math.max(1, forceNextPage ? currentPage + 1 : Math.max(currentPage, highestUsedPage) + 1);
   const totalHeightPx = pageCount * pageHeightPx + (pageCount - 1) * gapPx;

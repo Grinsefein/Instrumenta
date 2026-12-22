@@ -28,8 +28,115 @@
   outline: none;
   min-height: 760px;
   font-size: 15px;
-  line-height: 1.65;
+  line-height: var(--wd-line-height, 1.65);
   color: #1e293b;
+}
+
+.workdesk-doc .ProseMirror p,
+.workdesk-doc .ProseMirror li,
+.workdesk-doc .ProseMirror blockquote {
+  line-height: var(--wd-line-height, 1.65);
+}
+
+/* Multi-column document layout */
+.workdesk-doc-cols-2 .ProseMirror {
+  display: block !important;
+  column-count: 2;
+  column-gap: 32px;
+}
+
+.workdesk-doc-cols-3 .ProseMirror {
+  display: block !important;
+  column-count: 3;
+  column-gap: 28px;
+}
+
+.workdesk-doc-cols-2 .ProseMirror h1,
+.workdesk-doc-cols-3 .ProseMirror h1,
+.workdesk-doc-cols-2 .ProseMirror .tableWrapper,
+.workdesk-doc-cols-3 .ProseMirror .tableWrapper {
+  column-span: all;
+}
+
+/* Non-printing formatting marks (Ctrl+Shift+P) */
+.workdesk-show-invisibles .ProseMirror p::after,
+.workdesk-show-invisibles .ProseMirror h1::after,
+.workdesk-show-invisibles .ProseMirror h2::after,
+.workdesk-show-invisibles .ProseMirror h3::after,
+.workdesk-show-invisibles .ProseMirror h4::after,
+.workdesk-show-invisibles .ProseMirror blockquote::after {
+  content: "¶";
+  color: #94a3b8;
+  font-family: var(--font-sans);
+  font-size: 0.78em;
+  font-weight: 400;
+  margin-left: 2px;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Subtle left-margin line numbers */
+.workdesk-line-numbers .ProseMirror {
+  counter-reset: wd-line;
+}
+
+.workdesk-line-numbers .ProseMirror > p,
+.workdesk-line-numbers .ProseMirror > h1,
+.workdesk-line-numbers .ProseMirror > h2,
+.workdesk-line-numbers .ProseMirror > h3,
+.workdesk-line-numbers .ProseMirror > h4,
+.workdesk-line-numbers .ProseMirror > blockquote,
+.workdesk-line-numbers .ProseMirror > ul > li,
+.workdesk-line-numbers .ProseMirror > ol > li {
+  counter-increment: wd-line;
+  position: relative;
+}
+
+.workdesk-line-numbers .ProseMirror > p::before,
+.workdesk-line-numbers .ProseMirror > h1::before,
+.workdesk-line-numbers .ProseMirror > h2::before,
+.workdesk-line-numbers .ProseMirror > h3::before,
+.workdesk-line-numbers .ProseMirror > h4::before,
+.workdesk-line-numbers .ProseMirror > blockquote::before,
+.workdesk-line-numbers .ProseMirror > ul > li::before,
+.workdesk-line-numbers .ProseMirror > ol > li::before {
+  content: counter(wd-line);
+  position: absolute;
+  left: -38px;
+  top: 0.15em;
+  width: 26px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Subtle document page watermark */
+.workdesk-watermark {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+}
+
+.workdesk-watermark > span {
+  transform: rotate(-32deg);
+  font-family: var(--font-display);
+  font-size: 58px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: rgba(15, 23, 42, 0.055);
+  white-space: nowrap;
 }
 
 /* Disable vertical margin collapsing in paged mode so block pagination math is exact */
@@ -267,6 +374,15 @@
   overflow: hidden;
 }
 
+.workdesk-doc-paged .ProseMirror table {
+  overflow: visible;
+}
+
+.workdesk-doc-paged .ProseMirror .tableWrapper {
+  width: 100%;
+  overflow-x: auto;
+}
+
 .workdesk-doc .ProseMirror td,
 .workdesk-doc .ProseMirror th {
   min-width: 1em;
@@ -281,6 +397,40 @@
   background-color: #f8fafc;
   font-weight: 600;
   text-align: left;
+}
+
+/* Continued table row pushed onto the next page: hide spacer region borders & draw crisp box strictly on the next page */
+.workdesk-doc-paged .ProseMirror tr[data-page-row-break="1"] > td,
+.workdesk-doc-paged .ProseMirror tr[data-page-row-break="1"] > th {
+  background-clip: padding-box;
+  background-image: linear-gradient(
+    to bottom,
+    #ffffff 0,
+    #ffffff var(--wd-row-break-spacer, 0px),
+    transparent var(--wd-row-break-spacer, 0px)
+  );
+  border-top-color: transparent;
+  border-left-color: transparent;
+  border-right-color: transparent;
+}
+
+.workdesk-doc-paged .ProseMirror tr[data-page-row-break="1"] > td::before,
+.workdesk-doc-paged .ProseMirror tr[data-page-row-break="1"] > th::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  top: var(--wd-row-break-spacer, 0px);
+  bottom: -1px;
+  border-top: 1px solid #cbd5e1;
+  border-left: 1px solid #cbd5e1;
+  border-right: 1px solid #cbd5e1;
+  pointer-events: none;
+}
+
+.workdesk-doc-paged .ProseMirror tr[data-page-row-end="1"] > td,
+.workdesk-doc-paged .ProseMirror tr[data-page-row-end="1"] > th {
+  border-bottom: 1px solid #cbd5e1;
 }
 
 .workdesk-doc .ProseMirror .selectedCell::after {
@@ -390,8 +540,43 @@
   .workdesk-doc-paged .ProseMirror {
     display: block !important;
   }
-  .workdesk-doc .ProseMirror [data-page-spacer="1"] {
+  .workdesk-doc .ProseMirror [data-page-spacer="1"],
+  .workdesk-doc .ProseMirror [data-page-item-spacer="1"] {
     margin-top: 0 !important;
+  }
+  .workdesk-doc .ProseMirror tr[data-page-row-break="1"] > td,
+  .workdesk-doc .ProseMirror tr[data-page-row-break="1"] > th {
+    padding-top: 0.45rem !important;
+    background-image: none !important;
+    border-color: #cbd5e1 !important;
+  }
+  .workdesk-doc .ProseMirror tr[data-page-row-break="1"] > td::before,
+  .workdesk-doc .ProseMirror tr[data-page-row-break="1"] > th::before,
+  .workdesk-doc .ProseMirror .workdesk-line-spacer,
+  .workdesk-show-invisibles .ProseMirror p::after,
+  .workdesk-show-invisibles .ProseMirror h1::after,
+  .workdesk-show-invisibles .ProseMirror h2::after,
+  .workdesk-show-invisibles .ProseMirror h3::after,
+  .workdesk-show-invisibles .ProseMirror h4::after,
+  .workdesk-show-invisibles .ProseMirror blockquote::after {
+    display: none !important;
+  }
+  .workdesk-doc .ProseMirror h1,
+  .workdesk-doc .ProseMirror h2,
+  .workdesk-doc .ProseMirror h3,
+  .workdesk-doc .ProseMirror h4 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+  .workdesk-doc .ProseMirror li,
+  .workdesk-doc .ProseMirror tr,
+  .workdesk-doc .ProseMirror blockquote,
+  .workdesk-doc .ProseMirror pre {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .workdesk-doc .ProseMirror thead {
+    display: table-header-group;
   }
   .workdesk-doc .ProseMirror .workdesk-page-break {
     height: 0 !important;

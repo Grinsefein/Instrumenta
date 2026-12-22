@@ -1,0 +1,656 @@
+import * as Y from 'yjs';
+import type { SlidePage } from '../../../src/lib/types.ts';
+
+interface DeckPalette {
+  themeId: string;
+  bgCover: string;
+  bgBody: string;
+  cardBg: string;
+  cardStroke: string;
+  accent: string;
+  titleColor: string;
+  bodyColor: string;
+  muted: string;
+  headingFont: string;
+  bodyFont: string;
+}
+
+const DARK: DeckPalette = {
+  themeId: 'slate-studio',
+  bgCover: '#0F172A',
+  bgBody: '#0F172A',
+  cardBg: '#1E293B',
+  cardStroke: '#334155',
+  accent: '#38BDF8',
+  titleColor: '#FFFFFF',
+  bodyColor: '#E2E8F0',
+  muted: '#94A3B8',
+  headingFont: 'Plus Jakarta Sans',
+  bodyFont: 'DM Sans',
+};
+
+const WARM: DeckPalette = {
+  themeId: 'warm-paper',
+  bgCover: '#FAF8F5',
+  bgBody: '#FAF8F5',
+  cardBg: '#FFFFFF',
+  cardStroke: '#E2D9CB',
+  accent: '#C2591A',
+  titleColor: '#1C1917',
+  bodyColor: '#44403C',
+  muted: '#78716C',
+  headingFont: 'Georgia',
+  bodyFont: 'DM Sans',
+};
+
+const LIGHT: DeckPalette = {
+  themeId: 'modern-light',
+  bgCover: '#112240',
+  bgBody: '#FFFFFF',
+  cardBg: '#F8FAFC',
+  cardStroke: '#E2E8F0',
+  accent: '#0B57D0',
+  titleColor: '#0F172A',
+  bodyColor: '#334155',
+  muted: '#64748B',
+  headingFont: 'Plus Jakarta Sans',
+  bodyFont: 'DM Sans',
+};
+
+interface DeckSpec {
+  palette: DeckPalette;
+  eyebrow: string;
+  title: string;
+  subtitle: string;
+  coverNotes: string;
+  kpiTitle: string;
+  kpiNotes: string;
+  kpis: { value: string; label: string; sub: string }[];
+  twoColTitle: string;
+  twoColNotes: string;
+  leftHeading: string;
+  leftBullets: string[];
+  rightHeading: string;
+  rightBullets: string[];
+  tableTitle: string;
+  tableNotes: string;
+  tableData: string[][];
+  endTitle: string;
+  endBody: string;
+  endNotes: string;
+}
+
+function buildFiveSlideDeck(idPrefix: string, s: DeckSpec): SlidePage[] {
+  const p = s.palette;
+  const coverTitleColor = p === LIGHT ? '#FFFFFF' : p.titleColor;
+  const coverSubColor = p === LIGHT ? '#CBD5E1' : p.muted;
+  const coverAccent = p === LIGHT ? '#38BDF8' : p.accent;
+
+  return [
+    {
+      id: `${idPrefix}_s1`,
+      background: p.bgCover,
+      notes: s.coverNotes,
+      elements: [
+        { id: `${idPrefix}_bar`, type: 'shape', shape: 'rect', x: 72, y: 152, w: 68, h: 5, rotation: 0, z: 1, style: { fill: coverAccent, radius: 2 } },
+        { id: `${idPrefix}_eye`, type: 'text', x: 72, y: 174, w: 540, h: 26, rotation: 0, z: 2, text: s.eyebrow, style: { fontFamily: p.bodyFont, fontSize: 12, fontWeight: 'bold', color: coverAccent, padding: 2 } },
+        { id: `${idPrefix}_ttl`, type: 'text', x: 72, y: 208, w: 800, h: 118, rotation: 0, z: 3, text: s.title, style: { fontFamily: p.headingFont, fontSize: 48, fontWeight: 'bold', color: coverTitleColor, lineHeight: 1.12, padding: 4 } },
+        { id: `${idPrefix}_sub`, type: 'text', x: 72, y: 342, w: 680, h: 56, rotation: 0, z: 4, text: s.subtitle, style: { fontFamily: p.bodyFont, fontSize: 18, color: coverSubColor, lineHeight: 1.5, padding: 4 } },
+      ],
+    },
+    {
+      id: `${idPrefix}_s2`,
+      background: p.bgBody,
+      notes: s.kpiNotes,
+      elements: [
+        { id: `${idPrefix}_k_eye`, type: 'text', x: 56, y: 44, w: 320, h: 24, rotation: 0, z: 1, text: '01  ·  HIGHLIGHTS', style: { fontFamily: p.bodyFont, fontSize: 12, fontWeight: 'bold', color: p.accent, padding: 2 } },
+        { id: `${idPrefix}_k_ttl`, type: 'text', x: 56, y: 72, w: 848, h: 56, rotation: 0, z: 2, text: s.kpiTitle, style: { fontFamily: p.headingFont, fontSize: 32, fontWeight: 'bold', color: p.titleColor, padding: 4 } },
+        ...s.kpis.slice(0, 4).flatMap((k, i) => {
+          const x = 56 + i * 218;
+          return [
+            { id: `${idPrefix}_kb_${i}`, type: 'shape' as const, shape: 'rounded' as const, x, y: 176, w: 196, h: 238, rotation: 0, z: 2, style: { fill: p.cardBg, stroke: p.cardStroke, strokeWidth: 1, radius: 12 } },
+            { id: `${idPrefix}_ka_${i}`, type: 'shape' as const, shape: 'rect' as const, x: x + 22, y: 202, w: 40, h: 4, rotation: 0, z: 3, style: { fill: p.accent, radius: 2 } },
+            { id: `${idPrefix}_kt_${i}`, type: 'text' as const, x: x + 20, y: 224, w: 156, h: 162, rotation: 0, z: 3, text: `${k.value}\n\n${k.label}\n${k.sub}`, style: { fontFamily: p.headingFont, fontSize: 16, fontWeight: 'bold' as const, color: p.titleColor, lineHeight: 1.55, padding: 2 } },
+          ];
+        }),
+      ],
+    },
+    {
+      id: `${idPrefix}_s3`,
+      background: p.bgBody,
+      notes: s.twoColNotes,
+      elements: [
+        { id: `${idPrefix}_tc_eye`, type: 'text', x: 56, y: 44, w: 320, h: 24, rotation: 0, z: 1, text: '02  ·  FOCUS AREAS', style: { fontFamily: p.bodyFont, fontSize: 12, fontWeight: 'bold', color: p.accent, padding: 2 } },
+        { id: `${idPrefix}_tc_ttl`, type: 'text', x: 56, y: 72, w: 848, h: 56, rotation: 0, z: 2, text: s.twoColTitle, style: { fontFamily: p.headingFont, fontSize: 32, fontWeight: 'bold', color: p.titleColor, padding: 4 } },
+        { id: `${idPrefix}_tc_lb`, type: 'shape', shape: 'rounded', x: 56, y: 156, w: 408, h: 318, rotation: 0, z: 2, style: { fill: p.cardBg, stroke: p.cardStroke, strokeWidth: 1, radius: 12 } },
+        { id: `${idPrefix}_tc_lt`, type: 'text', x: 82, y: 184, w: 356, h: 264, rotation: 0, z: 3, text: `${s.leftHeading}\n\n${s.leftBullets.map((b) => `• ${b}`).join('\n')}`, style: { fontFamily: p.bodyFont, fontSize: 17, color: p.bodyColor, lineHeight: 1.6, padding: 4 } },
+        { id: `${idPrefix}_tc_rb`, type: 'shape', shape: 'rounded', x: 496, y: 156, w: 408, h: 318, rotation: 0, z: 2, style: { fill: p.cardBg, stroke: p.accent, strokeWidth: 1, radius: 12 } },
+        { id: `${idPrefix}_tc_rt`, type: 'text', x: 522, y: 184, w: 356, h: 264, rotation: 0, z: 3, text: `${s.rightHeading}\n\n${s.rightBullets.map((b) => `• ${b}`).join('\n')}`, style: { fontFamily: p.bodyFont, fontSize: 17, color: p.bodyColor, lineHeight: 1.6, padding: 4 } },
+      ],
+    },
+    {
+      id: `${idPrefix}_s4`,
+      background: '#FFFFFF',
+      notes: s.tableNotes,
+      elements: [
+        { id: `${idPrefix}_tb_eye`, type: 'text', x: 56, y: 44, w: 360, h: 24, rotation: 0, z: 1, text: '03  ·  SUMMARY MATRIX', style: { fontFamily: p.bodyFont, fontSize: 12, fontWeight: 'bold', color: p === DARK ? '#0B57D0' : p.accent, padding: 2 } },
+        { id: `${idPrefix}_tb_ttl`, type: 'text', x: 56, y: 72, w: 848, h: 56, rotation: 0, z: 2, text: s.tableTitle, style: { fontFamily: p.headingFont, fontSize: 32, fontWeight: 'bold', color: '#0F172A', padding: 4 } },
+        { id: `${idPrefix}_tbl`, type: 'table', x: 56, y: 156, w: 848, h: 308, rotation: 0, z: 3, tableData: s.tableData, style: { fontFamily: p.bodyFont, fontSize: 15, color: '#0F172A' } },
+      ],
+    },
+    {
+      id: `${idPrefix}_s5`,
+      background: p.bgCover,
+      notes: s.endNotes,
+      elements: [
+        { id: `${idPrefix}_e_bar`, type: 'shape', shape: 'rect', x: 72, y: 146, w: 60, h: 5, rotation: 0, z: 1, style: { fill: coverAccent, radius: 2 } },
+        { id: `${idPrefix}_e_ttl`, type: 'text', x: 72, y: 174, w: 800, h: 74, rotation: 0, z: 2, text: s.endTitle, style: { fontFamily: p.headingFont, fontSize: 40, fontWeight: 'bold', color: coverTitleColor, padding: 4 } },
+        { id: `${idPrefix}_e_bdy`, type: 'text', x: 72, y: 266, w: 816, h: 196, rotation: 0, z: 3, text: s.endBody, style: { fontFamily: p.bodyFont, fontSize: 19, color: coverSubColor, lineHeight: 1.65, padding: 4 } },
+      ],
+    },
+  ];
+}
+
+const DECK_SPECS: Record<string, DeckSpec> = {
+  'slide-all-hands': {
+    palette: DARK,
+    eyebrow: 'COMPANY ALL-HANDS  ·  JANUARY 2027',
+    title: 'Monthly All-Hands\nSync & Spotlight',
+    subtitle: 'Celebrating wins, reviewing goals, and aligning on the month ahead.',
+    coverNotes: 'Kick off with energy and remind teammates where to drop Q&A questions.',
+    kpiTitle: 'Company pulse & momentum',
+    kpiNotes: 'Share quick context behind each headline number.',
+    kpis: [
+      { value: '182k', label: 'Weekly Editors', sub: '+11% MoM' },
+      { value: '99.98%', label: 'Sync Uptime', sub: 'Target exceeded' },
+      { value: '80', label: 'Starter Templates', sub: '20 per app' },
+      { value: '4.8 / 5', label: 'CSAT Score', sub: 'All-time high' },
+    ],
+    twoColTitle: 'Shipped in December vs. January focus',
+    twoColNotes: 'Connect finished launches directly to January priorities.',
+    leftHeading: 'Shipped Wins',
+    leftBullets: ['80 enriched templates across all 4 apps', 'US Letter & A4 pagination in Docs', 'Forms AND/OR branching rules', 'Partial-credit quiz grading'],
+    rightHeading: 'January Focus',
+    rightBullets: ['Enterprise SAML SSO closed beta', 'Streaming 100k-row Sheets exports', 'Mobile editing activation sprint', 'Q1 customer advisory summit'],
+    tableTitle: 'Key upcoming dates',
+    tableNotes: 'Highlight deadlines requiring cross-team prep.',
+    tableData: [
+      ['Date', 'Milestone', 'Owner', 'Audience'],
+      ['Jan 10', 'Q1 OKR Lock', 'Leadership', 'All teams'],
+      ['Jan 18', 'SSO Closed Beta', 'Security & Sync', '12 design partners'],
+      ['Jan 28', 'Template Webinar', 'Product Marketing', 'Customers & community'],
+      ['Feb 04', 'All-Hands #19', 'Paul Rheinert', 'Company-wide'],
+    ],
+    endTitle: 'Shoutouts & Open Q&A',
+    endBody: 'Thank you to Maya, Devon, Elena, and Samira for landing a record Q4 finish.\n\nDrop questions in the shared meeting doc or unmute during Q&A.',
+    endNotes: 'Pause for 5–10 minutes of live Q&A.',
+  },
+  'slide-board': {
+    palette: DARK,
+    eyebrow: 'BOARD OF DIRECTORS  ·  Q4 2026 UPDATE',
+    title: 'Board Meeting\nExecutive Update',
+    subtitle: 'Confidential · Financial summary, strategic risks & FY27 plan.',
+    coverNotes: 'Open with the 60-second executive headline before inviting questions.',
+    kpiTitle: 'FY26 closing performance',
+    kpiNotes: 'Emphasize capital efficiency and net retention.',
+    kpis: [
+      { value: '$4.2M', label: 'Ending ARR', sub: '108% of plan' },
+      { value: '134%', label: 'Net Retention', sub: '+6 pts QoQ' },
+      { value: '84.2%', label: 'Gross Margin', sub: '+3.7 pts QoQ' },
+      { value: '26 mo', label: 'Cash Runway', sub: 'At current burn' },
+    ],
+    twoColTitle: 'Strategic progress & board discussion topics',
+    twoColNotes: 'Frame trade-offs clearly for board feedback.',
+    leftHeading: 'Highlights',
+    leftBullets: ['Forms GA unlocked live Sheets workflows', '4 enterprise pilots converted to annual', 'P95 sync latency dropped 39%', 'Zero Sev-1 security or uptime incidents'],
+    rightHeading: 'Discussion Items',
+    rightBullets: ['FY27 hiring cadence (2 sync engineers)', 'EU data-residency launch timeline', 'Series A capital allocation review', 'Self-serve pricing experiments'],
+    tableTitle: 'Financial snapshot ($K)',
+    tableNotes: 'Note burn reduction from infra optimization.',
+    tableData: [
+      ['Line Item', 'Q3 2026', 'Q4 2026', 'FY27 Plan'],
+      ['Ending ARR', '$3,390', '$4,200', '$9,800'],
+      ['Net Burn / mo', '$142', '$118', '$165'],
+      ['Gross Margin', '80.5%', '84.2%', '85.5%'],
+      ['Headcount', '24', '27', '38'],
+    ],
+    endTitle: 'Resolutions & Approvals',
+    endBody: '1. Approve FY27 operating budget & hiring envelope.\n2. Ratify EU Frankfurt regional deployment plan.\n3. Confirm Q1 Board Meeting date: March 18, 2027.',
+    endNotes: 'Capture formal vote notes in the board minutes doc.',
+  },
+  'slide-onboarding': {
+    palette: WARM,
+    eyebrow: 'PEOPLE OPS  ·  NEW HIRE WELCOME',
+    title: 'Welcome to\nWorkdesk!',
+    subtitle: 'Our mission, working culture, and your first 30 days.',
+    coverNotes: 'Make new hires feel genuinely welcomed and oriented.',
+    kpiTitle: 'Who we are at a glance',
+    kpiNotes: 'Give simple memorable context about the team.',
+    kpis: [
+      { value: '27', label: 'Teammates', sub: '6 time zones' },
+      { value: '4 Apps', label: 'One Suite', sub: 'Docs · Sheets · Slides · Forms' },
+      { value: '3 hrs', label: 'Core Overlap', sub: '14:00–17:00 UTC' },
+      { value: '96%', label: 'Renewal Rate', sub: 'Customer trust' },
+    ],
+    twoColTitle: 'How we work together',
+    twoColNotes: 'Reinforce async writing norms early.',
+    leftHeading: 'Our Values',
+    leftBullets: ['Write clearly before meeting', 'Default to calm, fast interfaces', 'Own outcomes, share learnings openly', 'Respect deep uninterrupted focus'],
+    rightHeading: 'First-Week Setup',
+    rightBullets: ['Complete security & MFA checklist', 'Meet your onboarding buddy', 'Ship one small improvement', 'Try creating a Doc, Sheet, Slide & Form'],
+    tableTitle: 'Who to meet first',
+    tableNotes: 'Encourage 20-minute coffee chats.',
+    tableData: [
+      ['Area', 'Lead', 'Best Topic'],
+      ['Engineering', 'Paul Rheinert', 'CRDT sync, architecture & roadmap'],
+      ['Design', 'Maya Chen', 'Design system & accessibility'],
+      ['Operations', 'Samira Patel', 'Releases, IT & onboarding'],
+      ['Growth', 'Devon Brooks', 'Customers, templates & messaging'],
+    ],
+    endTitle: 'Your First 30 Days',
+    endBody: 'Ask questions freely — there are no small ones.\n\nBy Day 30, aim to finish setup, ship three starter tasks, and share one fresh idea in our feedback doc.',
+    endNotes: 'Share links to the Remote Work Policy and Onboarding Guide.',
+  },
+  'slide-sprint-review': {
+    palette: LIGHT,
+    eyebrow: 'ENGINEERING & PRODUCT  ·  SPRINT 24',
+    title: 'Sprint Demo &\nReview',
+    subtitle: 'Completed deliverables, metrics, and Sprint 25 plan.',
+    coverNotes: 'Confirm demo order and keep each presenter to 3 minutes.',
+    kpiTitle: 'Sprint 24 delivery metrics',
+    kpiNotes: 'Celebrate strong predictability.',
+    kpis: [
+      { value: '93%', label: 'Points Delivered', sub: '39 of 42 pts' },
+      { value: '14', label: 'Deployments', sub: 'Zero rollbacks' },
+      { value: '11', label: 'Bugs Squashed', sub: '3 high priority' },
+      { value: '4.1 d', label: 'Cycle Time', sub: 'Down from 5.2 d' },
+    ],
+    twoColTitle: 'Completed highlights & carry-over items',
+    twoColNotes: 'Be transparent about deferred tasks.',
+    leftHeading: 'Ready to Demo',
+    leftBullets: ['Docs US Letter / A4 pagination & breaks', '80 enriched suite templates', 'Forms AND/OR branching rules', 'Updated Series A & Overview decks'],
+    rightHeading: 'Carry-Over to Sprint 25',
+    rightBullets: ['CSV streaming worker optimization', 'RelativePosition comment anchor spike', 'Mobile template thumbnail audit'],
+    tableTitle: 'Live demo agenda',
+    tableNotes: 'Run live demos directly from staging.',
+    tableData: [
+      ['Order', 'Feature', 'Presenter', 'Time'],
+      ['1', 'Fixed Docs Pagination', 'Paul', '4 min'],
+      ['2', 'Enriched Multi-Tab Sheets', 'Devon', '4 min'],
+      ['3', 'Forms Branching & 50pt Quiz', 'Elena', '5 min'],
+      ['4', 'Template Gallery Previews', 'Maya', '3 min'],
+    ],
+    endTitle: 'Next Sprint Focus',
+    endBody: 'Sprint 25 opens tomorrow with emphasis on performance exports, relative comment anchors, and enterprise SSO beta readiness.',
+    endNotes: 'Invite stakeholder sign-off and feedback.',
+  },
+  'slide-postmortem': {
+    palette: DARK,
+    eyebrow: 'RELIABILITY REVIEW  ·  INC-2026-118',
+    title: 'Incident Postmortem\n& Recovery Plan',
+    subtitle: 'Blameless review · Dec 14, 2026 · 26-minute Sev-2 impact.',
+    coverNotes: 'Remind everyone this is a blameless systems review.',
+    kpiTitle: 'Impact & response metrics',
+    kpiNotes: 'Emphasize zero data loss thanks to local IndexedDB.',
+    kpis: [
+      { value: '26 min', label: 'Total Duration', sub: '14:12–14:38 UTC' },
+      { value: '12%', label: 'Rooms Affected', sub: 'Brief read-only' },
+      { value: '0', label: 'Lost Edits', sub: 'Offline queue safe' },
+      { value: '4 min', label: 'Time to Ack', sub: 'Alert fired cleanly' },
+    ],
+    twoColTitle: 'What worked vs. root cause',
+    twoColNotes: 'Focus on structural safeguards rather than blame.',
+    leftHeading: 'What Went Well',
+    leftBullets: ['P95 alert fired within 60 seconds', 'Clients preserved edits offline safely', 'Feature flag stopped compaction cleanly', 'Clear status updates every 10 minutes'],
+    rightHeading: 'Root Cause',
+    rightBullets: ['3 large Sheets compacted synchronously', 'Main event loop blocked > 1.2 seconds', 'No concurrency cap after restart', 'Jitter missing on reconnect retries'],
+    tableTitle: 'Preventative action plan',
+    tableNotes: 'Track every item to completion in Sprint 25.',
+    tableData: [
+      ['Action', 'Owner', 'Due', 'Status'],
+      ['Global compaction semaphore (max 1)', 'Paul', 'Dec 18', 'Done'],
+      ['Worker thread snapshot serializer', 'Elena', 'Jan 08', 'In Progress'],
+      ['Jittered WS reconnect backoff', 'Devon', 'Jan 12', 'Planned'],
+    ],
+    endTitle: 'Systemic Takeaway',
+    endBody: 'Offline-first persistence shielded users from data loss. Moving heavy compaction off the main thread prevents recurrence at 10× scale.',
+    endNotes: 'Confirm owners accept due dates.',
+  },
+  'slide-case-study': {
+    palette: WARM,
+    eyebrow: 'CUSTOMER STORY  ·  NORTHWIND ARCHITECTURE',
+    title: '14 Hours Saved\nEvery Week',
+    subtitle: 'How 240 architects unified field specs, budgets & client decks.',
+    coverNotes: 'Tailor emphasis depending on prospect industry.',
+    kpiTitle: 'Measured outcomes after 90 days',
+    kpiNotes: 'Highlight fast 6-week rollout time.',
+    kpis: [
+      { value: '14 hrs', label: 'Saved Weekly', sub: 'Per project team' },
+      { value: '−95%', label: 'Offline Conflicts', sub: 'Job-site reliable' },
+      { value: '84%', label: 'Template Use', sub: 'Standardized docs' },
+      { value: '6 wks', label: 'Full Rollout', sub: '240 active seats' },
+    ],
+    twoColTitle: 'Before vs. after Workdesk',
+    twoColNotes: 'Connect pain points to concrete suite features.',
+    leftHeading: 'Before',
+    leftBullets: ['4 incompatible cloud apps', 'Lost field notes on poor job-site signal', 'Manual Friday status report copy/paste', 'Conflicting versions of client pitch decks'],
+    rightHeading: 'After',
+    rightBullets: ['One offline-first suite on web & Android', 'Auto-merged updates on reconnect', 'Forms linked live to Sheets trackers', 'Clean PDF, .xlsx & .pptx exports'],
+    tableTitle: 'Rollout milestone timeline',
+    tableNotes: 'Show low operational lift.',
+    tableData: [
+      ['Week', 'Phase', 'Outcome'],
+      ['Weeks 1–2', 'Discovery & Templates', 'Branded site brief & budget models built'],
+      ['Weeks 3–4', 'Pilot (40 seats)', 'Zero offline incidents in field test'],
+      ['Weeks 5–6', 'Company Launch', '240 seats live with live Forms sync'],
+    ],
+    endTitle: '“Our team finally trusts every file on site and in the boardroom.”',
+    endBody: '— Hannah Lind, Director of Delivery at Northwind Architecture\n\nReady to map a similar rollout for your team?',
+    endNotes: 'Offer a 2-week pilot workshop.',
+  },
+  'slide-sales-discovery': {
+    palette: LIGHT,
+    eyebrow: 'ENTERPRISE INTRODUCTION',
+    title: 'Unified Local-First\nCollaboration',
+    subtitle: 'Agenda, discovery goals & platform overview.',
+    coverNotes: 'Keep first 5 minutes interactive to confirm buyer goals.',
+    kpiTitle: 'Why teams consolidate on Workdesk',
+    kpiNotes: 'Let prospects pick the metric that matters most.',
+    kpis: [
+      { value: '4 → 1', label: 'Tool Consolidation', sub: 'Docs, Sheets, Slides, Forms' },
+      { value: '100%', label: 'Offline Parity', sub: 'IndexedDB + Yjs' },
+      { value: '99.98%', label: 'Sync Uptime', sub: 'Proven SLA' },
+      { value: 'Self-Host', label: 'Deployment', sub: 'Full data control' },
+    ],
+    twoColTitle: 'Today’s discovery agenda',
+    twoColNotes: 'Confirm timing and invite open priorities.',
+    leftHeading: 'Understand Your Stack',
+    leftBullets: ['Current document & spreadsheet workflows', 'Offline / mobile requirements', 'Security & data-residency policies', 'Biggest export or reporting bottlenecks'],
+    rightHeading: 'Show What’s Possible',
+    rightBullets: ['Live multi-cursor editing demo', 'Cross-sheet formula & chart walkthrough', 'Branching Forms → live Sheet sync', 'Role-based security & export review'],
+    tableTitle: 'Enterprise capability snapshot',
+    tableNotes: 'Offer deep-dive architecture session if IT is joining.',
+    tableData: [
+      ['App', 'Key Strength', 'Export Formats'],
+      ['Docs', 'Paginated Letter/A4, checklists, RFCs', '.docx, .md, PDF'],
+      ['Sheets', '50+ formulas, cross-sheet refs, charts', '.xlsx, .csv, PDF'],
+      ['Slides', '16:9 canvas, speaker notes, tables', '.pptx, .svg, PDF'],
+      ['Forms', 'AND/OR branching, quizzes, live sync', 'Live Sheet, .csv'],
+    ],
+    endTitle: 'Mutual Evaluation Plan',
+    endBody: '1. Technical security & architecture review (Week 1)\n2. Guided pilot with 15 power users (Weeks 2–3)\n3. Rollout scope & commercial proposal (Week 4)',
+    endNotes: 'Confirm next calendar date before hanging up.',
+  },
+  'slide-marketing-plan': {
+    palette: WARM,
+    eyebrow: 'GO-TO-MARKET PLAYBOOK  ·  Q1 2027',
+    title: 'Launch & Demand\nGeneration Strategy',
+    subtitle: 'Positioning, channels, budget allocation & pipeline targets.',
+    coverNotes: 'Anchor GTM bets tightly to the ICP buyer.',
+    kpiTitle: 'Q1 launch targets',
+    kpiNotes: 'Align marketing and sales on SQL conversion assumptions.',
+    kpis: [
+      { value: '$1.8M', label: 'New Pipeline', sub: '+40% QoQ' },
+      { value: '1,200', label: 'Qualified Leads', sub: 'Mid-market & eng' },
+      { value: '6.5×', label: 'Target ROAS', sub: 'Blended paid' },
+      { value: '4', label: 'Customer Stories', sub: 'Case studies live' },
+    ],
+    twoColTitle: 'Positioning & ideal customer profile',
+    twoColNotes: 'Keep messaging focused on speed + data ownership.',
+    leftHeading: 'Target ICP',
+    leftBullets: ['25–500 seat engineering & ops teams', 'Security-conscious European orgs', 'Teams frustrated by slow browser tabs', 'Educators needing built-in quiz forms'],
+    rightHeading: 'Core Messages',
+    rightBullets: ['Instant local speed with real-time sync', 'One suite: Docs, Sheets, Slides & Forms', 'Clean open-format exports every time', 'Self-host anywhere with full control'],
+    tableTitle: 'Channel budget & targets',
+    tableNotes: 'Review biweekly against actual CPL.',
+    tableData: [
+      ['Channel', 'Budget', 'Lead Target', 'Primary Asset'],
+      ['Live Webinars', '$12,000', '480', 'Template & CRDT demo'],
+      ['Technical SEO / Guides', '$18,000', '390', 'Formula & RFC library'],
+      ['Paid Search & Social', '$24,000', '240', 'Suite comparison page'],
+      ['Partner Events', '$10,000', '90', 'Workshop kit'],
+    ],
+    endTitle: 'Launch Week Checklist',
+    endBody: 'Day 1: Release notes & blog post · Day 2: Product demo video · Day 3: Live customer Q&A webinar · Day 5: Sales enablement pack.',
+    endNotes: 'Confirm owners for each launch day asset.',
+  },
+  'slide-brand-guide': {
+    palette: LIGHT,
+    eyebrow: 'DESIGN SYSTEM  ·  V2.4',
+    title: 'Brand Identity\nGuidelines',
+    subtitle: 'Color palette, typography, voice & usage standards.',
+    coverNotes: 'Share as a quick reference for new decks and partner materials.',
+    kpiTitle: 'Core visual tokens',
+    kpiNotes: 'Four product colors anchor the entire suite.',
+    kpis: [
+      { value: '#1A73E8', label: 'Docs Blue', sub: 'Prose & specs' },
+      { value: '#0F9D58', label: 'Sheets Green', sub: 'Data & models' },
+      { value: '#E37400', label: 'Slides Amber', sub: 'Presentations' },
+      { value: '#673AB7', label: 'Forms Purple', sub: 'Surveys & quizzes' },
+    ],
+    twoColTitle: 'Voice & layout principles',
+    twoColNotes: 'Calm clarity beats visual clutter.',
+    leftHeading: 'Brand Voice',
+    leftBullets: ['Clear, concise, human phrasing', 'Lead with outcomes over jargon', 'Calm confidence without hype', 'Accessible contrast everywhere'],
+    rightHeading: 'Layout Do’s',
+    rightBullets: ['Generous whitespace around headlines', 'Align cards to a clean 16:9 grid', 'Keep body copy ≥ 15 pt on slides', 'Limit slides to one clear idea'],
+    tableTitle: 'Typography hierarchy',
+    tableNotes: 'Stick to loaded fonts for reliable PDF/PPTX export.',
+    tableData: [
+      ['Role', 'Font', 'Size / Weight', 'Use Case'],
+      ['Display Title', 'Plus Jakarta Sans', '44–52 pt Bold', 'Cover slides'],
+      ['Section Title', 'Plus Jakarta Sans', '30–34 pt Bold', 'Slide headers'],
+      ['Body Copy', 'DM Sans', '15–19 pt Regular', 'Bullets & prose'],
+      ['Monospace', 'JetBrains Mono', '12–14 pt Medium', 'Numbers & code'],
+    ],
+    endTitle: 'Keeping the Suite Cohesive',
+    endBody: 'Use shared templates, respect WCAG AA contrast ratios, and export final brand decks with speaker notes intact.',
+    endNotes: 'Link to Figma token library in notes.',
+  },
+  'slide-design-review': {
+    palette: LIGHT,
+    eyebrow: 'PRODUCT DESIGN  ·  CRITIQUE SESSION',
+    title: 'UX Design Critique:\nTemplate Gallery',
+    subtitle: 'Problem context, option trade-offs & focused feedback.',
+    coverNotes: 'Ask reviewers to hold detailed pixel notes for the end.',
+    kpiTitle: 'Research signals driving this change',
+    kpiNotes: 'Ground critique in observed user behavior.',
+    kpis: [
+      { value: '14', label: 'Interviews', sub: 'Eng, Ops & Edu' },
+      { value: '80', label: 'Templates', sub: '4× growth' },
+      { value: '11 / 14', label: 'Want Rich Data', sub: 'Skip blank stubs' },
+      { value: '−38%', label: 'Time to First File', sub: 'Target gain' },
+    ],
+    twoColTitle: 'Design goals & open questions',
+    twoColNotes: 'Steer critique toward navigation clarity.',
+    leftHeading: 'Core Goals',
+    leftBullets: ['Fast scanning across 20 items per app', 'Accurate page/sheet/slide/point badges', 'Zero clutter on mobile viewports', 'Keyboard-accessible card focus states'],
+    rightHeading: 'Critique Prompts',
+    rightBullets: ['Do section groupings match mental models?', 'Are previews distinct enough at a glance?', 'Is search discoverable when filtering?', 'Any contrast issues on subtle badges?'],
+    tableTitle: 'Layout option trade-offs',
+    tableNotes: 'Compare Option A vs Option B objectively.',
+    tableData: [
+      ['Option', 'Strength', 'Trade-Off', 'Recommendation'],
+      ['Grouped Grid (A)', 'Easy category scanning', 'Taller scroll page', 'Recommended'],
+      ['Flat Grid (B)', 'Compact height', 'Harder to browse 20 items', 'Secondary'],
+      ['Sidebar List (C)', 'Instant detail pane', 'Tight on narrow laptops', 'Modal view'],
+    ],
+    endTitle: 'Next Steps',
+    endBody: 'Capture critique feedback in inline comments, finalize visual spacing by Thursday, and run quick usability checks with 5 teammates.',
+    endNotes: 'Thank reviewers for specific, constructive notes.',
+  },
+  'slide-workshop': {
+    palette: WARM,
+    eyebrow: 'TEAM FACILITATION  ·  90-MINUTE SESSION',
+    title: 'Interactive Strategy\nWorkshop',
+    subtitle: 'Ground rules, breakout exercises & action synthesis.',
+    coverNotes: 'Welcome participants and verify everyone has edit access.',
+    kpiTitle: 'Session structure at a glance',
+    kpiNotes: 'Keep energy high by honoring timeboxes.',
+    kpis: [
+      { value: '90 min', label: 'Total Time', sub: 'Strict timeboxes' },
+      { value: '3–4', label: 'Breakouts', sub: 'Small groups' },
+      { value: '3', label: 'Dot Votes', sub: 'Per participant' },
+      { value: 'Top 5', label: 'Action Bets', sub: 'Committed exit' },
+    ],
+    twoColTitle: 'Ground rules & breakout prompt',
+    twoColNotes: 'Read the prompt aloud twice before starting timers.',
+    leftHeading: 'Ground Rules',
+    leftBullets: ['Yes, and… build on peers’ ideas', 'One conversation per breakout', 'Write notes directly in shared Docs', 'Bias toward concrete experiments'],
+    rightHeading: 'Core Prompt',
+    rightBullets: ['What slowed teams down most last quarter?', 'Which workflow should take 5 min, not 50?', 'What quick win can ship inside 2 weeks?', 'Who owns testing our top hypothesis?'],
+    tableTitle: 'Timed facilitation plan',
+    tableNotes: 'Use a visible countdown timer.',
+    tableData: [
+      ['Time', 'Block', 'Output'],
+      ['00–10 min', 'Context & Check-In', 'Shared problem framing'],
+      ['10–35 min', 'Silent Brainstorm', 'Sticky-note ideas list'],
+      ['35–65 min', 'Breakout Synthesis', 'Top 2 proposals per group'],
+      ['65–90 min', 'Dot Vote & Owners', 'Committed 30-day actions'],
+    ],
+    endTitle: 'Wrap-Up & Follow-Through',
+    endBody: 'We will publish the synthesized notes doc within 24 hours and review progress on all top-5 experiments in 30 days.',
+    endNotes: 'Capture one quick pulse poll via Forms.',
+  },
+  'slide-architecture': {
+    palette: DARK,
+    eyebrow: 'ENGINEERING BRIEF  ·  RFC OVERVIEW',
+    title: 'System Architecture\nOverview',
+    subtitle: 'Local-first CRDT core, sync gateway & safe export pipeline.',
+    coverNotes: 'Tailor depth depending on whether the audience is eng or leadership.',
+    kpiTitle: 'Non-functional targets',
+    kpiNotes: 'Every architectural trade-off serves these SLAs.',
+    kpis: [
+      { value: '< 50 ms', label: 'Local Typing', sub: 'Browser-first' },
+      { value: '< 350 ms', label: 'Cold Open p50', sub: 'Snapshot warmed' },
+      { value: '99.98%', label: 'Sync SLA', sub: 'Auto reconnect' },
+      { value: '2 MB', label: 'Max Frame', sub: 'Bounded payload' },
+    ],
+    twoColTitle: 'Layered system design',
+    twoColNotes: 'Highlight clean separation between app concerns and CRDT state.',
+    leftHeading: 'Client & Sync Layer',
+    leftBullets: ['TipTap/ProseMirror schema for Docs', 'Virtualized grid & formula AST for Sheets', '16:9 SVG element canvas for Slides', 'Yjs binary delta frames over WebSockets'],
+    rightHeading: 'Backend & Safety',
+    rightBullets: ['JWT & RBAC enforced on WS upgrade', 'Viewer write-frames rejected server-side', 'Auto snapshot compaction (200 updates)', 'CSV formula & HTML export sanitizers'],
+    tableTitle: 'Gateway endpoints & limits',
+    tableNotes: 'Reference RFC-042 for complete schema details.',
+    tableData: [
+      ['Layer', 'Protocol', 'Guardrail', 'Persistence'],
+      ['Live Room', 'WS /ws/docs/:id', '60 msg/s rate limit', 'Yjs updates'],
+      ['REST Meta', 'HTTP /api/docs/*', 'Strict role check', 'SQLite + JSON'],
+      ['Forms API', 'HTTP /api/forms/*', 'Strips quiz keys', 'Response store'],
+      ['Offline', 'IndexedDB', 'Auto catch-up sync', 'Local browser'],
+    ],
+    endTitle: 'Next Evolution',
+    endBody: 'Moving binary snapshots into SQLite BLOBs / object storage and adopting Yjs RelativePosition comment anchors unlocks horizontal multi-node scale.',
+    endNotes: 'Open floor for architectural Q&A.',
+  },
+  'slide-annual-report': {
+    palette: DARK,
+    eyebrow: 'ANNUAL REVIEW  ·  2026',
+    title: '2026 Year in\nReview',
+    subtitle: 'Milestones, customer growth & our vision for 2027.',
+    coverNotes: 'Celebrate the cumulative arc of the entire year.',
+    kpiTitle: '2026 by the numbers',
+    kpiNotes: 'Frame growth alongside reliability and quality.',
+    kpis: [
+      { value: '3.4×', label: 'ARR Growth', sub: '$1.2M → $4.2M' },
+      { value: '180k+', label: 'Weekly Editors', sub: 'Across 4 apps' },
+      { value: '80', label: 'Rich Templates', sub: 'Shipped Q4' },
+      { value: '134%', label: 'Net Retention', sub: 'Best-in-class' },
+    ],
+    twoColTitle: 'Defining moments of 2026',
+    twoColNotes: 'Highlight product milestones alongside team growth.',
+    leftHeading: 'Product Milestones',
+    leftBullets: ['Launched Sheets chart & formula engine', 'Shipped Slides presenter view & themes', 'Introduced Forms branching & quiz grading', 'Delivered fixed Letter/A4 Docs pagination'],
+    rightHeading: 'Community & Team',
+    rightBullets: ['Grew from 16 to 27 teammates', 'Hosted 12 live customer workshops', 'Published 22 migration playbooks', 'Maintained 96% annual renewal rate'],
+    tableTitle: 'Year-over-year comparison',
+    tableNotes: 'Note margin expansion while shipping 4th app.',
+    tableData: [
+      ['Metric', '2025', '2026', 'YoY Delta'],
+      ['ARR', '$1.24M', '$4.20M', '+239%'],
+      ['Gross Margin', '76.1%', '84.2%', '+8.1 pts'],
+      ['Enterprise Teams', '14', '52', '+271%'],
+      ['Template Catalog', '16', '80', '+400%'],
+    ],
+    endTitle: 'Looking Ahead to 2027',
+    endBody: 'Enterprise SAML SSO, regional EU deployments, and streaming analytics exports will carry us past 500k weekly collaborators.',
+    endNotes: 'Thank customers, investors, and the whole team.',
+  },
+  'slide-event-keynote': {
+    palette: DARK,
+    eyebrow: 'PRODUCT SUMMIT 2027  ·  OPENING KEYNOTE',
+    title: 'Software That Feels\nInstant Again',
+    subtitle: 'Why local-first architecture is reshaping how teams collaborate.',
+    coverNotes: 'Deliver slowly — let the headline land for two beats.',
+    kpiTitle: 'The speed gap people feel every day',
+    kpiNotes: 'Contrast human perception thresholds with slow cloud tabs.',
+    kpis: [
+      { value: '16 ms', label: 'Frame Budget', sub: '60 fps fluid' },
+      { value: '50 ms', label: 'Instant Feel', sub: 'Local CRDT edit' },
+      { value: '920 ms', label: 'Legacy Open', sub: 'Round-trip wait' },
+      { value: '0%', label: 'Data Lost', sub: 'Offline-safe' },
+    ],
+    twoColTitle: 'The shift from server-locked to local-first',
+    twoColNotes: 'Use crisp contrast to keep audience attention.',
+    leftHeading: 'Yesterday’s Web Apps',
+    leftBullets: ['Every click waits on a remote lock', 'Airplane mode stops real work', 'Siloed tools break copy/paste', 'Proprietary formats trap your files'],
+    rightHeading: 'Tomorrow’s Workspace',
+    rightBullets: ['Browser stores truth locally first', 'Syncs quietly via binary CRDT deltas', 'Docs, Sheets, Slides & Forms unite', 'Open exports leave no lock-in'],
+    tableTitle: 'Three takeaways to bring home',
+    tableNotes: 'Pause before moving to the live demo.',
+    tableData: [
+      ['#', 'Principle', 'Practical Impact'],
+      ['1', 'Optimize for local latency', 'Typing & switching tabs feel native'],
+      ['2', 'Model data with CRDTs', 'Offline edits merge without conflicts'],
+      ['3', 'Protect open portability', 'Export cleanly to .docx, .xlsx, .pptx'],
+    ],
+    endTitle: 'Live Demo Time',
+    endBody: 'Let’s pull the network cable, edit a shared budget and deck simultaneously, and watch everything converge the moment we reconnect.',
+    endNotes: 'Switch screen to browser window with DevTools Offline toggle ready.',
+  },
+  'slide-portfolio': {
+    palette: WARM,
+    eyebrow: 'SELECTED WORK  ·  2024–2026',
+    title: 'Design & Product\nPortfolio',
+    subtitle: 'Maya Chen · Staff Product Designer · New York, NY.',
+    coverNotes: 'Briefly introduce focus: calm, high-density productivity software.',
+    kpiTitle: 'Career impact snapshot',
+    kpiNotes: 'Let concrete product outcomes speak for themselves.',
+    kpis: [
+      { value: '8+ yrs', label: 'Experience', sub: 'Systems & UX' },
+      { value: '120+', label: 'Components', sub: 'WCAG AA library' },
+      { value: '+34%', label: 'Active Use', sub: 'Suite redesign' },
+      { value: '40+', label: 'Mentees', sub: 'ADPList coach' },
+    ],
+    twoColTitle: 'Design approach & craft',
+    twoColNotes: 'Show how research informs system decisions.',
+    leftHeading: 'Research & Strategy',
+    leftBullets: ['Moderated usability benchmarking', 'Workflow mapping with power users', 'Accessibility-first keyboard flows', 'Rapid interactive prototyping'],
+    rightHeading: 'Systems & Execution',
+    rightBullets: ['Multi-brand Figma token libraries', 'Cross-platform web & Android parity', 'High-contrast typography systems', 'Hands-on HTML / Tailwind fluency'],
+    tableTitle: 'Featured case studies',
+    tableNotes: 'Offer to dive deep into any one project.',
+    tableData: [
+      ['Project', 'Role', 'Year', 'Outcome'],
+      ['Workdesk Suite Redesign', 'Lead Designer', '2026', '+34% weekly editors'],
+      ['Forms Branching Map', 'Interaction Lead', '2026', '−52% setup errors'],
+      ['Editorial Slide Themes', 'Visual Systems', '2025', '68% deck adoption'],
+      ['Mobile Toolbar Audit', 'Systems Lead', '2025', '48% → 79% completion'],
+    ],
+    endTitle: 'Let’s Build Something Calm & Fast',
+    endBody: 'maya@workdesk.app  ·  mayachen.design\n\nAvailable for design leadership, systems advisory, and speaking.',
+    endNotes: 'Leave contact slide up during closing chat.',
+  },
+};
+
+export function seedExtraSlidesDeck(doc: Y.Doc, templateId: string): boolean {
+  const spec = DECK_SPECS[templateId];
+  if (!spec) return false;
+  const meta = doc.getMap<unknown>('meta');
+  const slidesArr = doc.getArray<SlidePage>('slides');
+  meta.set('themeId', spec.palette.themeId);
+  slidesArr.push(buildFiveSlideDeck(templateId.replace(/-/g, '_'), spec));
+  return true;
+}

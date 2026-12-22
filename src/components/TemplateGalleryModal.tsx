@@ -296,7 +296,7 @@ export function TemplatePreview({ template, size = 'card' }: { template: Templat
           <div className="absolute inset-0 bg-gradient-to-tr from-[#0F172A] via-[#0F172A]/82 to-[#0F172A]/40 pointer-events-none" />
           <div className="relative z-10 flex items-center justify-between">
             <div className="w-8 h-1 rounded-full bg-[#F59E0B]" />
-            <span className="text-[6.5px] font-mono tabular-nums text-slate-300">6 slides</span>
+            <span className="text-[6.5px] font-mono tabular-nums text-slate-300">7 slides</span>
           </div>
           <div className="relative z-10 space-y-1">
             <div className="text-[6.5px] font-medium text-[#FEEFC3]">Series A Deck</div>
@@ -356,7 +356,7 @@ export function TemplatePreview({ template, size = 'card' }: { template: Templat
             <div className={`${isDetail ? 'text-[14px]' : 'text-[10.5px]'} font-display font-bold text-white leading-tight`}>
               Workdesk Architecture
             </div>
-            <div className="text-[6.5px] text-slate-300 mt-1">Docs, Sheets &amp; Slides</div>
+            <div className="text-[6.5px] text-slate-300 mt-1">Docs, Sheets, Slides &amp; Forms</div>
           </div>
         </div>
       );
@@ -536,7 +536,97 @@ export function TemplatePreview({ template, size = 'card' }: { template: Templat
               {template.previewVariant === 'form-quiz' && (
                 <div className="mt-auto pt-1 flex items-center justify-between text-[5.5px] font-medium text-[#4527A0]">
                   <span>Auto-graded</span>
-                  <span>30 pts</span>
+                  <span>50 pts</span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    case 'doc-rich':
+      return (
+        <div className={`${frameClass} bg-[#F4F7FB] p-3 flex justify-center`}>
+          <div className="w-[74%] h-full bg-white border border-[#E1E6EE] p-2.5 flex flex-col gap-1.5 overflow-hidden">
+            <div className="h-1 w-6 rounded-full" style={{ backgroundColor: template.accent }} />
+            <div className="text-[7.5px] font-display font-bold text-slate-900 leading-tight truncate">{template.name}</div>
+            <div className="h-[2px] w-full bg-slate-200 rounded-full" />
+            <div className="h-[2px] w-4/5 bg-slate-200 rounded-full" />
+            <div className="grid grid-cols-3 gap-1 py-0.5">
+              <div className="h-3 rounded-[2px] bg-slate-100 border border-slate-200" />
+              <div className="h-3 rounded-[2px] bg-slate-100 border border-slate-200" />
+              <div className="h-3 rounded-[2px] bg-slate-100 border border-slate-200" />
+            </div>
+            <div className="h-[2px] w-3/4 bg-slate-200 rounded-full mt-auto" />
+          </div>
+        </div>
+      );
+
+    case 'sheet-rich':
+      return (
+        <div className={`${frameClass} bg-white p-3 flex flex-col justify-between`}>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[7.5px] font-semibold text-slate-800 truncate">{template.name}</span>
+            <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: template.accent }} />
+          </div>
+          <div className="grid grid-cols-4 gap-px bg-slate-200 border border-slate-200 rounded-[3px] overflow-hidden my-1 flex-1">
+            {[0, 1, 2, 3].map((i) => (
+              <div key={i} className="h-3" style={{ backgroundColor: `${template.accent}1F` }} />
+            ))}
+            {Array.from({ length: 8 }).map((_, i) => (
+              <div key={`r-${i}`} className="bg-white h-3" />
+            ))}
+          </div>
+          <div className="flex items-end gap-1 h-4">
+            {[45, 78, 56, 94, 68].map((pct, i) => (
+              <div key={i} className="flex-1 rounded-t-[2px]" style={{ height: `${pct}%`, backgroundColor: i % 2 === 0 ? template.accent : `${template.accent}77` }} />
+            ))}
+          </div>
+        </div>
+      );
+
+    case 'slide-dark':
+    case 'slide-warm':
+    case 'slide-rich': {
+      const isWarm = template.previewVariant === 'slide-warm';
+      const bg = template.previewVariant === 'slide-dark' ? '#0F172A' : isWarm ? '#FAF8F5' : '#112240';
+      const ink = isWarm ? '#1C1917' : '#FFFFFF';
+      const sub = isWarm ? '#78716C' : '#CBD5E1';
+      return (
+        <div className={`${frameClass} p-3.5 flex flex-col justify-between`} style={{ backgroundColor: bg }}>
+          <div className="flex items-center justify-between">
+            <div className="w-7 h-1 rounded-full" style={{ backgroundColor: isWarm ? template.accent : '#38BDF8' }} />
+            <span className="text-[6px] font-mono" style={{ color: sub }}>5 slides</span>
+          </div>
+          <div className="space-y-1">
+            <div className={`${isDetail ? 'text-[14px]' : 'text-[10px]'} font-display font-bold leading-tight`} style={{ color: ink }}>
+              {template.name}
+            </div>
+            <div className="text-[6.5px] truncate" style={{ color: sub }}>{template.subtitle}</div>
+          </div>
+        </div>
+      );
+    }
+
+    case 'form-rich':
+    case 'form-quiz-rich': {
+      const isQuiz = template.previewVariant === 'form-quiz-rich';
+      return (
+        <div className={`${frameClass} p-2.5 flex justify-center`} style={{ backgroundColor: `${template.accent}18` }}>
+          <div className="w-[78%] h-full bg-white rounded-md border border-[#DADCE0] overflow-hidden flex flex-col">
+            <div className="h-2 w-full" style={{ backgroundColor: template.accent }} />
+            <div className="p-2 space-y-1.5 flex-1">
+              <div className="text-[7px] font-semibold text-slate-900 truncate leading-none">{template.name}</div>
+              <div className="h-[2px] w-4/5 bg-slate-200 rounded-full" />
+              <div className="flex items-center gap-1 pt-0.5">
+                <span className="w-2 h-2 rounded-full border" style={{ borderColor: template.accent }} />
+                <span className="h-[2.5px] w-14 bg-slate-200 rounded-full" />
+              </div>
+              {isQuiz && (
+                <div className="mt-auto pt-1 flex items-center justify-between text-[5.5px] font-medium" style={{ color: template.accent }}>
+                  <span>Auto-graded</span>
+                  <span>40 pts</span>
                 </div>
               )}
             </div>

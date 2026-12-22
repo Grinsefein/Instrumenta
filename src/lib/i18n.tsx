@@ -129,6 +129,8 @@ const DICT = {
     menuData: 'Daten',
     menuSlide: 'Folie',
     menuPresent: 'Präsentieren',
+    menuExtensions: 'Erweiterungen',
+    menuHelp: 'Hilfe',
 
     // Common actions
     undo: 'Rückgängig',
@@ -353,6 +355,8 @@ const DICT = {
     menuData: 'Data',
     menuSlide: 'Slide',
     menuPresent: 'Present',
+    menuExtensions: 'Extensions',
+    menuHelp: 'Help',
 
     undo: 'Undo',
     redo: 'Redo',
@@ -572,6 +576,8 @@ const DICT = {
     menuData: 'Datos',
     menuSlide: 'Diapositiva',
     menuPresent: 'Presentar',
+    menuExtensions: 'Extensiones',
+    menuHelp: 'Ayuda',
 
     undo: 'Deshacer',
     redo: 'Rehacer',
@@ -791,6 +797,8 @@ const DICT = {
     menuData: 'Données',
     menuSlide: 'Diapositive',
     menuPresent: 'Présenter',
+    menuExtensions: 'Extensions',
+    menuHelp: 'Aide',
 
     undo: 'Annuler',
     redo: 'Rétablir',

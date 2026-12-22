@@ -96,6 +96,67 @@ export function exportDocMarkdown(title: string, htmlContent: string): void {
   downloadBlob(new Blob([md], { type: 'text/markdown;charset=utf-8' }), safeFilename(title, 'md'));
 }
 
+export function exportDocTxt(title: string, htmlContent: string): void {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(htmlContent, 'text/html');
+  const lines: string[] = [];
+  for (const el of Array.from(doc.body.children)) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'ul' || tag === 'ol') {
+      Array.from(el.querySelectorAll('li')).forEach((li, idx) => {
+        lines.push(`${tag === 'ol' ? `${idx + 1}.` : '-'} ${(li.textContent ?? '').trim()}`);
+      });
+      lines.push('');
+    } else if (tag === 'table') {
+      Array.from(el.querySelectorAll('tr')).forEach((tr) => {
+        lines.push(Array.from(tr.querySelectorAll('th,td')).map((c) => (c.textContent ?? '').trim()).join('\t'));
+      });
+      lines.push('');
+    } else {
+      const txt = (el.textContent ?? '').trim();
+      if (txt) {
+        lines.push(txt);
+        lines.push('');
+      }
+    }
+  }
+  const output = lines.join('\n').trim() + '\n';
+  downloadBlob(new Blob([output], { type: 'text/plain;charset=utf-8' }), safeFilename(title, 'txt'));
+}
+
+export function exportDocRtf(title: string, htmlContent: string): void {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(htmlContent, 'text/html');
+  const escapeRtf = (str: string) =>
+    str
+      .replace(/\\/g, '\\\\')
+      .replace(/\{/g, '\\{')
+      .replace(/\}/g, '\\}')
+      .replace(/[^\x20-\x7E]/g, (ch) => `\\u${ch.charCodeAt(0)}?`);
+
+  const parts: string[] = ['{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0\\fswiss Helvetica;}}\\f0\\fs22'];
+  for (const el of Array.from(doc.body.children)) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'h1') {
+      parts.push(`\\par\\pard\\b\\fs36 ${escapeRtf((el.textContent ?? '').trim())}\\b0\\fs22\\par`);
+    } else if (tag === 'h2') {
+      parts.push(`\\par\\pard\\b\\fs28 ${escapeRtf((el.textContent ?? '').trim())}\\b0\\fs22\\par`);
+    } else if (tag === 'h3') {
+      parts.push(`\\par\\pard\\b\\fs24 ${escapeRtf((el.textContent ?? '').trim())}\\b0\\fs22\\par`);
+    } else if (tag === 'ul' || tag === 'ol') {
+      Array.from(el.querySelectorAll('li')).forEach((li, i) => {
+        const prefix = tag === 'ol' ? `${i + 1}. ` : '\\bullet  ';
+        parts.push(`\\pard\\li360 ${prefix}${escapeRtf((li.textContent ?? '').trim())}\\par`);
+      });
+    } else {
+      const txt = (el.textContent ?? '').trim();
+      if (txt) parts.push(`\\pard ${escapeRtf(txt)}\\par\\par`);
+    }
+  }
+  parts.push('}');
+  downloadBlob(new Blob([parts.join('\n')], { type: 'application/rtf;charset=utf-8' }), safeFilename(title, 'rtf'));
+}
+
 export async function exportDocDocx(title: string, htmlContent: string): Promise<void> {
   const { Document, Packer, Paragraph, TextRun, HeadingLevel } = await import('docx');
   const parser = new DOMParser();

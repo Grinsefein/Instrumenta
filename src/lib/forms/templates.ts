@@ -1,4 +1,5 @@
 import { SUBMIT_SENTINEL } from './engine.ts';
+import { buildExtraFormDefinition } from './extraTemplates.ts';
 import type { FormDefinition } from './types.ts';
 
 export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'): FormDefinition {
@@ -28,10 +29,53 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
     return {
       docId,
       schemaVersion: 1,
-      description: 'Have a question or want to get in touch? Fill out the fields below and our team will reply soon.',
-      theme: { ...baseTheme, primaryColor: '#673AB7', backgroundColor: '#F0EBF8' },
-      settings: { ...baseSettings, collectEmail: true },
-      sections: [{ id: 'sec_1', title: 'Contact Information', description: '', goToSectionId: null }],
+      description: 'Have a question, support request, or partnership idea? Answer a few quick questions and we will route your message to the right team.',
+      theme: { ...baseTheme, primaryColor: '#673AB7', backgroundColor: '#F0EBF8', bannerStyle: 'gradient' },
+      settings: {
+        ...baseSettings,
+        collectEmail: true,
+        confirmationMessage: 'Thanks for reaching out! Our team has routed your inquiry and will reply within one business day.',
+      },
+      sections: [
+        {
+          id: 'sec_1',
+          title: 'Contact Information',
+          description: 'Tell us who you are and what you need help with.',
+          goToSectionId: 'sec_general',
+          branchRules: [
+            {
+              id: 'br_contact_support',
+              match: 'all',
+              conditions: [{ questionId: 'q_topic', operator: 'equals', value: 'Support request' }],
+              goToSectionId: 'sec_support',
+            },
+            {
+              id: 'br_contact_sales',
+              match: 'all',
+              conditions: [{ questionId: 'q_topic', operator: 'equals', value: 'Partnership' }],
+              goToSectionId: 'sec_sales',
+            },
+          ],
+        },
+        {
+          id: 'sec_support',
+          title: 'Technical Support Details',
+          description: 'Share environment context so engineering can resolve this faster.',
+          goToSectionId: SUBMIT_SENTINEL,
+        },
+        {
+          id: 'sec_sales',
+          title: 'Partnership & Team Scope',
+          description: 'Help us prepare the right agenda before our intro call.',
+          goToSectionId: SUBMIT_SENTINEL,
+        },
+        {
+          id: 'sec_general',
+          title: 'Message & Preferences',
+          description: 'Leave your note and preferred way to follow up.',
+          goToSectionId: SUBMIT_SENTINEL,
+        },
+      ],
       questions: [
         {
           id: 'q_name',
@@ -41,7 +85,7 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
           description: '',
           required: true,
           shuffleOptions: false,
-          validation: { kind: 'length', min: 2, max: 100 },
+          validation: { kind: 'length', min: 2, max: 100, errorMessage: 'Please enter at least 2 characters.' },
         },
         {
           id: 'q_email',
@@ -54,23 +98,101 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
           validation: { kind: 'email', errorMessage: 'Please enter a valid email address.' },
         },
         {
+          id: 'q_org',
+          sectionId: 'sec_1',
+          type: 'short_text',
+          title: 'Organization or company',
+          description: 'Optional.',
+          required: false,
+          shuffleOptions: false,
+        },
+        {
           id: 'q_topic',
           sectionId: 'sec_1',
           type: 'dropdown',
           title: 'How can we help?',
+          description: 'We will tailor the next questions based on your selection.',
+          required: true,
+          shuffleOptions: false,
+          options: [
+            { id: 'opt_1', label: 'General inquiry', goToSectionId: 'sec_general' },
+            { id: 'opt_2', label: 'Product feedback', goToSectionId: 'sec_general' },
+            { id: 'opt_3', label: 'Partnership', goToSectionId: 'sec_sales' },
+            { id: 'opt_4', label: 'Support request', goToSectionId: 'sec_support' },
+          ],
+        },
+        // Support branch
+        {
+          id: 'q_sup_severity',
+          sectionId: 'sec_support',
+          type: 'multiple_choice',
+          title: 'Issue severity',
           description: '',
           required: true,
           shuffleOptions: false,
           options: [
-            { id: 'opt_1', label: 'General inquiry' },
-            { id: 'opt_2', label: 'Product feedback' },
-            { id: 'opt_3', label: 'Partnership' },
-            { id: 'opt_4', label: 'Support request' },
+            { id: 'sev_1', label: 'Low — minor glitch' },
+            { id: 'sev_2', label: 'Medium — workaround available' },
+            { id: 'sev_3', label: 'Urgent — blocking team work' },
           ],
         },
         {
+          id: 'q_sup_url',
+          sectionId: 'sec_support',
+          type: 'short_text',
+          title: 'Affected document or page URL',
+          description: 'Optional link starting with https://',
+          required: false,
+          shuffleOptions: false,
+          validation: { kind: 'url', errorMessage: 'Please enter a valid http:// or https:// URL.' },
+        },
+        {
+          id: 'q_sup_steps',
+          sectionId: 'sec_support',
+          type: 'paragraph',
+          title: 'Steps to reproduce',
+          description: 'What did you expect to happen, and what happened instead?',
+          required: true,
+          shuffleOptions: false,
+        },
+        // Partnership branch
+        {
+          id: 'q_sales_size',
+          sectionId: 'sec_sales',
+          type: 'dropdown',
+          title: 'Estimated team or audience size',
+          description: '',
+          required: true,
+          shuffleOptions: false,
+          options: [
+            { id: 'sz_1', label: '1–10 people' },
+            { id: 'sz_2', label: '11–50 people' },
+            { id: 'sz_3', label: '51–250 people' },
+            { id: 'sz_4', label: '250+ people' },
+          ],
+        },
+        {
+          id: 'q_sales_date',
+          sectionId: 'sec_sales',
+          type: 'date',
+          title: 'Target kickoff date',
+          description: '',
+          required: false,
+          shuffleOptions: false,
+        },
+        {
+          id: 'q_sales_goals',
+          sectionId: 'sec_sales',
+          type: 'paragraph',
+          title: 'Tell us about your goals or integration idea',
+          description: '',
+          required: true,
+          shuffleOptions: false,
+        },
+        // General branch
+        {
           id: 'q_channels',
-          sectionId: 'sec_1',
+          sectionId: 'sec_general',
           type: 'checkboxes',
           title: 'Preferred contact method',
           description: 'Select all that apply.',
@@ -84,7 +206,7 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
         },
         {
           id: 'q_msg',
-          sectionId: 'sec_1',
+          sectionId: 'sec_general',
           type: 'paragraph',
           title: 'Comments or message',
           description: '',
@@ -101,16 +223,43 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
     return {
       docId,
       schemaVersion: 1,
-      description: 'Annual Product Summit · Thursday, May 14 · 6:00 PM at Harbor Studio. Please respond by May 1.',
+      description: 'Annual Product Summit · Thursday, May 14 · 6:00 PM at Harbor Studio. Please respond by May 1 so we can reserve seating and catering.',
       theme: { ...baseTheme, primaryColor: '#009688', backgroundColor: '#E0F2F1', bannerStyle: 'geometric' },
       settings: {
         ...baseSettings,
-        confirmationMessage: 'Thanks for your RSVP! We have saved your response.',
+        confirmationMessage: 'Thanks for your RSVP! We have saved your response and will send calendar details shortly.',
       },
       sections: [
-        { id: 'sec_1', title: 'Attendance', description: 'Let us know if you can join us.', goToSectionId: null },
-        { id: 'sec_details', title: 'Event Preferences', description: 'Help us plan seating, sessions, and catering.', goToSectionId: SUBMIT_SENTINEL },
-        { id: 'sec_decline', title: 'Sorry you cannot make it', description: 'We will share the recording and summary deck afterwards.', goToSectionId: SUBMIT_SENTINEL },
+        { id: 'sec_1', title: 'Attendance', description: 'Let us know whether you can join us in person.', goToSectionId: null },
+        {
+          id: 'sec_details',
+          title: 'Event Preferences',
+          description: 'Help us plan seating, workshop tracks, and catering.',
+          goToSectionId: SUBMIT_SENTINEL,
+          branchRules: [
+            {
+              id: 'br_rsvp_group',
+              match: 'all',
+              conditions: [
+                { questionId: 'q_attending', operator: 'equals', value: 'Yes, I will be there' },
+                { questionId: 'q_guests_count', operator: 'greater_than', value: '2' },
+              ],
+              goToSectionId: 'sec_group',
+            },
+          ],
+        },
+        {
+          id: 'sec_group',
+          title: 'Group Seating Details',
+          description: 'Since you are bringing 3 or more guests, we can reserve a dedicated table together.',
+          goToSectionId: SUBMIT_SENTINEL,
+        },
+        {
+          id: 'sec_decline',
+          title: 'Sorry you cannot make it',
+          description: 'We will share the recording and summary deck afterwards.',
+          goToSectionId: SUBMIT_SENTINEL,
+        },
       ],
       questions: [
         {
@@ -121,6 +270,16 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
           description: '',
           required: true,
           shuffleOptions: false,
+        },
+        {
+          id: 'q_rsvp_email',
+          sectionId: 'sec_1',
+          type: 'short_text',
+          title: 'Confirmation email',
+          description: 'Optional — used only to send your event pass.',
+          required: false,
+          shuffleOptions: false,
+          validation: { kind: 'email', errorMessage: 'Enter a valid email address.' },
         },
         {
           id: 'q_attending',
@@ -140,10 +299,24 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
           sectionId: 'sec_details',
           type: 'short_text',
           title: 'Total guests (including you)',
-          description: 'Enter a number from 1 to 5.',
+          description: 'Enter a whole number from 1 to 5 (groups of 3+ unlock reserved seating).',
           required: true,
           shuffleOptions: false,
           validation: { kind: 'integer', min: 1, max: 5, errorMessage: 'Enter a whole number between 1 and 5.' },
+        },
+        {
+          id: 'q_track',
+          sectionId: 'sec_details',
+          type: 'dropdown',
+          title: 'Preferred breakout session',
+          description: '',
+          required: false,
+          shuffleOptions: false,
+          options: [
+            { id: 'tr_1', label: 'Real-Time CRDT Architecture' },
+            { id: 'tr_2', label: 'Design Systems at Scale' },
+            { id: 'tr_3', label: 'Spreadsheet Modeling & Analytics' },
+          ],
         },
         {
           id: 'q_arrival',
@@ -167,7 +340,17 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
             { id: 'd_2', label: 'Vegetarian' },
             { id: 'd_3', label: 'Vegan' },
             { id: 'd_4', label: 'Gluten-free' },
+            { id: 'd_5', label: 'Nut-free' },
           ],
+        },
+        {
+          id: 'q_group_names',
+          sectionId: 'sec_group',
+          type: 'paragraph',
+          title: 'Guest names & accessibility notes',
+          description: 'List the additional people joining your table so badges are ready at check-in.',
+          required: false,
+          shuffleOptions: false,
         },
         {
           id: 'q_note',
@@ -188,13 +371,40 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
     return {
       docId,
       schemaVersion: 1,
-      description: 'Takes less than 2 minutes. Your candid input helps shape our next release.',
+      description: 'Takes less than 2 minutes. Your candid input directly shapes our roadmap across Docs, Sheets, Slides, and Forms.',
       theme: { ...baseTheme, primaryColor: '#3F51B5', backgroundColor: '#ECEFF8', bannerStyle: 'solid' },
       settings: {
         ...baseSettings,
         confirmationMessage: 'Thank you for sharing your feedback with us!',
       },
-      sections: [{ id: 'sec_1', title: 'Product Feedback', description: '', goToSectionId: null }],
+      sections: [
+        {
+          id: 'sec_1',
+          title: 'Product Feedback',
+          description: 'Rate your experience across the workspace.',
+          goToSectionId: 'sec_nps',
+          branchRules: [
+            {
+              id: 'br_fb_detractor',
+              match: 'all',
+              conditions: [{ questionId: 'q_nps', operator: 'less_than', value: '3' }],
+              goToSectionId: 'sec_followup',
+            },
+          ],
+        },
+        {
+          id: 'sec_followup',
+          title: 'Help Us Fix What Slowed You Down',
+          description: 'Sorry the experience fell short—share a bit more detail so we can prioritize fixes.',
+          goToSectionId: 'sec_nps',
+        },
+        {
+          id: 'sec_nps',
+          title: 'Quick Wrap-Up',
+          description: 'One last check before you submit.',
+          goToSectionId: SUBMIT_SENTINEL,
+        },
+      ],
       questions: [
         {
           id: 'q_nps',
@@ -208,6 +418,21 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
           scaleMax: 5,
           scaleMinLabel: 'Very unsatisfied',
           scaleMaxLabel: 'Very satisfied',
+        },
+        {
+          id: 'q_role',
+          sectionId: 'sec_1',
+          type: 'dropdown',
+          title: 'Which best describes your role?',
+          description: '',
+          required: false,
+          shuffleOptions: false,
+          options: [
+            { id: 'rl_1', label: 'Engineering' },
+            { id: 'rl_2', label: 'Product / Design' },
+            { id: 'rl_3', label: 'Finance / Operations' },
+            { id: 'rl_4', label: 'Education / Research' },
+          ],
         },
         {
           id: 'q_grid',
@@ -240,6 +465,46 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
           required: false,
           shuffleOptions: false,
         },
+        // Conditional detractor follow-up
+        {
+          id: 'q_friction',
+          sectionId: 'sec_followup',
+          type: 'checkboxes',
+          title: 'Where did you run into friction?',
+          description: 'Select all that apply.',
+          required: false,
+          shuffleOptions: false,
+          options: [
+            { id: 'fr_1', label: 'Performance or loading speed' },
+            { id: 'fr_2', label: 'Offline sync or reconnecting' },
+            { id: 'fr_3', label: 'Formatting or layout tools' },
+            { id: 'fr_4', label: 'Exporting files (.docx / .xlsx / .pptx)' },
+          ],
+        },
+        {
+          id: 'q_contact_ok',
+          sectionId: 'sec_followup',
+          type: 'short_text',
+          title: 'Optional email if you would like a follow-up',
+          description: '',
+          required: false,
+          shuffleOptions: false,
+          validation: { kind: 'email', errorMessage: 'Enter a valid email address.' },
+        },
+        // Final wrap-up
+        {
+          id: 'q_recommend',
+          sectionId: 'sec_nps',
+          type: 'linear_scale',
+          title: 'How likely are you to recommend this workspace to a colleague?',
+          description: '',
+          required: false,
+          shuffleOptions: false,
+          scaleMin: 0,
+          scaleMax: 10,
+          scaleMinLabel: 'Not likely',
+          scaleMaxLabel: 'Extremely likely',
+        },
       ],
       linkedSheetId: null,
       updatedAt: now,
@@ -250,7 +515,7 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
     return {
       docId,
       schemaVersion: 1,
-      description: 'Short graded check-in covering collaborative workflows and web fundamentals.',
+      description: 'Two-part graded check-in (50 points total) covering spreadsheet functions, web protocols, CRDT sync, and collaborative shortcuts.',
       theme: { ...baseTheme, primaryColor: '#673AB7', backgroundColor: '#F0EBF8', bannerStyle: 'gradient' },
       settings: {
         ...baseSettings,
@@ -259,9 +524,23 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
         showMissedQuestions: true,
         showCorrectAnswers: true,
         showPointValues: true,
-        confirmationMessage: 'Quiz submitted! Review your score and feedback below.',
+        defaultQuestionPoints: 5,
+        confirmationMessage: 'Quiz submitted! Review your graded score, percentages, and explanations below.',
       },
-      sections: [{ id: 'sec_1', title: 'Pop Quiz', description: 'Answer each question carefully.', goToSectionId: null }],
+      sections: [
+        {
+          id: 'sec_1',
+          title: 'Part 1: Core Fundamentals',
+          description: 'Multiple-choice, partial-credit checkboxes, and key terms (30 points).',
+          goToSectionId: 'sec_2',
+        },
+        {
+          id: 'sec_2',
+          title: 'Part 2: Applied Workflows',
+          description: 'CRDT concepts, shortcuts, and short written reflection (20 points).',
+          goToSectionId: SUBMIT_SENTINEL,
+        },
+      ],
       questions: [
         {
           id: 'q_quiz_1',
@@ -280,8 +559,8 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
           quiz: {
             points: 10,
             correctAnswers: ['AVERAGE'],
-            feedbackCorrect: 'Spot on! AVERAGE adds all numeric values and divides by the count.',
-            feedbackIncorrect: 'Try AVERAGE(range) to compute the mean value.',
+            feedbackCorrect: 'Spot on! AVERAGE sums all numeric values in the range and divides by how many there are.',
+            feedbackIncorrect: 'Use AVERAGE(range) to compute the arithmetic mean.',
           },
         },
         {
@@ -289,7 +568,7 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
           sectionId: 'sec_1',
           type: 'checkboxes',
           title: 'Select all HTTP methods typically used for reading or updating records:',
-          description: 'Select both valid options.',
+          description: 'Partial credit is enabled for this question.',
           required: true,
           shuffleOptions: false,
           options: [
@@ -300,31 +579,90 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
           quiz: {
             points: 10,
             correctAnswers: ['GET', 'PATCH'],
+            partialCredit: true,
             feedbackCorrect: 'Correct! GET reads resources and PATCH applies partial updates.',
-            feedbackIncorrect: 'GET and PATCH are the standard HTTP methods here.',
+            feedbackIncorrect: 'GET and PATCH are the standard HTTP methods for reading and partially updating records.',
           },
         },
         {
           id: 'q_quiz_3',
           sectionId: 'sec_1',
           type: 'short_text',
-          title: 'What two-letter acronym stands for Comma-Separated Values?',
+          title: 'What three-letter acronym stands for Comma-Separated Values?',
           description: 'Type the acronym (case-insensitive).',
           required: true,
           shuffleOptions: false,
           quiz: {
             points: 5,
             correctAnswers: ['CSV'],
-            feedbackCorrect: 'Nice work!',
-            feedbackIncorrect: 'Expected answer: CSV (actually 3 letters, good catch!).',
+            caseSensitive: false,
+            feedbackCorrect: 'Nice work — CSV is widely used for portable tabular exports.',
+            feedbackIncorrect: 'Expected answer: CSV (Comma-Separated Values).',
+          },
+        },
+        {
+          id: 'q_quiz_drop',
+          sectionId: 'sec_1',
+          type: 'dropdown',
+          title: 'Which prefix neutralizes formula injection in exported CSV files?',
+          description: '',
+          required: true,
+          shuffleOptions: false,
+          options: [
+            { id: 'qzd_a', label: "Leading apostrophe (')" },
+            { id: 'qzd_b', label: 'Double slash (//)' },
+            { id: 'qzd_c', label: 'Percent sign (%)' },
+            { id: 'qzd_d', label: 'Dollar sign ($)' },
+          ],
+          quiz: {
+            points: 5,
+            correctAnswers: ["Leading apostrophe (')"],
+            feedbackCorrect: "Correct! Prefixing dangerous leading characters (=, +, -, @) with ' prevents spreadsheets from executing them.",
+            feedbackIncorrect: "Use a leading apostrophe (') to force spreadsheet apps to treat the cell as plain text.",
+          },
+        },
+        {
+          id: 'q_quiz_5',
+          sectionId: 'sec_2',
+          type: 'multiple_choice',
+          title: 'Why do modern offline-first editors use CRDTs like Yjs?',
+          description: '',
+          required: true,
+          shuffleOptions: true,
+          options: [
+            { id: 'qz5_a', label: 'To merge concurrent and offline edits deterministically without a central transform lock' },
+            { id: 'qz5_b', label: 'To replace browser HTML rendering with server-streamed bitmap tiles' },
+            { id: 'qz5_c', label: 'To disable local storage and force every keystroke to wait on REST polling' },
+          ],
+          quiz: {
+            points: 10,
+            correctAnswers: ['To merge concurrent and offline edits deterministically without a central transform lock'],
+            feedbackCorrect: 'Exactly! CRDTs guarantee conflict-free convergence across peers even after extended offline editing.',
+            feedbackIncorrect: 'CRDTs allow concurrent and offline changes to merge deterministically without a central OT server.',
+          },
+        },
+        {
+          id: 'q_quiz_6',
+          sectionId: 'sec_2',
+          type: 'short_text',
+          title: 'Which keyboard shortcut inserts a manual page break in Docs?',
+          description: 'Example format: Ctrl+Enter',
+          required: true,
+          shuffleOptions: false,
+          quiz: {
+            points: 5,
+            correctAnswers: ['Ctrl+Enter', 'Cmd+Enter', 'Mod+Enter'],
+            caseSensitive: false,
+            feedbackCorrect: 'Correct! Press Ctrl+Enter (or Cmd+Enter on macOS) to start a new page.',
+            feedbackIncorrect: 'Expected answer: Ctrl+Enter (or Cmd+Enter on macOS).',
           },
         },
         {
           id: 'q_quiz_4',
-          sectionId: 'sec_1',
+          sectionId: 'sec_2',
           type: 'paragraph',
           title: 'Briefly describe one shortcut or workflow you want to learn next.',
-          description: 'Manually reviewed after submission.',
+          description: 'Manually reviewed after submission (5 points).',
           required: false,
           shuffleOptions: false,
           quiz: {
@@ -337,6 +675,9 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
       updatedAt: now,
     };
   }
+
+  const extra = buildExtraFormDefinition(docId, templateId);
+  if (extra) return extra;
 
   // Default blank form
   return {

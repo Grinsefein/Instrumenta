@@ -228,6 +228,34 @@ export interface TemplateItem {
   accent: string;
   metaSummary: string;
   highlights: string[];
-  previewVariant: 'blank' | 'resume' | 'resume-modern' | 'cover-letter' | 'brief' | 'notes' | 'spec' | 'budget' | 'pnl' | 'personal' | 'pipeline' | 'schedule' | 'series-a' | 'overview' | 'review' | 'proposal' | 'roadmap' | 'form-contact' | 'form-rsvp' | 'form-feedback' | 'form-quiz';
+  previewVariant:
+    | 'blank'
+    | 'resume'
+    | 'resume-modern'
+    | 'cover-letter'
+    | 'brief'
+    | 'notes'
+    | 'spec'
+    | 'budget'
+    | 'pnl'
+    | 'personal'
+    | 'pipeline'
+    | 'schedule'
+    | 'series-a'
+    | 'overview'
+    | 'review'
+    | 'proposal'
+    | 'roadmap'
+    | 'form-contact'
+    | 'form-rsvp'
+    | 'form-feedback'
+    | 'form-quiz'
+    | 'doc-rich'
+    | 'sheet-rich'
+    | 'slide-rich'
+    | 'slide-dark'
+    | 'slide-warm'
+    | 'form-rich'
+    | 'form-quiz-rich';
   featured?: boolean;
 }
