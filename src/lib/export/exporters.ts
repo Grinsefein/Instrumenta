@@ -287,6 +287,58 @@ export function exportSheetCsv(
   downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), safeFilename(`${title}-${activeSheet.name}`, 'csv'));
 }
 
+export function exportSheetTsv(
+  title: string,
+  activeSheet: SheetMeta,
+  rawBySheet: Record<string, Record<string, string>>
+): void {
+  const engine = new FormulaEngine({ sheets: rawBySheet, defaultSheetName: activeSheet.name });
+  const rawMap = rawBySheet[activeSheet.name] ?? {};
+  let maxRow = 0;
+  let maxCol = 0;
+  for (const key of Object.keys(rawMap)) {
+    const [r, c] = key.split(':').map(Number);
+    if (r > maxRow) maxRow = r;
+    if (c > maxCol) maxCol = c;
+  }
+  const lines: string[] = [];
+  for (let r = 0; r <= maxRow; r++) {
+    const cols: string[] = [];
+    for (let c = 0; c <= maxCol; c++) {
+      cols.push(formatCellValue(engine.evaluateCell(activeSheet.name, r, c), 'general').replace(/\t|\r|\n/g, ' '));
+    }
+    lines.push(cols.join('\t'));
+  }
+  downloadBlob(new Blob([lines.join('\n') + '\n'], { type: 'text/tab-separated-values;charset=utf-8' }), safeFilename(`${title}-${activeSheet.name}`, 'tsv'));
+}
+
+export function exportSheetHtml(
+  title: string,
+  activeSheet: SheetMeta,
+  rawBySheet: Record<string, Record<string, string>>
+): void {
+  const engine = new FormulaEngine({ sheets: rawBySheet, defaultSheetName: activeSheet.name });
+  const rawMap = rawBySheet[activeSheet.name] ?? {};
+  let maxRow = 0;
+  let maxCol = 0;
+  for (const key of Object.keys(rawMap)) {
+    const [r, c] = key.split(':').map(Number);
+    if (r > maxRow) maxRow = r;
+    if (c > maxCol) maxCol = c;
+  }
+  const rowsHtml: string[] = [];
+  for (let r = 0; r <= maxRow; r++) {
+    const cellsHtml: string[] = [];
+    for (let c = 0; c <= maxCol; c++) {
+      const val = formatCellValue(engine.evaluateCell(activeSheet.name, r, c), 'general');
+      cellsHtml.push(r === 0 ? `<th>${escapeHtml(val)}</th>` : `<td>${escapeHtml(val)}</td>`);
+    }
+    rowsHtml.push(`<tr>${cellsHtml.join('')}</tr>`);
+  }
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>${escapeHtml(title)} - ${escapeHtml(activeSheet.name)}</title><style>body{font-family:system-ui,sans-serif;padding:24px;}table{border-collapse:collapse;}th,td{border:1px solid #cbd5e1;padding:6px 10px;text-align:left;font-size:13px;}th{background:#f1f5f9;font-weight:600;}</style></head><body><h1>${escapeHtml(title)} — ${escapeHtml(activeSheet.name)}</h1><table>${rowsHtml.join('')}</table></body></html>`;
+  downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), safeFilename(`${title}-${activeSheet.name}`, 'html'));
+}
+
 export async function exportSheetXlsx(
   title: string,
   sheets: SheetMeta[],
@@ -517,4 +569,24 @@ export function exportSlideSvg(title: string, slide: SlidePage, theme: SlideThem
 export function exportSlidesJson(title: string, slides: SlidePage[], themeId: string): void {
   const payload = JSON.stringify({ title, themeId, slides }, null, 2);
   downloadBlob(new Blob([payload], { type: 'application/json;charset=utf-8' }), safeFilename(title, 'json'));
+}
+
+export function exportSlidesTxt(title: string, slides: SlidePage[]): void {
+  const blocks = slides.map((s, idx) => {
+    const lines = [`=== Slide ${idx + 1}${s.skipped ? ' (skipped)' : ''} ===`];
+    for (const el of s.elements) {
+      if (el.type === 'text' && el.text?.trim()) {
+        lines.push(el.text.trim());
+      } else if (el.type === 'table' && el.tableData?.length) {
+        for (const row of el.tableData) {
+          lines.push(row.join('\t'));
+        }
+      }
+    }
+    if (s.notes?.trim()) {
+      lines.push(`[Notes] ${s.notes.trim()}`);
+    }
+    return lines.join('\n');
+  });
+  downloadBlob(new Blob([blocks.join('\n\n') + '\n'], { type: 'text/plain;charset=utf-8' }), safeFilename(title, 'txt'));
 }

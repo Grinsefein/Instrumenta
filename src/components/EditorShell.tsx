@@ -180,10 +180,10 @@ export function EditorShell({
   return (
     <div className="flex flex-col h-screen w-full overflow-hidden bg-[#F8FAFD] text-[#1F1F1F]">
       {/* Material 3 Editor Header */}
-      <header className="no-print bg-[#F8FAFD] px-3 pt-2 pb-1 shrink-0 z-30">
-        <div className="flex items-center justify-between gap-2 min-h-[44px]">
-          {/* Left: Back + Glyph + Title/Status + Menus */}
-          <div className="flex items-center gap-2 min-w-0 flex-1">
+      <header className="no-print bg-[#F8FAFD] px-3 pt-2 pb-1 shrink-0 relative z-[45]">
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 min-h-[44px] relative z-20">
+          {/* Left: Back + Glyph + Title/Status */}
+          <div className="flex items-center gap-2 min-w-0 col-start-1 row-start-1">
             <button
               type="button"
               onClick={onBack}
@@ -288,10 +288,15 @@ export function EditorShell({
                   </span>
                 )}
               </div>
+            </div>
+          </div>
 
-              {/* Compact Material 3 Menu Bar with Nested Submenus */}
-              <div ref={menuRef} className="hidden md:flex items-center gap-0.5 mt-0.5 h-[24px]">
-                {menus.map((menu, idx) => (
+          {/* Compact Material 3 Menu Bar with Nested Submenus */}
+          <div
+            ref={menuRef}
+            className="hidden md:flex items-center gap-0.5 mt-0.5 h-[24px] col-span-2 lg:col-span-1 col-start-1 row-start-2 lg:pl-[76px]"
+          >
+            {menus.map((menu, idx) => (
                   <div key={`${menu.label}-${idx}`} className="relative">
                     <button
                       type="button"
@@ -307,7 +312,7 @@ export function EditorShell({
                           setOpenSubPath(null);
                         }
                       }}
-                      className={`px-1.5 lg:px-2 py-0.5 text-[12px] lg:text-[13px] rounded-md transition-colors whitespace-nowrap leading-5 ${
+                      className={`px-1 lg:px-2 py-0.5 text-[11px] lg:text-[13px] rounded-md transition-colors whitespace-nowrap leading-5 ${
                         openMenuIdx === idx
                           ? 'bg-[#E1E7F0] text-[#1F1F1F] font-medium'
                           : 'text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F]'
@@ -413,12 +418,10 @@ export function EditorShell({
                     )}
                   </div>
                 ))}
-              </div>
-            </div>
           </div>
 
           {/* Right: Language + Collaborator Avatars + History + Comments + Custom + Share */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0 col-start-2 row-start-1 lg:row-span-2 self-center">
             <div className="hidden sm:flex">
               <LanguageSwitcher compact />
             </div>
@@ -505,7 +508,7 @@ export function EditorShell({
         {toolbar && (
           <div
             style={{ backgroundColor: accent.pillBg }}
-            className="mt-1.5 mb-1 min-h-[38px] px-3 py-1 rounded-full flex items-center gap-1 overflow-x-auto thin-scrollbar"
+            className="relative z-10 mt-1.5 mb-1 min-h-[38px] px-3 py-1 rounded-full flex items-center gap-1 overflow-x-auto thin-scrollbar"
           >
             {toolbar}
           </div>

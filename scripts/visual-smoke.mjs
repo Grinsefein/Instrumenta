@@ -512,6 +512,55 @@ async function main() {
         console.log('    ✓ Docs 8-menu bar & nested flyout submenus verified');
       }
 
+      if (ed.name === 'Sheets') {
+        const expectedMenus = ['file', 'edit', 'view', 'insert', 'format', 'data', 'tools', 'extensions', 'help'];
+        for (const m of expectedMenus) {
+          const count = await page.locator(`[data-testid="menubar-${m}"]`).count();
+          assert.equal(count, 1, `Missing Sheets top-bar menu: ${m}`);
+        }
+        await page.click('[data-testid="menubar-file"]');
+        await page.waitForTimeout(150);
+        await page.getByRole('menuitem', { name: 'Download' }).hover();
+        await page.waitForTimeout(180);
+        const xlsxVisible = await page.getByRole('menuitem', { name: /Excel/i }).isVisible();
+        assert.ok(xlsxVisible, 'Sheets File > Download nested flyout submenu did not render');
+        await page.screenshot({ path: path.join(OUT_DIR, 'editor-sheets-menus.png') });
+        await page.keyboard.press('Escape');
+        await page.waitForTimeout(100);
+        // Verify Data > Split text or Format > Alignment flyout
+        await page.click('[data-testid="menubar-format"]');
+        await page.waitForTimeout(150);
+        await page.getByRole('menuitem', { name: 'Number' }).hover();
+        await page.waitForTimeout(150);
+        assert.ok(await page.getByRole('menuitem', { name: /Currency/i }).isVisible(), 'Sheets Format > Number flyout missing');
+        await page.keyboard.press('Escape');
+        console.log('    ✓ Sheets 9-menu bar & nested flyout submenus verified');
+      }
+
+      if (ed.name === 'Slides') {
+        const expectedMenus = ['file', 'edit', 'view', 'insert', 'format', 'slide', 'arrange', 'tools', 'extensions', 'help'];
+        for (const m of expectedMenus) {
+          const count = await page.locator(`[data-testid="menubar-${m}"]`).count();
+          assert.equal(count, 1, `Missing Slides top-bar menu: ${m}`);
+        }
+        await page.click('[data-testid="menubar-slide"]');
+        await page.waitForTimeout(150);
+        await page.getByRole('menuitem', { name: 'Apply layout' }).hover();
+        await page.waitForTimeout(180);
+        const twoColVisible = await page.getByRole('menuitem', { name: /Two columns/i }).isVisible();
+        assert.ok(twoColVisible, 'Slides Slide > Apply layout nested flyout submenu did not render');
+        await page.screenshot({ path: path.join(OUT_DIR, 'editor-slides-menus.png') });
+        await page.keyboard.press('Escape');
+        await page.waitForTimeout(100);
+        // Verify Arrange > Order flyout
+        await page.click('[data-testid="menubar-arrange"]');
+        await page.waitForTimeout(150);
+        const orderVisible = await page.getByRole('menuitem', { name: 'Order' }).isVisible();
+        assert.ok(orderVisible, 'Slides Arrange > Order menu item missing');
+        await page.keyboard.press('Escape');
+        console.log('    ✓ Slides 10-menu bar & nested flyout submenus verified');
+      }
+
       console.log(`    ✓ ${ed.name} desktop layout verified (no overflow)`);
     }
 
@@ -552,7 +601,7 @@ async function main() {
         if (maxW > metrics.innerW + 2) {
           overflowIssues.push(`${vp.name}/${r.name}: scrollW=${maxW} > innerW=${metrics.innerW}`);
         }
-        if (r.name === 'home' || r.name === 'docs' || r.name === 'forms') {
+        if (r.name === 'home' || r.name === 'docs' || r.name === 'forms' || (vp.name === 'tablet' && (r.name === 'sheets' || r.name === 'slides'))) {
           await vpPage.screenshot({ path: path.join(OUT_DIR, `${vp.name}-${r.name}.png`) });
         }
         console.log(`    ✓ ${vp.name} (${vp.width}x${vp.height}) ${r.name}: scrollW=${maxW} / ${metrics.innerW}`);

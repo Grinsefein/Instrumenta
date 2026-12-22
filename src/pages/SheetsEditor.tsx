@@ -43,9 +43,18 @@ import { ChartView } from '../components/ChartView';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
 import { useI18n } from '../lib/i18n';
+import { useSnackbar } from '../components/expressive/SnackbarProvider';
+import { apiFetch } from '../lib/auth';
 import { ExpressiveColorPicker } from '../components/expressive/ExpressiveColorPicker';
 import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
 import { MobileFloatingToolbar } from '../components/expressive/MobileFloatingToolbar';
+import {
+  SheetsMenuDialogs,
+  type SheetsDialogKind,
+  type SheetsNamedRange,
+  type SheetsViewSettings,
+} from '../components/sheets/SheetsMenuDialogs';
+import { buildSheetsMenus } from '../lib/sheets/buildSheetsMenus';
 import {
   FormulaEngine,
   addressFromRowCol,
@@ -72,6 +81,7 @@ import type {
   CellData,
   CellStyle,
   ChartType,
+  ConditionalRule,
   DocMeta,
   DocRole,
   SheetChart,
@@ -80,6 +90,22 @@ import type {
   UserProfile,
 } from '../lib/types';
 import type { WorkspaceSession } from '../lib/crdt/workspaceDoc';
+
+const SHEETS_PREFS_KEY = 'workdesk_sheets_prefs_v1';
+const COMMON_TYPOS: Record<string, string> = {
+  teh: 'the',
+  recieve: 'receive',
+  occured: 'occurred',
+  seperate: 'separate',
+  definately: 'definitely',
+  accomodate: 'accommodate',
+  untill: 'until',
+  wich: 'which',
+  becuase: 'because',
+  totoal: 'total',
+  revanue: 'revenue',
+  buget: 'budget',
+};
 
 const ROW_HEIGHT = 28;
 const DEFAULT_COL_WIDTH = 112;
@@ -197,6 +223,7 @@ function SheetsEditorInner({
   onToggleOffline,
 }: InnerProps) {
   const { t } = useI18n();
+  const { showSnackbar } = useSnackbar();
   const canEdit = role === 'owner' || role === 'editor';
   const ydoc = session.doc;
   const undoManagerRef = useRef<Y.UndoManager | null>(null);
@@ -242,6 +269,29 @@ function SheetsEditorInner({
   const [newChartValues, setNewChartValues] = useState('C2:C7');
   const [resizingCol, setResizingCol] = useState<{ col: number; startX: number; startW: number } | null>(null);
   const [scrollState, setScrollState] = useState({ top: 0, left: 0, h: 600, w: 1100 });
+  const [activeDialog, setActiveDialog] = useState<SheetsDialogKind>(null);
+  const [copiedStyle, setCopiedStyle] = useState<CellStyle | null>(null);
+  const [namedRanges, setNamedRanges] = useState<SheetsNamedRange[]>([]);
+  const [viewSettings, setViewSettings] = useState<SheetsViewSettings>(() => {
+    const defaults: SheetsViewSettings = {
+      showFormulaBar: true,
+      showGridlines: true,
+      showFormulas: false,
+      zoom: 100,
+      formulaAutocomplete: true,
+      showStatusBar: true,
+      locale: 'United States (en-US)',
+      timezone: 'UTC',
+      recalcMode: 'change',
+      iterativeCalc: false,
+    };
+    try {
+      const raw = localStorage.getItem(SHEETS_PREFS_KEY);
+      return raw ? { ...defaults, ...(JSON.parse(raw) as Partial<SheetsViewSettings>) } : defaults;
+    } catch {
+      return defaults;
+    }
+  });
   const gridContainerRef = useRef<HTMLDivElement | null>(null);
   const editInputRef = useRef<HTMLInputElement | null>(null);
   const formulaBarRef = useRef<HTMLInputElement | null>(null);
@@ -1301,71 +1351,501 @@ function SheetsEditorInner({
 
   const totalHeight = HEADER_ROW_H + activeSheet.rowCount * ROW_HEIGHT;
 
-  const menus = useMemo<MenuDefinition[]>(
-    () => [
-      {
-        label: t('menuFile'),
-        items: [
-          { label: t('newFile'), onClick: () => onNavigate('/sheets') },
-          { label: 'Import CSV / Excel (.xlsx)…', onClick: () => fileInputRef.current?.click(), disabled: !canEdit, dividerBefore: true },
-          { label: 'Download Excel (.xlsx)', onClick: () => exportSheetXlsx(meta.title, sheets, rawBySheetName), dividerBefore: true },
-          { label: 'Download CSV (.csv)', onClick: () => exportSheetCsv(meta.title, activeSheet, rawBySheetName, sheets) },
-          { label: t('printPdf'), onClick: () => window.print() },
-          { label: t('versionHistory'), onClick: () => toggleRightPanel('history'), dividerBefore: true },
-        ],
-      },
-      {
-        label: t('menuEdit'),
-        items: [
-          { label: t('undo'), shortcut: 'Ctrl+Z', onClick: () => undoManagerRef.current?.undo(), disabled: !canEdit },
-          { label: t('redo'), shortcut: 'Ctrl+Y', onClick: () => undoManagerRef.current?.redo(), disabled: !canEdit },
-          { label: t('cut'), shortcut: 'Ctrl+X', onClick: cutSelection, disabled: !canEdit, dividerBefore: true },
-          { label: t('copy'), shortcut: 'Ctrl+C', onClick: copySelection },
-          { label: t('paste'), shortcut: 'Ctrl+V', onClick: pasteSelection, disabled: !canEdit },
-          { label: t('sheetsAutoFillHint'), onClick: handleFillDown, disabled: !canEdit, dividerBefore: true },
-          { label: t('sheetsClearCells'), onClick: clearSelection, disabled: !canEdit },
-        ],
-      },
-      {
-        label: t('menuView'),
-        items: [
-          {
-            label: t('sheetsFreezeRow'),
-            onClick: () => updateSheetMeta(activeSheet.id, { frozenRows: activeSheet.frozenRows > 0 ? 0 : 1 }),
-            disabled: !canEdit,
-          },
-          {
-            label: activeSheet.rowCount >= 50000 ? '1,000 Zeilen' : '50,000 Zeilen',
-            onClick: () => updateSheetMeta(activeSheet.id, { rowCount: activeSheet.rowCount >= 50000 ? 1000 : 50000 }),
-            disabled: !canEdit,
-          },
-          { label: t('sheetsCharts'), onClick: () => toggleRightPanel('charts'), dividerBefore: true },
-        ],
-      },
-      {
-        label: t('menuInsert'),
-        items: [
-          { label: t('sheetsCharts'), onClick: () => setChartModalOpen(true), disabled: !canEdit },
-          { label: t('sheetsAddSheet'), onClick: addSheet, disabled: !canEdit },
-          { label: t('sheetsInsertRowAbove'), onClick: () => insertRowAt(selected.row), disabled: !canEdit, dividerBefore: true },
-          { label: t('sheetsInsertRowBelow'), onClick: () => insertRowAt(selected.row + 1), disabled: !canEdit },
-        ],
-      },
-      {
-        label: t('menuData'),
-        items: [
-          { label: t('sheetsSortAsc'), onClick: () => sortActiveColumn(true), disabled: !canEdit },
-          { label: t('sheetsSortDesc'), onClick: () => sortActiveColumn(false), disabled: !canEdit },
-          {
-            label: t('sheetsFilter'),
-            onClick: () => updateSheetMeta(activeSheet.id, { filterEnabled: !activeSheet.filterEnabled }),
-            disabled: !canEdit,
-          },
-        ],
-      },
-    ],
+  useEffect(() => {
+    try {
+      localStorage.setItem(SHEETS_PREFS_KEY, JSON.stringify(viewSettings));
+    } catch {
+      // ignore storage errors
+    }
+  }, [viewSettings]);
+
+  const updateViewSettings = useCallback((patch: Partial<SheetsViewSettings>) => {
+    setViewSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const insertColAt = (targetCol: number) => {
+    if (!canEdit) return;
+    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    ydoc.transact(() => {
+      const sm = root.get(activeSheet.id);
+      if (!(sm instanceof Y.Map)) return;
+      const entries: [number, number, CellData][] = [];
+      sm.forEach((val, key) => {
+        const [r, c] = key.split(':').map(Number);
+        entries.push([r, c, val as CellData]);
+      });
+      sm.clear();
+      for (const [r, c, val] of entries) {
+        sm.set(cellKey(r, c >= targetCol ? c + 1 : c), val);
+      }
+    });
+  };
+
+  const deleteColAt = (targetCol: number) => {
+    if (!canEdit) return;
+    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    ydoc.transact(() => {
+      const sm = root.get(activeSheet.id);
+      if (!(sm instanceof Y.Map)) return;
+      const entries: [number, number, CellData][] = [];
+      sm.forEach((val, key) => {
+        const [r, c] = key.split(':').map(Number);
+        if (c === targetCol) return;
+        entries.push([r, c > targetCol ? c - 1 : c, val as CellData]);
+      });
+      sm.clear();
+      for (const [r, c, val] of entries) {
+        sm.set(cellKey(r, c), val);
+      }
+    });
+  };
+
+  const clearSelectionFormatting = () => {
+    if (!canEdit) return;
+    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    ydoc.transact(() => {
+      const sm = root.get(activeSheet.id);
+      if (!(sm instanceof Y.Map)) return;
+      for (let r = selR1; r <= selR2; r++) {
+        for (let c = selC1; c <= selC2; c++) {
+          const key = cellKey(r, c);
+          const cur = sm.get(key) as CellData | undefined;
+          if (cur) sm.set(key, { value: cur.value });
+        }
+      }
+    });
+  };
+
+  const copySelectionWithStyle = () => {
+    copySelection();
+    if (activeCellData?.style) setCopiedStyle({ ...activeCellData.style });
+  };
+
+  const pasteValuesOnly = () => {
+    if (!canEdit) return;
+    navigator.clipboard
+      ?.readText()
+      .then((txt) => {
+        const rows = parseTsv(txt);
+        const root = ydoc.getMap<Y.Map<unknown>>('cells');
+        ydoc.transact(() => {
+          let sm = root.get(activeSheet.id);
+          if (!(sm instanceof Y.Map)) {
+            sm = new Y.Map<unknown>();
+            root.set(activeSheet.id, sm);
+          }
+          rows.forEach((row, dr) => {
+            row.forEach((val, dc) => {
+              const key = cellKey(selected.row + dr, selected.col + dc);
+              const existing = sm!.get(key) as CellData | undefined;
+              sm!.set(key, { value: val, style: existing?.style });
+            });
+          });
+        });
+      })
+      .catch(() => showSnackbar({ message: 'Clipboard blocked by browser.', tone: 'info' }));
+  };
+
+  const pasteFormatOnly = () => {
+    if (!canEdit || !copiedStyle) {
+      showSnackbar({ message: 'Copy a styled cell first.', tone: 'info' });
+      return;
+    }
+    applyStyleToSelection(copiedStyle);
+  };
+
+  const pasteTranspose = () => {
+    if (!canEdit) return;
+    navigator.clipboard
+      ?.readText()
+      .then((txt) => {
+        const rows = parseTsv(txt);
+        ydoc.transact(() => {
+          rows.forEach((row, dr) => {
+            row.forEach((val, dc) => {
+              setCellValue(selected.row + dc, selected.col + dr, val);
+            });
+          });
+        });
+      })
+      .catch(() => showSnackbar({ message: 'Clipboard blocked by browser.', tone: 'info' }));
+  };
+
+  const insertPrebuiltTable = (kind: 'tracker' | 'budget' | 'roster') => {
+    if (!canEdit) return;
+    const data: Record<typeof kind, string[][]> = {
+      tracker: [
+        ['Task', 'Owner', 'Status', 'Due', 'Priority'],
+        ['Finalize layout', user.name, 'Done', 'Q1 W2', 'High'],
+        ['Sync validation', user.name, 'In Progress', 'Q1 W3', 'Medium'],
+        ['Release review', 'Team', 'Planned', 'Q1 W4', 'High'],
+      ],
+      budget: [
+        ['Category', 'Planned', 'Actual', 'Variance'],
+        ['Infrastructure', '1200', '1140', '=B2-C2'],
+        ['Design', '850', '920', '=B3-C3'],
+        ['Marketing', '2400', '2150', '=B4-C4'],
+        ['Total', '=SUM(B2:B4)', '=SUM(C2:C4)', '=SUM(D2:D4)'],
+      ],
+      roster: [
+        ['Name', 'Role', 'Department', 'Status'],
+        [user.name, 'Lead', 'Product', 'Active'],
+        ['Alex Rivera', 'Engineer', 'Platform', 'Active'],
+        ['Samira Chen', 'Designer', 'Design', 'Active'],
+      ],
+    };
+    const rows = data[kind];
+    ydoc.transact(() => {
+      rows.forEach((row, dr) => {
+        row.forEach((val, dc) => {
+          const r = selected.row + dr;
+          const c = selected.col + dc;
+          setCellValue(r, c, val);
+          if (dr === 0) {
+            const root = ydoc.getMap<Y.Map<unknown>>('cells');
+            const sm = root.get(activeSheet.id);
+            if (sm instanceof Y.Map) {
+              const cur = sm.get(cellKey(r, c)) as CellData | undefined;
+              sm.set(cellKey(r, c), { value: cur?.value ?? val, style: { ...cur?.style, bold: true, bg: '#E6F4EA', color: '#0D5524' } });
+            }
+          }
+        });
+      });
+    });
+    showSnackbar({ message: 'Inserted prebuilt table.', tone: 'success' });
+  };
+
+  const removeDuplicateRows = () => {
+    if (!canEdit) return;
+    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    const sm = root.get(activeSheet.id);
+    if (!(sm instanceof Y.Map)) return;
+    const rowsMap = new Map<number, Map<number, CellData>>();
+    let maxCol = 0;
+    sm.forEach((v, k) => {
+      const [r, c] = k.split(':').map(Number);
+      if (!rowsMap.has(r)) rowsMap.set(r, new Map());
+      rowsMap.get(r)!.set(c, v as CellData);
+      if (c > maxCol) maxCol = c;
+    });
+    const seen = new Set<string>();
+    const kept: Map<number, CellData>[] = [];
+    let removed = 0;
+    Array.from(rowsMap.keys()).sort((a, b) => a - b).forEach((r) => {
+      const cols = rowsMap.get(r)!;
+      const sig = Array.from({ length: maxCol + 1 }, (_, c) => (cols.get(c)?.value ?? '').trim()).join('\x1f');
+      if (seen.has(sig)) {
+        removed += 1;
+      } else {
+        seen.add(sig);
+        kept.push(cols);
+      }
+    });
+    if (removed > 0) {
+      ydoc.transact(() => {
+        sm.clear();
+        kept.forEach((cols, newR) => {
+          cols.forEach((data, c) => sm.set(cellKey(newR, c), data));
+        });
+      });
+    }
+    showSnackbar({ message: removed > 0 ? `Removed ${removed} duplicate row(s).` : 'No duplicate rows found.', tone: 'info' });
+  };
+
+  const trimWhitespaceInSheet = () => {
+    if (!canEdit) return;
+    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    const sm = root.get(activeSheet.id);
+    if (!(sm instanceof Y.Map)) return;
+    let changed = 0;
+    ydoc.transact(() => {
+      sm.forEach((v, k) => {
+        const cur = v as CellData;
+        if (typeof cur?.value === 'string') {
+          const nextVal = cur.value.trim().replace(/\s{2,}/g, ' ');
+          if (nextVal !== cur.value) {
+            sm.set(k, { ...cur, value: nextVal });
+            changed += 1;
+          }
+        }
+      });
+    });
+    showSnackbar({ message: changed > 0 ? `Trimmed whitespace in ${changed} cell(s).` : 'No extra whitespace found.', tone: 'info' });
+  };
+
+  const splitSelectedColumn = (delimiter: string) => {
+    if (!canEdit) return;
+    ydoc.transact(() => {
+      for (let r = selR1; r <= selR2; r++) {
+        const cur = activeSheetCells[cellKey(r, selC1)]?.value ?? '';
+        if (!cur || cur.startsWith('=')) continue;
+        const parts = cur.split(delimiter).map((p) => p.trim());
+        if (parts.length > 1) {
+          parts.forEach((part, offset) => setCellValue(r, selC1 + offset, part));
+        }
+      }
+    });
+    showSnackbar({ message: 'Split text into columns.', tone: 'success' });
+  };
+
+  const toggleAlternatingColors = () => {
+    if (!canEdit) return;
+    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    ydoc.transact(() => {
+      let sm = root.get(activeSheet.id);
+      if (!(sm instanceof Y.Map)) {
+        sm = new Y.Map<unknown>();
+        root.set(activeSheet.id, sm);
+      }
+      const maxR = selR2 > selR1 ? selR2 : Math.max(selR1 + 9, 9);
+      const maxC = selC2 > selC1 ? selC2 : Math.max(selC1 + 4, 4);
+      for (let r = selR1; r <= maxR; r++) {
+        for (let c = selC1; c <= maxC; c++) {
+          const key = cellKey(r, c);
+          const cur = (sm.get(key) as CellData | undefined) ?? { value: '' };
+          const bg = r === selR1 ? '#E6F4EA' : (r - selR1) % 2 === 1 ? '#F8FAFD' : '#FFFFFF';
+          sm.set(key, { ...cur, style: { ...cur.style, bg, bold: r === selR1 ? true : cur.style?.bold } });
+        }
+      }
+    });
+  };
+
+  const handleAddConditionalRule = (rule: Omit<ConditionalRule, 'id'>) => {
+    if (!canEdit) return;
+    const next = [...(activeSheet.conditionalRules ?? []), { ...rule, id: uid('cf') }];
+    updateSheetMeta(activeSheet.id, { conditionalRules: next });
+  };
+
+  const handleDeleteConditionalRule = (id: string) => {
+    if (!canEdit) return;
+    const next = (activeSheet.conditionalRules ?? []).filter((r) => r.id !== id);
+    updateSheetMeta(activeSheet.id, { conditionalRules: next });
+  };
+
+  const handleApplyValidation = (options: string[]) => {
+    if (!canEdit) return;
+    applyStyleToSelection({ validation: options.length > 0 ? options : undefined });
+    showSnackbar({ message: options.length > 0 ? 'Dropdown validation applied.' : 'Validation removed.', tone: 'success' });
+  };
+
+  const handleFindReplace = (find: string, replace: string, replaceAll: boolean) => {
+    const q = find.toLowerCase();
+    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    const sm = root.get(activeSheet.id);
+    if (!(sm instanceof Y.Map)) return 0;
+    let matches = 0;
+    let firstMatch: { r: number; c: number } | null = null;
+    const updates: [string, CellData][] = [];
+    sm.forEach((v, k) => {
+      const cur = v as CellData;
+      if (typeof cur?.value === 'string' && cur.value.toLowerCase().includes(q)) {
+        matches += 1;
+        const [r, c] = k.split(':').map(Number);
+        if (!firstMatch) firstMatch = { r, c };
+        if (replaceAll && canEdit) {
+          const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          updates.push([k, { ...cur, value: cur.value.replace(new RegExp(escaped, 'gi'), replace) }]);
+        }
+      }
+    });
+    if (updates.length > 0) {
+      ydoc.transact(() => {
+        updates.forEach(([k, val]) => sm.set(k, val));
+      });
+    }
+    if (firstMatch) {
+      setSelected({ row: (firstMatch as { r: number; c: number }).r, col: (firstMatch as { r: number; c: number }).c });
+      setRangeEnd({ row: (firstMatch as { r: number; c: number }).r, col: (firstMatch as { r: number; c: number }).c });
+    }
+    return matches;
+  };
+
+  const handleRunMacro = (macro: 'header' | 'sample' | 'cleanup') => {
+    if (macro === 'header') {
+      ydoc.transact(() => {
+        const root = ydoc.getMap<Y.Map<unknown>>('cells');
+        const sm = root.get(activeSheet.id);
+        if (!(sm instanceof Y.Map)) return;
+        for (let c = 0; c < Math.min(activeSheet.colCount, 12); c++) {
+          const key = cellKey(selected.row, c);
+          const cur = (sm.get(key) as CellData | undefined) ?? { value: '' };
+          if (cur.value) sm.set(key, { ...cur, style: { ...cur.style, bold: true, bg: '#E6F4EA', color: '#0D5524' } });
+        }
+      });
+      showSnackbar({ message: 'Formatted header row.', tone: 'success' });
+    } else if (macro === 'sample') {
+      insertPrebuiltTable('budget');
+    } else {
+      trimWhitespaceInSheet();
+    }
+  };
+
+  const handleCreateNewSheetFile = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/docs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'sheet', title: 'Untitled spreadsheet', ownerName: user.name, ownerEmail: user.email }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { doc: DocMeta };
+        onNavigate(`/sheets/${data.doc.id}`);
+      }
+    } catch {
+      showSnackbar({ message: 'Could not create spreadsheet.', tone: 'error' });
+    }
+  }, [user.name, user.email, onNavigate, showSnackbar]);
+
+  const handleMakeSheetCopy = useCallback(async () => {
+    try {
+      const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}/duplicate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actorName: user.name, actorEmail: user.email }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { doc: DocMeta };
+        onNavigate(`/sheets/${data.doc.id}`);
+      }
+    } catch {
+      showSnackbar({ message: 'Could not duplicate spreadsheet.', tone: 'error' });
+    }
+  }, [meta.id, user.name, user.email, onNavigate, showSnackbar]);
+
+  const handleConfirmSheetDelete = useCallback(async () => {
+    try {
+      const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trashed: true }),
+      });
+      if (res.ok) {
+        showSnackbar({ message: `Moved “${meta.title}” to Trash.`, tone: 'info' });
+        onNavigate('/sheets');
+      }
+    } catch {
+      showSnackbar({ message: 'Could not move spreadsheet to Trash.', tone: 'error' });
+    }
+  }, [meta.id, meta.title, onNavigate, showSnackbar]);
+
+  const spellIssues = useMemo(() => {
+    const issues: { addr: string; word: string; suggestion: string }[] = [];
+    for (const [key, cell] of Object.entries(activeSheetCells)) {
+      const val = cell?.value ?? '';
+      if (!val || val.startsWith('=')) continue;
+      for (const word of val.split(/\s+/)) {
+        const clean = word.replace(/[^a-zA-Z]/g, '').toLowerCase();
+        if (COMMON_TYPOS[clean]) {
+          const [r, c] = key.split(':').map(Number);
+          issues.push({ addr: addressFromRowCol(r, c), word: clean, suggestion: COMMON_TYPOS[clean] });
+        }
+      }
+    }
+    return issues.slice(0, 20);
+  }, [activeSheetCells]);
+
+  const handleApplySpellFix = (addr: string, fromWord: string, toWord: string) => {
+    const pos = parseCellAddress(addr);
+    if (!pos) return;
+    const cur = activeSheetCells[cellKey(pos.row, pos.col)]?.value ?? '';
+    setCellValue(pos.row, pos.col, cur.replace(new RegExp(`\\b${fromWord}\\b`, 'gi'), toWord));
+  };
+
+  // Global Sheets top-bar keyboard shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (e.altKey && e.key === '/') {
+        e.preventDefault();
+        setActiveDialog('menuSearch');
+      } else if (mod && e.key === '/') {
+        e.preventDefault();
+        setActiveDialog('shortcuts');
+      } else if (mod && !e.shiftKey && !e.altKey && (e.key === 'h' || e.key === 'H')) {
+        e.preventDefault();
+        setActiveDialog('findReplace');
+      } else if (mod && e.key === '\\') {
+        e.preventDefault();
+        clearSelectionFormatting();
+      } else if (e.shiftKey && e.key === 'F11') {
+        e.preventDefault();
+        addSheet();
+      } else if (mod && e.altKey && (e.key === 'm' || e.key === 'M')) {
+        e.preventDefault();
+        toggleRightPanel('comments');
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [t, meta.title, sheets, activeSheet, rawBySheetName, canEdit, selected.row]
+  }, [canEdit, selR1, selR2, selC1, selC2, activeSheet.id]);
+
+  const menus = useMemo<MenuDefinition[]>(
+    () =>
+      buildSheetsMenus({
+        meta,
+        sheets,
+        activeSheet,
+        rawBySheetName,
+        selectedRow: selected.row,
+        selectedCol: selected.col,
+        settings: viewSettings,
+        canEdit,
+        userName: user.name,
+        t,
+        onNavigate,
+        onUpdateSettings: updateViewSettings,
+        onUpdateSheetMeta: updateSheetMeta,
+        onOpenDialog: setActiveDialog,
+        onCreateNewSheetFile: () => void handleCreateNewSheetFile(),
+        onMakeCopy: () => void handleMakeSheetCopy(),
+        onOpenImport: () => fileInputRef.current?.click(),
+        onOpenShare: () => setShareOpen(true),
+        onOpenHistory: () => toggleRightPanel('history'),
+        onOpenComments: () => toggleRightPanel('comments'),
+        onOpenCharts: () => toggleRightPanel('charts'),
+        onOpenChartModal: () => setChartModalOpen(true),
+        onJumpRename: () => document.querySelector<HTMLButtonElement>('[data-testid="editor-title-btn"]')?.click(),
+        onUndo: () => undoManagerRef.current?.undo(),
+        onRedo: () => undoManagerRef.current?.redo(),
+        onCut: cutSelection,
+        onCopy: copySelectionWithStyle,
+        onPaste: pasteSelection,
+        onPasteValues: pasteValuesOnly,
+        onPasteFormat: pasteFormatOnly,
+        onPasteTranspose: pasteTranspose,
+        onClearValues: clearSelection,
+        onClearFormatting: clearSelectionFormatting,
+        onDeleteRow: deleteRowAt,
+        onDeleteCol: deleteColAt,
+        onInsertRowAbove: () => insertRowAt(selected.row),
+        onInsertRowBelow: () => insertRowAt(selected.row + 1),
+        onInsertColLeft: () => insertColAt(selected.col),
+        onInsertColRight: () => insertColAt(selected.col + 1),
+        onAddSheetTab: addSheet,
+        onInsertPrebuiltTable: insertPrebuiltTable,
+        onInsertFormula: (fn) => {
+          setDraftValue(`=${fn}(`);
+          setEditing(true);
+          editingSourceRef.current = 'bar';
+          setTimeout(() => formulaBarRef.current?.focus(), 20);
+        },
+        onInsertCheckbox: () => setCellValue(selected.row, selected.col, '☐ '),
+        onInsertSmartChip: (val) => setCellValue(selected.row, selected.col, val),
+        onApplyStyle: applyStyleToSelection,
+        onSortColumn: sortActiveColumn,
+        onRemoveDuplicates: removeDuplicateRows,
+        onTrimWhitespace: trimWhitespaceInSheet,
+        onToggleAlternatingColors: toggleAlternatingColors,
+        onRunMacro: handleRunMacro,
+        onToggleFullscreen: () => {
+          if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+          else document.exitFullscreen?.().catch(() => {});
+        },
+        onNotify: (msg) => showSnackbar({ message: msg, tone: 'info' }),
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [t, meta, sheets, activeSheet, rawBySheetName, canEdit, selected.row, selected.col, viewSettings, user.name]
   );
 
   const openCommentsCount = threads.filter((th) => th.status === 'open').length;
@@ -1520,7 +2000,8 @@ function SheetsEditorInner({
 
       <div className="flex-1 min-w-0 flex flex-col bg-white overflow-hidden border-t border-[#E1E3E1]">
         {/* Editable Name Box + Colored Formula Bar */}
-        <div className="no-print h-9 border-b border-[#E1E3E1] flex items-center bg-white shrink-0 relative z-40">
+        {viewSettings.showFormulaBar && (
+        <div className="no-print h-9 border-b border-[#E1E3E1] flex items-center bg-white shrink-0 relative z-20">
           <input
             aria-label={t('sheetsNameBox')}
             value={nameBoxDraft}
@@ -1600,7 +2081,7 @@ function SheetsEditorInner({
           </div>
 
           {/* Formula autocomplete popup & active function helper tooltip */}
-          {acVisible && acState && (
+          {viewSettings.formulaAutocomplete && acVisible && acState && (
             <div className="absolute left-3 sm:left-28 top-full mt-1 z-40">
               <FormulaAutocompletePopup
                 matches={acState.matches}
@@ -1611,7 +2092,7 @@ function SheetsEditorInner({
             </div>
           )}
 
-          {helperVisible && activeCall && (
+          {viewSettings.formulaAutocomplete && helperVisible && activeCall && (
             <div className="absolute left-3 sm:left-28 top-full mt-1 z-40">
               <FormulaHelperTooltip
                 activeCall={activeCall}
@@ -1622,6 +2103,7 @@ function SheetsEditorInner({
             </div>
           )}
         </div>
+        )}
 
         {/* Virtualized Grid Viewport */}
         <div
@@ -1640,7 +2122,14 @@ function SheetsEditorInner({
           data-testid="sheets-grid"
           className="flex-1 overflow-auto thin-scrollbar relative outline-none bg-white select-none"
         >
-          <div style={{ width: totalWidth, height: totalHeight, position: 'relative' }}>
+          <div
+            style={{
+              width: totalWidth,
+              height: totalHeight,
+              position: 'relative',
+              zoom: viewSettings.zoom !== 100 ? viewSettings.zoom / 100 : undefined,
+            }}
+          >
             {/* Combined sticky corner + column letters header row */}
             <div
               style={{ top: 0, height: HEADER_ROW_H, width: totalWidth }}
@@ -1783,7 +2272,8 @@ function SheetsEditorInner({
                           color: errFlag ? '#D93025' : (condStyle.color ?? style.color ?? '#1F1F1F'),
                           fontWeight: style.bold ? 600 : 400,
                           fontStyle: style.italic ? 'italic' : 'normal',
-                          textDecoration: style.underline ? 'underline' : 'none',
+                          textDecoration: style.strike ? 'line-through' : style.underline ? 'underline' : 'none',
+                          fontSize: style.fontSize ? `${style.fontSize}px` : undefined,
                           textAlign,
                         }}
                         onMouseDown={(e) => {
@@ -1814,7 +2304,7 @@ function SheetsEditorInner({
                         }}
                         onDoubleClick={() => startEditing()}
                         data-cell={addr}
-                        className={`relative shrink-0 h-full border-r border-b border-[#E1E3E1] px-2 flex items-center text-[13px] tabular-nums cursor-cell ${
+                        className={`relative shrink-0 h-full ${viewSettings.showGridlines ? 'border-r border-b border-[#E1E3E1]' : 'border-r border-b border-transparent'} px-2 flex items-center text-[13px] tabular-nums cursor-cell ${
                           isPrimary ? 'z-20 ring-2 ring-inset ring-[#137333]' : ''
                         }`}
                       >
@@ -1846,9 +2336,9 @@ function SheetsEditorInner({
                           />
                         ) : (
                           <span
-                            className={`w-full truncate ${textAlign === 'right' ? 'text-right' : textAlign === 'center' ? 'text-center' : 'text-left'}`}
+                            className={`w-full ${style.wrap ? 'whitespace-normal leading-tight' : 'truncate'} ${textAlign === 'right' ? 'text-right' : textAlign === 'center' ? 'text-center' : 'text-left'}`}
                           >
-                            {displayText}
+                            {viewSettings.showFormulas && raw.startsWith('=') ? raw : displayText}
                           </span>
                         )}
 
@@ -2000,6 +2490,7 @@ function SheetsEditorInner({
             </div>
           </div>
 
+          {viewSettings.showStatusBar && (
           <div className="hidden sm:flex items-center gap-3 text-[11px] font-mono tabular-nums text-[#444746] shrink-0">
             {selectionStats && (
               <span>
@@ -2012,6 +2503,7 @@ function SheetsEditorInner({
             )}
             <span>{activeSheet.rowCount.toLocaleString()}</span>
           </div>
+          )}
         </footer>
       </div>
 
@@ -2174,6 +2666,38 @@ function SheetsEditorInner({
           </form>
         </div>
       )}
+
+      <SheetsMenuDialogs
+        active={activeDialog}
+        onClose={() => setActiveDialog(null)}
+        meta={meta}
+        role={role}
+        syncStatus={syncStatus}
+        activeSheetName={activeSheet.name}
+        selectionAddr={selectionAddr}
+        sheetCount={sheets.length}
+        chartCount={charts.length}
+        settings={viewSettings}
+        onUpdateSettings={updateViewSettings}
+        conditionalRules={activeSheet.conditionalRules ?? []}
+        onAddConditionalRule={handleAddConditionalRule}
+        onDeleteConditionalRule={handleDeleteConditionalRule}
+        onApplyValidation={handleApplyValidation}
+        namedRanges={namedRanges}
+        onAddNamedRange={(name, range) => setNamedRanges((prev) => [...prev, { id: uid('nr'), name, range, sheetId: activeSheet.id }])}
+        onDeleteNamedRange={(id) => setNamedRanges((prev) => prev.filter((nr) => nr.id !== id))}
+        onJumpToRange={(range) => {
+          setNameBoxDraft(range);
+          setTimeout(() => jumpToNameBox(), 0);
+        }}
+        onSplitText={splitSelectedColumn}
+        onFindReplace={handleFindReplace}
+        onConfirmDelete={handleConfirmSheetDelete}
+        menus={menus}
+        canEdit={canEdit}
+        spellIssues={spellIssues}
+        onApplySpellFix={handleApplySpellFix}
+      />
 
       <MobileFloatingToolbar
         accent="#137333"

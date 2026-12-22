@@ -51,7 +51,13 @@ import {
   getThemeById,
   uid,
 } from '../lib/slides/themes';
-import { exportSlideSvg, exportSlidesJson, exportSlidesPptx } from '../lib/export/exporters';
+import { apiFetch } from '../lib/auth';
+import { buildSlidesMenus } from '../lib/slides/buildSlidesMenus';
+import {
+  SlidesMenuDialogs,
+  type SlidesDialogKind,
+  type SlidesViewSettings,
+} from '../components/slides/SlidesMenuDialogs';
 import { sanitizeUrl } from '../lib/security/sanitize';
 import type {
   DocMeta,
@@ -65,6 +71,58 @@ import type {
   UserProfile,
 } from '../lib/types';
 import type { WorkspaceSession } from '../lib/crdt/workspaceDoc';
+
+const SLIDES_PREFS_KEY = 'workdesk_slides_prefs_v1';
+
+const DEFAULT_SLIDES_PREFS: SlidesViewSettings = {
+  showGuides: false,
+  snapToGrid: true,
+  showNotes: true,
+  showFilmstrip: true,
+  gridView: false,
+  zoom: 'fit',
+  showSlideNumbers: false,
+  focusMode: false,
+  aspectRatio: '16:9',
+  docLanguage: 'en',
+};
+
+const COMMON_SLIDE_TYPOS: Record<string, string> = {
+  teh: 'the',
+  adn: 'and',
+  recieve: 'receive',
+  occured: 'occurred',
+  seperate: 'separate',
+  definately: 'definitely',
+  untill: 'until',
+  wich: 'which',
+  becuase: 'because',
+  thier: 'their',
+  langauge: 'language',
+  presenation: 'presentation',
+  sumary: 'summary',
+  calender: 'calendar',
+  managment: 'management',
+  busines: 'business',
+  enviroment: 'environment',
+  goverment: 'government',
+  acheive: 'achieve',
+  beleive: 'believe',
+  adress: 'address',
+  tommorow: 'tomorrow',
+  sucess: 'success',
+  neccessary: 'necessary',
+};
+
+function loadSlidesPrefs(): SlidesViewSettings {
+  try {
+    const raw = localStorage.getItem(SLIDES_PREFS_KEY);
+    if (!raw) return DEFAULT_SLIDES_PREFS;
+    return { ...DEFAULT_SLIDES_PREFS, ...(JSON.parse(raw) as Partial<SlidesViewSettings>) };
+  } catch {
+    return DEFAULT_SLIDES_PREFS;
+  }
+}
 
 interface SlidesEditorProps {
   docId: string;
@@ -140,11 +198,15 @@ export function SlideSurface({
   onSelect,
   onStartEdit,
   onTextChange,
+  onTableCellChange,
   onPointerDownEl,
   onResizeStart,
   onRotateStart,
   onContextMenuEl,
   snapGuides,
+  showGuides = false,
+  slideNumber,
+  showSlideNumber = false,
 }: {
   slide: SlidePage;
   themeBackground: string;
@@ -154,11 +216,15 @@ export function SlideSurface({
   onSelect?: (id: string) => void;
   onStartEdit?: (id: string) => void;
   onTextChange?: (id: string, text: string) => void;
+  onTableCellChange?: (id: string, row: number, col: number, value: string) => void;
   onPointerDownEl?: (e: React.PointerEvent, el: SlideElement) => void;
   onResizeStart?: (e: React.PointerEvent, el: SlideElement, handle: string) => void;
   onRotateStart?: (e: React.PointerEvent, el: SlideElement) => void;
   onContextMenuEl?: (e: React.MouseEvent, el: SlideElement) => void;
   snapGuides?: { x?: number; y?: number };
+  showGuides?: boolean;
+  slideNumber?: number;
+  showSlideNumber?: boolean;
 }) {
   const sorted = [...slide.elements].sort((a, b) => a.z - b.z);
   const bg = slide.background ?? themeBackground;
@@ -234,6 +300,13 @@ export function SlideSurface({
                     stroke={el.style.stroke}
                     strokeWidth={el.style.strokeWidth ?? 0}
                   />
+                ) : el.shape === 'arrow' ? (
+                  <polygon
+                    points={`0,${el.h * 0.25} ${el.w * 0.65},${el.h * 0.25} ${el.w * 0.65},0 ${el.w},${el.h / 2} ${el.w * 0.65},${el.h} ${el.w * 0.65},${el.h * 0.75} 0,${el.h * 0.75}`}
+                    fill={el.style.fill ?? '#E2E8F0'}
+                    stroke={el.style.stroke}
+                    strokeWidth={el.style.strokeWidth ?? 0}
+                  />
                 ) : (
                   <rect
                     x={0}
@@ -271,6 +344,41 @@ export function SlideSurface({
                 style={{ borderRadius: el.style.radius ?? 0 }}
                 className="w-full h-full object-cover pointer-events-none"
               />
+            )}
+
+            {el.type === 'table' && el.tableData && (
+              <table className="w-full h-full border-collapse table-fixed bg-white">
+                <tbody>
+                  {el.tableData.map((row, ri) => (
+                    <tr key={ri} className={ri === 0 ? 'bg-[#F8FAFD] font-semibold' : ''}>
+                      {row.map((cellVal, ci) => (
+                        <td
+                          key={ci}
+                          style={{
+                            border: `${el.style.strokeWidth ?? 1}px solid ${el.style.stroke ?? '#CBD5E1'}`,
+                            fontSize: el.style.fontSize ?? 14,
+                            color: el.style.color ?? '#0F172A',
+                          }}
+                          className="p-0 align-middle overflow-hidden"
+                        >
+                          {interactive && isSel ? (
+                            <input
+                              type="text"
+                              value={cellVal}
+                              aria-label={`Table row ${ri + 1} column ${ci + 1}`}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onChange={(e) => onTableCellChange?.(el.id, ri, ci, e.target.value)}
+                              className="w-full h-full px-2 py-1 bg-transparent outline-none focus:bg-[#FEF0E6]/40"
+                            />
+                          ) : (
+                            <div className="px-2 py-1 truncate">{cellVal}</div>
+                          )}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             )}
 
             {el.type === 'text' && (
@@ -355,6 +463,14 @@ export function SlideSurface({
         );
       })}
 
+      {/* Optional persistent center guides */}
+      {showGuides && (
+        <>
+          <div className="absolute top-0 bottom-0 left-1/2 -translate-x-px w-px border-l border-dashed border-[#C2591A]/45 pointer-events-none z-30" />
+          <div className="absolute left-0 right-0 top-1/2 -translate-y-px h-px border-t border-dashed border-[#C2591A]/45 pointer-events-none z-30" />
+        </>
+      )}
+
       {/* Snapping guide lines */}
       {snapGuides?.x !== undefined && (
         <div
@@ -367,6 +483,13 @@ export function SlideSurface({
           style={{ top: snapGuides.y }}
           className="absolute left-0 right-0 h-px bg-blue-500/80 pointer-events-none z-40"
         />
+      )}
+
+      {/* Optional slide number badge */}
+      {showSlideNumber && typeof slideNumber === 'number' && (
+        <div className="absolute bottom-3 right-4 text-[14px] font-mono tabular-nums text-[#5F6368]/80 pointer-events-none z-20">
+          {slideNumber}
+        </div>
       )}
     </div>
   );
@@ -448,10 +571,25 @@ function SlidesEditorInner({
     slideIdx: 0,
   });
   const [elCtxMenu, setElCtxMenu] = useState<{ open: boolean; x: number; y: number }>({ open: false, x: 0, y: 0 });
+  const [activeDialog, setActiveDialog] = useState<SlidesDialogKind>(null);
+  const [copiedEl, setCopiedEl] = useState<SlideElement | null>(null);
+  const [viewSettings, setViewSettings] = useState<SlidesViewSettings>(loadSlidesPrefs);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const presentMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SLIDES_PREFS_KEY, JSON.stringify(viewSettings));
+    } catch {
+      // ignore storage errors
+    }
+  }, [viewSettings]);
+
+  const updateViewSettings = useCallback((patch: Partial<SlidesViewSettings>) => {
+    setViewSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
 
   const toggleRightPanel = (next: 'design' | 'comments' | 'history') => {
     setRightPanel((prev) => {
@@ -627,11 +765,329 @@ function SlidesEditorInner({
     setSelectedElId(null);
   };
 
-  const shiftZOrder = (dir: 'front' | 'back') => {
+  const shiftZOrder = (dir: 'front' | 'back' | 'forward' | 'backward') => {
     if (!selectedEl || !activeSlide) return;
     const zs = activeSlide.elements.map((e) => e.z);
-    const nextZ = dir === 'front' ? Math.max(...zs, 1) + 1 : Math.min(...zs, 0) - 1;
+    let nextZ = selectedEl.z;
+    if (dir === 'front') nextZ = Math.max(...zs, 1) + 1;
+    else if (dir === 'back') nextZ = Math.min(...zs, 0) - 1;
+    else if (dir === 'forward') nextZ = selectedEl.z + 1;
+    else if (dir === 'backward') nextZ = selectedEl.z - 1;
     updateElement(selectedEl.id, { z: nextZ });
+  };
+
+  const handleAlignElement = (pos: 'left' | 'center-h' | 'right' | 'top' | 'center-v' | 'bottom') => {
+    if (!canEdit || !selectedEl) return;
+    const pad = 32;
+    if (pos === 'left') updateElement(selectedEl.id, { x: pad });
+    else if (pos === 'center-h') updateElement(selectedEl.id, { x: Math.round((SLIDE_WIDTH - selectedEl.w) / 2) });
+    else if (pos === 'right') updateElement(selectedEl.id, { x: Math.round(SLIDE_WIDTH - selectedEl.w - pad) });
+    else if (pos === 'top') updateElement(selectedEl.id, { y: pad });
+    else if (pos === 'center-v') updateElement(selectedEl.id, { y: Math.round((SLIDE_HEIGHT - selectedEl.h) / 2) });
+    else if (pos === 'bottom') updateElement(selectedEl.id, { y: Math.round(SLIDE_HEIGHT - selectedEl.h - pad) });
+  };
+
+  const handleRotateElement = (deltaDeg: number) => {
+    if (!canEdit || !selectedEl) return;
+    if (deltaDeg === 0) {
+      updateElement(selectedEl.id, { rotation: 0 });
+    } else {
+      updateElement(selectedEl.id, { rotation: ((selectedEl.rotation || 0) + deltaDeg) % 360 });
+    }
+  };
+
+  const handleAddTextBox = (variant: 'body' | 'wordart' = 'body') => {
+    if (!canEdit) return;
+    if (variant === 'wordart') {
+      addElement({
+        id: uid('el'),
+        type: 'text',
+        x: 200,
+        y: 190,
+        w: 560,
+        h: 110,
+        rotation: 0,
+        z: 10,
+        text: 'Word Art',
+        style: {
+          fontFamily: theme.headingFont,
+          fontSize: 64,
+          fontWeight: 'bold',
+          color: theme.accent,
+          textAlign: 'center',
+          padding: 8,
+        },
+      });
+    } else {
+      addElement({
+        id: uid('el'),
+        type: 'text',
+        x: 120,
+        y: 120,
+        w: 360,
+        h: 84,
+        rotation: 0,
+        z: 10,
+        text: 'Double-click to edit text',
+        style: { fontFamily: theme.bodyFont, fontSize: 22, color: theme.primary, padding: 8 },
+      });
+    }
+  };
+
+  const handleAddShape = (variant: ShapeVariant) => {
+    if (!canEdit) return;
+    const isCircle = variant === 'ellipse';
+    addElement({
+      id: uid('el'),
+      type: 'shape',
+      shape: variant,
+      x: isCircle ? 320 : 240,
+      y: 160,
+      w: isCircle ? 140 : variant === 'arrow' ? 220 : 200,
+      h: isCircle ? 140 : variant === 'arrow' ? 84 : 120,
+      rotation: 0,
+      z: 10,
+      style: isCircle
+        ? { fill: theme.surface, stroke: theme.accent, strokeWidth: 2 }
+        : { fill: theme.accent, radius: variant === 'rounded' ? 10 : 0 },
+    });
+  };
+
+  const handleAddLine = () => {
+    if (!canEdit) return;
+    addElement({
+      id: uid('el'),
+      type: 'line',
+      x: 160,
+      y: 260,
+      w: 320,
+      h: 4,
+      rotation: 0,
+      z: 10,
+      style: { stroke: theme.accent, strokeWidth: 3 },
+    });
+  };
+
+  const handleInsertTable = (rows: number, cols: number) => {
+    if (!canEdit) return;
+    const tableData = Array.from({ length: rows }, (_, r) =>
+      Array.from({ length: cols }, (_, c) => (r === 0 ? `Header ${c + 1}` : ''))
+    );
+    addElement({
+      id: uid('el'),
+      type: 'table',
+      x: 140,
+      y: 140,
+      w: Math.min(720, cols * 140),
+      h: Math.min(340, rows * 44),
+      rotation: 0,
+      z: 10,
+      tableData,
+      style: { stroke: '#CBD5E1', strokeWidth: 1, fontSize: 14, color: theme.text },
+    });
+  };
+
+  const handleTableCellChange = (elId: string, row: number, col: number, value: string) => {
+    if (!canEdit) return;
+    updateSlideAt(activeSlideIdx, (s) => ({
+      ...s,
+      elements: s.elements.map((el) => {
+        if (el.id !== elId || !el.tableData) return el;
+        const nextData = el.tableData.map((r, ri) =>
+          ri === row ? r.map((cell, ci) => (ci === col ? value : cell)) : r
+        );
+        return { ...el, tableData: nextData };
+      }),
+    }));
+  };
+
+  const handleTransformElementText = (mode: 'lower' | 'upper' | 'title') => {
+    if (!canEdit || !selectedEl || selectedEl.type !== 'text') return;
+    const raw = selectedEl.text ?? '';
+    const next =
+      mode === 'lower'
+        ? raw.toLowerCase()
+        : mode === 'upper'
+          ? raw.toUpperCase()
+          : raw.replace(/\w\S*/g, (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+    updateElement(selectedEl.id, { text: next });
+  };
+
+  const handleClearFormatting = () => {
+    if (!canEdit || !selectedEl) return;
+    if (selectedEl.type === 'text') {
+      updateElement(selectedEl.id, {
+        rotation: 0,
+        style: { fontFamily: theme.bodyFont, fontSize: 20, color: theme.text, textAlign: 'left', padding: 4 },
+      });
+    } else {
+      updateElement(selectedEl.id, {
+        rotation: 0,
+        style: { ...selectedEl.style, opacity: 1, strokeWidth: 0, stroke: undefined },
+      });
+    }
+  };
+
+  const handleCopyElement = () => {
+    if (!selectedEl) return;
+    setCopiedEl({ ...selectedEl, style: { ...selectedEl.style } });
+    showSnackbar({ message: 'Element copied.', tone: 'info' });
+  };
+
+  const handleCutElement = () => {
+    if (!canEdit || !selectedEl) return;
+    setCopiedEl({ ...selectedEl, style: { ...selectedEl.style } });
+    deleteSelectedElement();
+  };
+
+  const handlePasteElement = () => {
+    if (!canEdit || !copiedEl) return;
+    addElement({
+      ...copiedEl,
+      id: uid('el'),
+      x: Math.min(SLIDE_WIDTH - 40, copiedEl.x + 24),
+      y: Math.min(SLIDE_HEIGHT - 40, copiedEl.y + 24),
+      style: { ...copiedEl.style },
+    });
+  };
+
+  const handleCreateNewDeck = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/docs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'slide', title: 'Untitled presentation', ownerName: user.name, ownerEmail: user.email }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { doc: DocMeta };
+        onNavigate(`/slides/${data.doc.id}`);
+      }
+    } catch {
+      showSnackbar({ message: 'Could not create presentation.', tone: 'error' });
+    }
+  }, [user.name, user.email, onNavigate, showSnackbar]);
+
+  const handleMakeDeckCopy = useCallback(async () => {
+    try {
+      const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}/duplicate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actorName: user.name, actorEmail: user.email }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { doc: DocMeta };
+        onNavigate(`/slides/${data.doc.id}`);
+      }
+    } catch {
+      showSnackbar({ message: 'Could not duplicate presentation.', tone: 'error' });
+    }
+  }, [meta.id, user.name, user.email, onNavigate, showSnackbar]);
+
+  const handleConfirmDeckDelete = useCallback(async () => {
+    try {
+      const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trashed: true }),
+      });
+      if (res.ok) {
+        showSnackbar({ message: `Moved “${meta.title}” to Trash.`, tone: 'info' });
+        onNavigate('/slides');
+      }
+    } catch {
+      showSnackbar({ message: 'Could not move presentation to Trash.', tone: 'error' });
+    }
+  }, [meta.id, meta.title, onNavigate, showSnackbar]);
+
+  const handleFindReplace = (find: string, replace: string, replaceAll: boolean): number => {
+    if (!find) return 0;
+    const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, 'gi');
+    let count = 0;
+    let firstMatchSlideIdx: number | null = null;
+
+    if (!replaceAll) {
+      slides.forEach((s, idx) => {
+        const notesMatches = s.notes.match(regex)?.length ?? 0;
+        if (notesMatches > 0 && firstMatchSlideIdx === null) firstMatchSlideIdx = idx;
+        count += notesMatches;
+        for (const el of s.elements) {
+          if (el.type === 'text' && el.text) {
+            const m = el.text.match(regex)?.length ?? 0;
+            if (m > 0 && firstMatchSlideIdx === null) firstMatchSlideIdx = idx;
+            count += m;
+          }
+        }
+      });
+      if (firstMatchSlideIdx !== null) setActiveSlideIdx(firstMatchSlideIdx);
+      return count;
+    }
+
+    if (!canEdit) return 0;
+    const arr = ydoc.getArray<SlidePage>('slides');
+    ydoc.transact(() => {
+      for (let i = 0; i < arr.length; i++) {
+        const cur = arr.get(i);
+        let changed = false;
+        let nextNotes = cur.notes;
+        if (regex.test(cur.notes)) {
+          regex.lastIndex = 0;
+          count += cur.notes.match(regex)?.length ?? 0;
+          nextNotes = cur.notes.replace(regex, replace);
+          changed = true;
+        }
+        const nextEls = cur.elements.map((el) => {
+          if (el.type === 'text' && el.text && regex.test(el.text)) {
+            regex.lastIndex = 0;
+            count += el.text.match(regex)?.length ?? 0;
+            changed = true;
+            return { ...el, text: el.text.replace(regex, replace) };
+          }
+          return el;
+        });
+        if (changed) {
+          arr.delete(i, 1);
+          arr.insert(i, [{ ...cur, notes: nextNotes, elements: nextEls }]);
+        }
+      }
+    });
+    return count;
+  };
+
+  const spellIssues = useMemo(() => {
+    const out: { slideIdx: number; word: string; suggestion: string }[] = [];
+    slides.forEach((s, slideIdx) => {
+      const texts = [s.notes, ...s.elements.filter((el) => el.type === 'text').map((el) => el.text ?? '')];
+      for (const txt of texts) {
+        for (const token of txt.split(/\s+/)) {
+          const clean = token.replace(/[^a-zA-Z]/g, '').toLowerCase();
+          if (COMMON_SLIDE_TYPOS[clean]) {
+            out.push({ slideIdx, word: clean, suggestion: COMMON_SLIDE_TYPOS[clean] });
+          }
+        }
+      }
+    });
+    return out.slice(0, 20);
+  }, [slides]);
+
+  const handleApplySpellFix = (slideIdx: number, fromWord: string, toWord: string) => {
+    if (!canEdit) return;
+    const re = new RegExp(`\\b${fromWord}\\b`, 'gi');
+    updateSlideAt(slideIdx, (s) => ({
+      ...s,
+      notes: s.notes.replace(re, toWord),
+      elements: s.elements.map((el) =>
+        el.type === 'text' && el.text ? { ...el, text: el.text.replace(re, toWord) } : el
+      ),
+    }));
+  };
+
+  const handleToggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
   };
 
   const toggleSkipSlide = (idx: number) => {
@@ -712,24 +1168,27 @@ function SlidesEditorInner({
   // Drag / Resize / Rotate handlers
   const handleDragEl = (e: React.PointerEvent, el: SlideElement) => {
     if (!canEdit) return;
+    const scale = viewSettings.zoom === 'fit' ? canvasScale : viewSettings.zoom / 100;
     const startX = e.clientX;
     const startY = e.clientY;
     const origX = el.x;
     const origY = el.y;
 
     const onMove = (ev: PointerEvent) => {
-      let nx = origX + (ev.clientX - startX) / canvasScale;
-      let ny = origY + (ev.clientY - startY) / canvasScale;
+      let nx = origX + (ev.clientX - startX) / scale;
+      let ny = origY + (ev.clientY - startY) / scale;
       const guides: { x?: number; y?: number } = {};
 
-      // Snap to canvas center lines
-      if (Math.abs(nx + el.w / 2 - SLIDE_WIDTH / 2) < 8) {
-        nx = SLIDE_WIDTH / 2 - el.w / 2;
-        guides.x = SLIDE_WIDTH / 2;
-      }
-      if (Math.abs(ny + el.h / 2 - SLIDE_HEIGHT / 2) < 8) {
-        ny = SLIDE_HEIGHT / 2 - el.h / 2;
-        guides.y = SLIDE_HEIGHT / 2;
+      // Snap to canvas center lines when enabled
+      if (viewSettings.snapToGrid) {
+        if (Math.abs(nx + el.w / 2 - SLIDE_WIDTH / 2) < 8) {
+          nx = SLIDE_WIDTH / 2 - el.w / 2;
+          guides.x = SLIDE_WIDTH / 2;
+        }
+        if (Math.abs(ny + el.h / 2 - SLIDE_HEIGHT / 2) < 8) {
+          ny = SLIDE_HEIGHT / 2 - el.h / 2;
+          guides.y = SLIDE_HEIGHT / 2;
+        }
       }
       setSnapGuides(guides);
       updateElement(el.id, { x: Math.round(nx), y: Math.round(ny) });
@@ -745,13 +1204,14 @@ function SlidesEditorInner({
 
   const handleResizeEl = (e: React.PointerEvent, el: SlideElement, handle: string) => {
     if (!canEdit) return;
+    const scale = viewSettings.zoom === 'fit' ? canvasScale : viewSettings.zoom / 100;
     const startX = e.clientX;
     const startY = e.clientY;
     const orig = { x: el.x, y: el.y, w: el.w, h: el.h };
 
     const onMove = (ev: PointerEvent) => {
-      const dx = (ev.clientX - startX) / canvasScale;
-      const dy = (ev.clientY - startY) / canvasScale;
+      const dx = (ev.clientX - startX) / scale;
+      const dy = (ev.clientY - startY) / scale;
       let { x, y, w, h } = orig;
       if (handle.includes('e')) w = Math.max(24, orig.w + dx);
       if (handle.includes('s')) h = Math.max(16, orig.h + dy);
@@ -789,11 +1249,72 @@ function SlidesEditorInner({
     window.addEventListener('pointerup', onUp);
   };
 
-  // Arrow-key nudging + delete
+  // Global editor & arrow-key shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (editingElId || !selectedEl || !canEdit) return;
-      if (document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA') return;
+      const mod = e.ctrlKey || e.metaKey;
+      const inInput = document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA';
+
+      if (e.altKey && e.key === '/') {
+        e.preventDefault();
+        setActiveDialog('menuSearch');
+        return;
+      }
+      if (mod && e.key === '/') {
+        e.preventDefault();
+        setActiveDialog('shortcuts');
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        setActiveDialog('findReplace');
+        return;
+      }
+      if (mod && e.key === 'F5') {
+        e.preventDefault();
+        onNavigate(`/present/${docId}`);
+        return;
+      }
+      if (mod && e.altKey && e.key === '1') {
+        e.preventDefault();
+        updateViewSettings({ gridView: !viewSettings.gridView });
+        return;
+      }
+      if (mod && e.altKey && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        toggleRightPanel('comments');
+        return;
+      }
+      if (mod && e.key === '\\' && canEdit && selectedEl) {
+        e.preventDefault();
+        handleClearFormatting();
+        return;
+      }
+      if (mod && !inInput && e.key.toLowerCase() === 'm' && canEdit) {
+        e.preventDefault();
+        addSlide('title-body');
+        return;
+      }
+      if (mod && !inInput && e.key.toLowerCase() === 'd' && canEdit) {
+        e.preventDefault();
+        if (selectedEl) duplicateSelectedElement();
+        else duplicateSlide(activeSlideIdx);
+        return;
+      }
+      if (mod && !inInput && !editingElId && selectedEl?.type === 'text' && canEdit) {
+        if (e.key.toLowerCase() === 'b') {
+          e.preventDefault();
+          updateElementStyle(selectedEl.id, { fontWeight: selectedEl.style.fontWeight === 'bold' ? 'normal' : 'bold' });
+          return;
+        }
+        if (e.key.toLowerCase() === 'i') {
+          e.preventDefault();
+          updateElementStyle(selectedEl.id, { fontStyle: selectedEl.style.fontStyle === 'italic' ? 'normal' : 'italic' });
+          return;
+        }
+      }
+
+      if (editingElId || !selectedEl || !canEdit || inInput) return;
       const step = e.shiftKey ? 10 : 2;
       if (e.key === 'ArrowRight') { e.preventDefault(); updateElement(selectedEl.id, { x: selectedEl.x + step }); }
       else if (e.key === 'ArrowLeft') { e.preventDefault(); updateElement(selectedEl.id, { x: selectedEl.x - step }); }
@@ -804,65 +1325,79 @@ function SlidesEditorInner({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editingElId, selectedEl, canEdit, activeSlideIdx]);
+  }, [editingElId, selectedEl, canEdit, activeSlideIdx, docId, viewSettings.gridView]);
+
+  const effectiveScale = viewSettings.zoom === 'fit' ? canvasScale : viewSettings.zoom / 100;
 
   const menus = useMemo<MenuDefinition[]>(
-    () => [
-      {
-        label: t('menuFile'),
-        items: [
-          { label: t('newFile'), onClick: () => onNavigate('/slides') },
-          { label: 'Download PowerPoint (.pptx)', dividerBefore: true, onClick: () => exportSlidesPptx(meta.title, slides, theme) },
-          { label: 'Download slide (.svg)', onClick: () => activeSlide && exportSlideSvg(meta.title, activeSlide, theme, activeSlideIdx) },
-          { label: 'Download deck (.json)', onClick: () => exportSlidesJson(meta.title, slides, themeId) },
-          { label: t('printPdf'), onClick: () => window.print() },
-          { label: t('versionHistory'), dividerBefore: true, onClick: () => toggleRightPanel('history') },
-        ],
-      },
-      {
-        label: t('menuEdit'),
-        items: [
-          { label: t('undo'), shortcut: 'Ctrl+Z', onClick: () => undoManagerRef.current?.undo(), disabled: !canEdit },
-          { label: t('redo'), shortcut: 'Ctrl+Y', onClick: () => undoManagerRef.current?.redo(), disabled: !canEdit },
-          { label: t('slidesDuplicateSlide'), dividerBefore: true, onClick: () => duplicateSlide(activeSlideIdx), disabled: !canEdit },
-          { label: t('slidesDeleteSlide'), onClick: () => deleteSlide(activeSlideIdx), disabled: !canEdit || slides.length <= 1 },
-        ],
-      },
-      {
-        label: t('menuView'),
-        items: [
-          { label: t('slidesTabTheme'), onClick: () => openDesignTab('theme') },
-          { label: t('slidesTabBackground'), onClick: () => openDesignTab('background') },
-          { label: t('slidesTabTransition'), onClick: () => openDesignTab('transition') },
-          { label: t('slidesTabFormat'), onClick: () => openDesignTab('format') },
-        ],
-      },
-      {
-        label: t('menuSlide'),
-        items: [
-          { label: t('slidesNewSlide'), onClick: () => addSlide('title-body'), disabled: !canEdit },
-          { label: 'Two column', onClick: () => addSlide('two-col'), disabled: !canEdit },
-          { label: 'Section divider', onClick: () => addSlide('section'), disabled: !canEdit },
-          { label: 'Blank', onClick: () => addSlide('blank'), disabled: !canEdit },
-          {
-            label: activeSlide?.skipped ? t('slidesUnskipSlide') : t('slidesSkipSlide'),
-            dividerBefore: true,
-            onClick: () => toggleSkipSlide(activeSlideIdx),
-            disabled: !canEdit,
-          },
-          { label: t('slidesTabTransition'), onClick: () => openDesignTab('transition') },
-        ],
-      },
-      {
-        label: t('menuPresent'),
-        items: [
-          { label: t('slidesPresent'), onClick: () => onNavigate(`/present/${docId}`) },
-          { label: t('slidesPresenterView'), onClick: () => onNavigate(`/present/${docId}/presenter`) },
-        ],
-      },
-    ],
+    () =>
+      buildSlidesMenus({
+        docId,
+        meta,
+        slides,
+        activeSlide,
+        activeSlideIdx,
+        selectedEl,
+        theme,
+        themeId,
+        settings: viewSettings,
+        canEdit,
+        t,
+        onNavigate,
+        onUpdateSettings: updateViewSettings,
+        onOpenDialog: setActiveDialog,
+        onCreateNewDeck: () => void handleCreateNewDeck(),
+        onMakeCopy: () => void handleMakeDeckCopy(),
+        onOpenShare: () => setShareOpen(true),
+        onOpenHistory: () => toggleRightPanel('history'),
+        onOpenComments: () => toggleRightPanel('comments'),
+        onOpenDesignTab: openDesignTab,
+        onOpenImageUpload: () => imageInputRef.current?.click(),
+        onJumpRename: () => document.querySelector<HTMLButtonElement>('[data-testid="editor-title-btn"]')?.click(),
+        onUndo: () => undoManagerRef.current?.undo(),
+        onRedo: () => undoManagerRef.current?.redo(),
+        onCutElement: handleCutElement,
+        onCopyElement: handleCopyElement,
+        onPasteElement: handlePasteElement,
+        onDuplicate: () => (selectedEl ? duplicateSelectedElement() : duplicateSlide(activeSlideIdx)),
+        onDeleteSelected: deleteSelectedElement,
+        onAddSlide: addSlide,
+        onDuplicateSlide: duplicateSlide,
+        onDeleteSlide: deleteSlide,
+        onToggleSkipSlide: toggleSkipSlide,
+        onReorderSlide: reorderSlide,
+        onApplyLayout: applyLayoutToSlide,
+        onApplyTheme: applyTheme,
+        onSetTransition: setSlideTransition,
+        onAddTextBox: handleAddTextBox,
+        onAddShape: handleAddShape,
+        onAddLine: handleAddLine,
+        onUpdateElementStyle: (patch) => selectedEl && updateElementStyle(selectedEl.id, patch),
+        onTransformElementText: handleTransformElementText,
+        onClearFormatting: handleClearFormatting,
+        onShiftZ: shiftZOrder,
+        onAlignElement: handleAlignElement,
+        onRotateElement: handleRotateElement,
+        onToggleFullscreen: handleToggleFullscreen,
+        onNotify: (msg) => showSnackbar({ message: msg, tone: 'info' }),
+      }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [t, meta.title, slides, activeSlide, activeSlideIdx, theme, themeId, canEdit, docId]
+    [
+      docId,
+      meta,
+      slides,
+      activeSlide,
+      activeSlideIdx,
+      selectedEl,
+      theme,
+      themeId,
+      viewSettings,
+      canEdit,
+      t,
+      copiedEl,
+      handleCreateNewDeck,
+      handleMakeDeckCopy,
+    ]
   );
 
   const filmContextItems = useMemo<ContextMenuItem[]>(() => {
@@ -1191,7 +1726,8 @@ function SlidesEditorInner({
       <input ref={imageInputRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={handleImageUpload} className="hidden" />
 
       {/* Left Slide Sorter Filmstrip with Drag-Drop Drop Indicator */}
-      <aside aria-label="Slide sorter" className="no-print hidden md:flex flex-col w-[206px] shrink-0 bg-[#F8FAFD] border-r border-[#E1E3E1] overflow-y-auto thin-scrollbar p-3 gap-2.5">
+      {viewSettings.showFilmstrip && !viewSettings.gridView && (
+        <aside aria-label="Slide sorter" className="no-print hidden md:flex flex-col w-[206px] shrink-0 bg-[#F8FAFD] border-r border-[#E1E3E1] overflow-y-auto thin-scrollbar p-3 gap-2.5">
         {slides.map((s, idx) => {
           const active = idx === activeSlideIdx;
           const isDropTarget = dropSlideIdx === idx && dragSlideIdx !== null && dragSlideIdx !== idx;
@@ -1302,6 +1838,8 @@ function SlidesEditorInner({
         })}
       </aside>
 
+      )}
+
       {/* Center Stage + Speaker Notes */}
       <div className="flex-1 min-w-0 flex flex-col bg-[#F1F3F4] overflow-hidden">
         <div
@@ -1311,44 +1849,99 @@ function SlidesEditorInner({
             setEditingElId(null);
           }}
           data-testid="slides-canvas"
-          className="flex-1 min-h-0 flex items-center justify-center overflow-auto p-5"
+          className={`flex-1 min-h-0 overflow-auto p-5 ${viewSettings.gridView ? '' : 'flex items-center justify-center'}`}
         >
-          {activeSlide && (
-            <div
-              key={`${activeSlide.id}-${transitionPreviewKey}`}
-              style={{
-                width: SLIDE_WIDTH * canvasScale,
-                height: SLIDE_HEIGHT * canvasScale,
-                ['--wd-tr-dur' as string]: `${activeTransition.durationMs}ms`,
-              }}
-              className={`relative shadow-[0_2px_14px_rgba(31,31,31,0.12)] rounded-md overflow-hidden bg-white shrink-0 ${transitionClass}`}
-            >
-              <div style={{ transform: `scale(${canvasScale})`, transformOrigin: 'top left' }}>
-                <SlideSurface
-                  slide={activeSlide}
-                  themeBackground={theme.background}
-                  interactive={canEdit}
-                  selectedId={selectedElId}
-                  editingId={editingElId}
-                  onSelect={(id) => {
-                    setSelectedElId(id);
-                    if (id !== editingElId) setEditingElId(null);
-                  }}
-                  onStartEdit={(id) => setEditingElId(id)}
-                  onTextChange={(id, text) => updateElement(id, { text })}
-                  onPointerDownEl={handleDragEl}
-                  onResizeStart={handleResizeEl}
-                  onRotateStart={handleRotateEl}
-                  onContextMenuEl={(e) => setElCtxMenu({ open: true, x: e.clientX, y: e.clientY })}
-                  snapGuides={snapGuides}
-                />
-              </div>
+          {viewSettings.gridView ? (
+            <div className="max-w-5xl mx-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 py-2">
+              {slides.map((s, idx) => {
+                const isActive = idx === activeSlideIdx;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveSlideIdx(idx);
+                      updateViewSettings({ gridView: false });
+                    }}
+                    className={`group text-left rounded-xl p-2 bg-white border-2 transition-all shadow-xs ${
+                      isActive ? 'border-[#C2591A] ring-2 ring-[#FEEFC3]' : 'border-[#D7DBE0] hover:border-[#9AA0A6]'
+                    } ${s.skipped ? 'opacity-60 grayscale-[30%]' : ''}`}
+                  >
+                    <div className="relative w-full aspect-video rounded-md overflow-hidden border border-black/10 bg-white">
+                      <div
+                        style={{
+                          transform: 'scale(0.28)',
+                          transformOrigin: 'top left',
+                          width: SLIDE_WIDTH,
+                          height: SLIDE_HEIGHT,
+                          pointerEvents: 'none',
+                        }}
+                      >
+                        <SlideSurface
+                          slide={s}
+                          themeBackground={theme.background}
+                          slideNumber={idx + 1}
+                          showSlideNumber={viewSettings.showSlideNumbers}
+                        />
+                      </div>
+                      {s.skipped && (
+                        <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-slate-900/80 text-white text-[10px] font-medium">
+                          {t('slidesSkippedLabel')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between mt-2 px-1 text-xs">
+                      <span className="font-mono text-[#5F6368] tabular-nums">Slide {idx + 1}</span>
+                      {s.transition?.kind && s.transition.kind !== 'none' && (
+                        <span className="text-[11px] text-[#C2591A] capitalize">{s.transition.kind}</span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
+          ) : (
+            activeSlide && (
+              <div
+                key={`${activeSlide.id}-${transitionPreviewKey}`}
+                style={{
+                  width: SLIDE_WIDTH * effectiveScale,
+                  height: SLIDE_HEIGHT * effectiveScale,
+                  ['--wd-tr-dur' as string]: `${activeTransition.durationMs}ms`,
+                }}
+                className={`relative shadow-[0_2px_14px_rgba(31,31,31,0.12)] rounded-md overflow-hidden bg-white shrink-0 ${transitionClass}`}
+              >
+                <div style={{ transform: `scale(${effectiveScale})`, transformOrigin: 'top left' }}>
+                  <SlideSurface
+                    slide={activeSlide}
+                    themeBackground={theme.background}
+                    interactive={canEdit}
+                    selectedId={selectedElId}
+                    editingId={editingElId}
+                    onSelect={(id) => {
+                      setSelectedElId(id);
+                      if (id !== editingElId) setEditingElId(null);
+                    }}
+                    onStartEdit={(id) => setEditingElId(id)}
+                    onTextChange={(id, text) => updateElement(id, { text })}
+                    onTableCellChange={handleTableCellChange}
+                    onPointerDownEl={handleDragEl}
+                    onResizeStart={handleResizeEl}
+                    onRotateStart={handleRotateEl}
+                    onContextMenuEl={(e) => setElCtxMenu({ open: true, x: e.clientX, y: e.clientY })}
+                    snapGuides={snapGuides}
+                    showGuides={viewSettings.showGuides}
+                    slideNumber={activeSlideIdx + 1}
+                    showSlideNumber={viewSettings.showSlideNumbers}
+                  />
+                </div>
+              </div>
+            )
           )}
         </div>
 
         {/* Speaker notes dock */}
-        {activeSlide && (
+        {activeSlide && viewSettings.showNotes && !viewSettings.gridView && (
           <div className="no-print h-24 bg-white border-t border-[#E1E3E1] px-4 py-2 shrink-0 flex flex-col">
             <div className="flex items-center justify-between text-[11px] font-medium text-[#5F6368] mb-1">
               <span>{t('slidesSpeakerNotes')} · {activeSlideIdx + 1} / {slides.length}</span>
@@ -1574,6 +2167,7 @@ function SlidesEditorInner({
                             { value: 'ellipse', label: 'Ellipse' },
                             { value: 'triangle', label: 'Triangle' },
                             { value: 'diamond', label: 'Diamond' },
+                            { value: 'arrow', label: 'Arrow' },
                           ]}
                         />
                       </div>
@@ -1856,6 +2450,25 @@ function SlidesEditorInner({
           icon: <Play className="w-5 h-5 fill-current" />,
           onClick: () => onNavigate(`/present/${encodeURIComponent(docId)}`),
         }}
+      />
+      <SlidesMenuDialogs
+        active={activeDialog}
+        onClose={() => setActiveDialog(null)}
+        meta={meta}
+        role={role}
+        syncStatus={syncStatus}
+        slides={slides}
+        activeSlideIdx={activeSlideIdx}
+        settings={viewSettings}
+        onUpdateSettings={updateViewSettings}
+        onInsertTable={handleInsertTable}
+        onFindReplace={handleFindReplace}
+        onJumpToSlide={(idx) => setActiveSlideIdx(idx)}
+        onConfirmDelete={handleConfirmDeckDelete}
+        menus={menus}
+        canEdit={canEdit}
+        spellIssues={spellIssues}
+        onApplySpellFix={handleApplySpellFix}
       />
     </EditorShell>
   );
