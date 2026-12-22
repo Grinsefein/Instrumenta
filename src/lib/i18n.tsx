@@ -173,7 +173,7 @@ const DICT = {
     // Docs
     docsOutline: 'Gliederung',
     docsNoHeadings: 'Füge Überschriften hinzu, um eine Gliederung zu sehen.',
-    docsPaged: 'Seitenansicht (A4)',
+    docsPaged: 'Seitenansicht',
     docsPageless: 'Ohne Seitenumbruch',
     docsSuggest: 'Vorschlagen',
     docsWordCount: 'Wörter',
@@ -394,7 +394,7 @@ const DICT = {
 
     docsOutline: 'Outline',
     docsNoHeadings: 'Add headings to build a live outline.',
-    docsPaged: 'Paged (A4)',
+    docsPaged: 'Paged view',
     docsPageless: 'Pageless',
     docsSuggest: 'Suggest',
     docsWordCount: 'words',
@@ -613,7 +613,7 @@ const DICT = {
 
     docsOutline: 'Esquema',
     docsNoHeadings: 'Añade encabezados para ver el esquema.',
-    docsPaged: 'Páginas (A4)',
+    docsPaged: 'Vista de páginas',
     docsPageless: 'Sin páginas',
     docsSuggest: 'Sugerir',
     docsWordCount: 'palabras',
@@ -832,7 +832,7 @@ const DICT = {
 
     docsOutline: 'Plan',
     docsNoHeadings: 'Ajoutez des titres pour générer le plan.',
-    docsPaged: 'Paginé (A4)',
+    docsPaged: 'Mode paginé',
     docsPageless: 'Sans pagination',
     docsSuggest: 'Suggérer',
     docsWordCount: 'mots',

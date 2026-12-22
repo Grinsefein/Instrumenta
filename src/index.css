@@ -32,6 +32,94 @@
   color: #1e293b;
 }
 
+/* Disable vertical margin collapsing in paged mode so block pagination math is exact */
+.workdesk-doc-paged .ProseMirror {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.workdesk-doc-paged .ProseMirror > * {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+/* Manual page break block node */
+.workdesk-doc .ProseMirror .workdesk-page-break {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  cursor: pointer;
+}
+
+.workdesk-doc-paged .ProseMirror .workdesk-page-break {
+  height: 0;
+  margin: 0;
+  overflow: visible;
+}
+
+.workdesk-doc-paged .ProseMirror .workdesk-page-break .workdesk-page-break-label {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #80868b;
+  background: #f8fafd;
+  border: 1px dashed #c4c7c5;
+  border-radius: 999px;
+  padding: 1px 8px;
+  line-height: 1.4;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.workdesk-doc-paged .ProseMirror .workdesk-page-break:hover .workdesk-page-break-label,
+.workdesk-doc-paged .ProseMirror .workdesk-page-break.ProseMirror-selectednode .workdesk-page-break-label {
+  opacity: 1;
+}
+
+.workdesk-doc-paged .ProseMirror .workdesk-page-break.ProseMirror-selectednode::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  border-top: 2px dashed #0b57d0;
+}
+
+.workdesk-doc-pageless .ProseMirror .workdesk-page-break {
+  margin: 1.25rem 0;
+  height: 18px;
+}
+
+.workdesk-doc-pageless .ProseMirror .workdesk-page-break::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  border-top: 1px dashed #cbd5e1;
+}
+
+.workdesk-doc-pageless .ProseMirror .workdesk-page-break .workdesk-page-break-label {
+  position: relative;
+  z-index: 1;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  color: #64748b;
+  background: #ffffff;
+  padding: 0 10px;
+}
+
 .workdesk-doc .ProseMirror p.is-editor-empty:first-child::before {
   content: attr(data-placeholder);
   float: left;
@@ -297,6 +385,23 @@
     padding: 0 !important;
     max-width: none !important;
     width: 100% !important;
+    min-height: 0 !important;
+  }
+  .workdesk-doc-paged .ProseMirror {
+    display: block !important;
+  }
+  .workdesk-doc .ProseMirror [data-page-spacer="1"] {
+    margin-top: 0 !important;
+  }
+  .workdesk-doc .ProseMirror .workdesk-page-break {
+    height: 0 !important;
+    margin: 0 !important;
+    border: none !important;
+    break-after: page;
+    page-break-after: always;
+  }
+  .workdesk-doc .ProseMirror .workdesk-page-break-label {
+    display: none !important;
   }
   .print-slide-page {
     page-break-after: always;
