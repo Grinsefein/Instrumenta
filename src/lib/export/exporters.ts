@@ -157,40 +157,334 @@ export function exportDocRtf(title: string, htmlContent: string): void {
   downloadBlob(new Blob([parts.join('\n')], { type: 'application/rtf;charset=utf-8' }), safeFilename(title, 'rtf'));
 }
 
-export async function exportDocDocx(title: string, htmlContent: string): Promise<void> {
-  const { Document, Packer, Paragraph, TextRun, HeadingLevel } = await import('docx');
+export interface DocxExportComment {
+  id: number;
+  author: string;
+  date?: string;
+  text: string;
+  anchorText?: string;
+}
+
+export interface DocxExportOptions {
+  headerText?: string;
+  footerText?: string;
+  firstHeaderText?: string;
+  firstFooterText?: string;
+  evenHeaderText?: string;
+  evenFooterText?: string;
+  differentFirstPage?: boolean;
+  differentOddEven?: boolean;
+  comments?: DocxExportComment[];
+}
+
+export async function exportDocDocx(title: string, htmlContent: string, options: DocxExportOptions = {}): Promise<void> {
+  const {
+    Document, Packer, Paragraph, TextRun, HeadingLevel, ExternalHyperlink,
+    InsertedTextRun, DeletedTextRun, FootnoteReferenceRun, Comment,
+    CommentRangeStart, CommentRangeEnd, CommentReference, Header, Footer,
+    Table, TableRow, TableCell, Bookmark, WidthType,
+  } = await import('docx');
+
+  interface Desc {
+    kind: 'run' | 'ins' | 'del' | 'footnote' | 'commentStart' | 'commentEnd' | 'commentRef' | 'bookmark' | 'break';
+    text?: string;
+    id?: number;
+    footnoteId?: string;
+    bookmarkName?: string;
+    author?: string;
+    date?: string;
+    bold?: boolean;
+    italic?: boolean;
+    underline?: boolean;
+    strike?: boolean;
+    color?: string;
+    link?: string;
+  }
+
   const parser = new DOMParser();
   const parsed = parser.parseFromString(htmlContent, 'text/html');
-  const paragraphs: InstanceType<typeof Paragraph>[] = [];
 
-  const blocks = Array.from(parsed.body.children);
-  for (const el of blocks) {
-    const tag = el.tagName.toLowerCase();
-    const text = (el.textContent ?? '').trim();
-    if (!text && tag !== 'hr') continue;
-    if (tag === 'h1') {
-      paragraphs.push(new Paragraph({ text, heading: HeadingLevel.HEADING_1 }));
-    } else if (tag === 'h2') {
-      paragraphs.push(new Paragraph({ text, heading: HeadingLevel.HEADING_2 }));
-    } else if (tag === 'h3') {
-      paragraphs.push(new Paragraph({ text, heading: HeadingLevel.HEADING_3 }));
-    } else if (tag === 'ul' || tag === 'ol') {
-      for (const li of Array.from(el.querySelectorAll('li'))) {
-        paragraphs.push(new Paragraph({ text: `• ${(li.textContent ?? '').trim()}` }));
+  const footnoteBodies = new Map<string, string[]>();
+  parsed.querySelectorAll('[data-footnote-body-id]').forEach((bodyEl) => {
+    const id = bodyEl.getAttribute('data-footnote-body-id') ?? '';
+    const lines: string[] = [];
+    bodyEl.querySelectorAll('p, h1, h2, h3, li').forEach((b) => {
+      const t = (b.textContent ?? '').trim();
+      if (t) lines.push(t);
+    });
+    if (lines.length === 0) {
+      const t = (bodyEl.textContent ?? '').trim();
+      if (t) lines.push(t);
+    }
+    if (id) footnoteBodies.set(id, lines);
+  });
+
+  let insSeq = 0;
+  const collectRuns = (el: Element, inherited: Partial<Desc> = {}): Desc[] => {
+    const out: Desc[] = [];
+    el.childNodes.forEach((node) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const text = node.textContent ?? '';
+        if (text) out.push({ kind: 'run', text, ...inherited });
+        return;
       }
-    } else {
-      const runs = [new TextRun({ text })];
-      paragraphs.push(new Paragraph({ children: runs, spacing: { after: 140 } }));
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const child = node as Element;
+      const tag = child.tagName.toLowerCase();
+      if (tag === 'br') {
+        out.push({ kind: 'break' });
+        return;
+      }
+      if (tag === 'sup' && child.hasAttribute('data-footnote-id')) {
+        out.push({ kind: 'footnote', footnoteId: child.getAttribute('data-footnote-id') ?? '' });
+        return;
+      }
+      if (tag === 'span' && child.hasAttribute('data-bookmark-name')) {
+        out.push({ kind: 'bookmark', bookmarkName: child.getAttribute('data-bookmark-name') ?? '' });
+        return;
+      }
+      const suggType = tag === 'span' ? child.getAttribute('data-suggestion-type') : null;
+      if (suggType === 'insert' || suggType === 'delete') {
+        insSeq++;
+        const created = Number(child.getAttribute('data-suggestion-created-at') ?? 0);
+        out.push({
+          kind: suggType === 'insert' ? 'ins' : 'del',
+          id: insSeq,
+          author: child.getAttribute('data-suggestion-author-name') ?? 'Unknown',
+          date: created ? new Date(created).toISOString() : undefined,
+          text: child.textContent ?? '',
+          bold: inherited.bold,
+          italic: inherited.italic,
+        });
+        return;
+      }
+      const next: Partial<Desc> = { ...inherited };
+      if (tag === 'strong' || tag === 'b') next.bold = true;
+      if (tag === 'em' || tag === 'i') next.italic = true;
+      if (tag === 'u') next.underline = true;
+      if (tag === 's' || tag === 'strike' || tag === 'del') next.strike = true;
+      if (tag === 'a') {
+        const href = child.getAttribute('href') ?? '';
+        if (href.startsWith('http://') || href.startsWith('https://')) next.link = href;
+        next.underline = true;
+      }
+      const style = child.getAttribute('style') ?? '';
+      const colorMatch = style.match(/color:\s*([^;]+)/);
+      if (colorMatch) next.color = colorMatch[1].trim();
+      out.push(...collectRuns(child, next));
+    });
+    return out;
+  };
+
+  let bookmarkSeq = 0;
+  const materialize = (descs: Desc[]): unknown[] => {
+    const children: unknown[] = [];
+    for (const d of descs) {
+      if (d.kind === 'run') {
+        const run = new TextRun({
+          text: d.text ?? '',
+          bold: d.bold,
+          italics: d.italic,
+          underline: d.underline ? {} : undefined,
+          strike: d.strike,
+          color: d.color?.replace('#', ''),
+        });
+        children.push(d.link ? new ExternalHyperlink({ children: [run], link: d.link }) : run);
+      } else if (d.kind === 'ins') {
+        children.push(new InsertedTextRun({ id: d.id ?? 1, author: d.author ?? 'Unknown', date: d.date ?? new Date().toISOString(), text: d.text ?? '', bold: d.bold, italics: d.italic }));
+      } else if (d.kind === 'del') {
+        children.push(new DeletedTextRun({ id: d.id ?? 1, author: d.author ?? 'Unknown', date: d.date ?? new Date().toISOString(), text: d.text ?? '', italics: d.italic }));
+      } else if (d.kind === 'footnote') {
+        const lines = footnoteBodies.get(d.footnoteId ?? '') ?? [];
+        const bodyParas = (lines.length > 0 ? lines : ['']).map((line) => new Paragraph({ children: [new TextRun({ text: line })] }));
+        children.push(new FootnoteReferenceRun({ children: bodyParas }));
+      } else if (d.kind === 'commentStart') {
+        children.push(new CommentRangeStart(d.id ?? 0));
+      } else if (d.kind === 'commentEnd') {
+        children.push(new CommentRangeEnd(d.id ?? 0));
+      } else if (d.kind === 'commentRef') {
+        children.push(new CommentReference(d.id ?? 0));
+      } else if (d.kind === 'bookmark') {
+        bookmarkSeq++;
+        const safeName = (d.bookmarkName ?? 'bookmark').replace(/[^A-Za-z0-9_]/g, '_').slice(0, 40) || 'bookmark';
+        children.push(new Bookmark({ id: `bm_${bookmarkSeq}_${safeName}`, children: [] }));
+      } else if (d.kind === 'break') {
+        children.push(new TextRun({ break: 1 }));
+      }
+    }
+    return children;
+  };
+
+  const splitDescsForAnchor = (descs: Desc[], anchor: string, commentId: number): Desc[] | null => {
+    const plain = descs.map((d) => (d.kind === 'run' || d.kind === 'ins' || d.kind === 'del' ? d.text ?? '' : '')).join('');
+    const at = plain.indexOf(anchor);
+    if (at < 0) return null;
+    const end = at + anchor.length;
+    const out: Desc[] = [];
+    let pos = 0;
+    let opened = false;
+    for (const d of descs) {
+      const len = d.kind === 'run' || d.kind === 'ins' || d.kind === 'del' ? (d.text ?? '').length : 0;
+      if (len === 0) {
+        out.push(d);
+        continue;
+      }
+      const segStart = pos;
+      const segEnd = pos + len;
+      const pieces: { from: number; to: number }[] = [];
+      if (segStart < at) pieces.push({ from: segStart, to: Math.min(segEnd, at) });
+      if (segEnd > at && segStart < end) pieces.push({ from: Math.max(segStart, at), to: Math.min(segEnd, end) });
+      if (segEnd > end) pieces.push({ from: Math.max(segStart, end), to: segEnd });
+      for (const piece of pieces) {
+        const inAnchor = piece.from >= at && piece.to <= end;
+        if (inAnchor && !opened) {
+          out.push({ kind: 'commentStart', id: commentId });
+          opened = true;
+        }
+        const text = (d.text ?? '').slice(piece.from - segStart, piece.to - segStart);
+        if (text) out.push({ ...d, text });
+        if (inAnchor && piece.to === end) {
+          out.push({ kind: 'commentEnd', id: commentId }, { kind: 'commentRef', id: commentId });
+        }
+      }
+      pos = segEnd;
+    }
+    return out;
+  };
+
+  interface BlockOut {
+    descs?: Desc[];
+    heading?: number;
+    bulletPrefix?: string;
+    tableEl?: Element;
+  }
+  const blocks: BlockOut[] = [];
+
+  const walkBlocks = (el: Element) => {
+    el.childNodes.forEach((node) => {
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const child = node as Element;
+      const tag = child.tagName.toLowerCase();
+      if (child.hasAttribute('data-footnote-section')) return;
+      if (tag === 'table') {
+        blocks.push({ tableEl: child });
+      } else if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') {
+        blocks.push({ descs: collectRuns(child), heading: Number(tag.slice(1)) });
+      } else if (tag === 'ul' || tag === 'ol') {
+        Array.from(child.querySelectorAll(':scope > li')).forEach((li, i) => {
+          blocks.push({ descs: collectRuns(li), bulletPrefix: tag === 'ol' ? `${i + 1}. ` : '• ' });
+        });
+      } else if (tag === 'blockquote' || tag === 'pre' || tag === 'p') {
+        const descs = collectRuns(child, tag === 'blockquote' ? { italic: true } : {});
+        if (descs.length > 0 || (child.textContent ?? '').trim()) blocks.push({ descs });
+      } else if (tag === 'div' || tag === 'section' || tag === 'article') {
+        walkBlocks(child);
+      } else if ((child.textContent ?? '').trim()) {
+        blocks.push({ descs: collectRuns(child) });
+      }
+    });
+  };
+  walkBlocks(parsed.body);
+
+  const pendingComments = [...(options.comments ?? [])];
+  if (pendingComments.length > 0) {
+    for (const block of blocks) {
+      if (!block.descs) continue;
+      for (let i = pendingComments.length - 1; i >= 0; i--) {
+        const comment = pendingComments[i];
+        if (!comment.anchorText) continue;
+        const split = splitDescsForAnchor(block.descs, comment.anchorText, comment.id);
+        if (split) {
+          block.descs = split;
+          pendingComments.splice(i, 1);
+        }
+      }
     }
   }
 
-  if (paragraphs.length === 0) {
-    paragraphs.push(new Paragraph({ text: title }));
+  const HeadingLevelMap: Record<number, (typeof HeadingLevel)[keyof typeof HeadingLevel]> = {
+    1: HeadingLevel.HEADING_1,
+    2: HeadingLevel.HEADING_2,
+    3: HeadingLevel.HEADING_3,
+    4: HeadingLevel.HEADING_4,
+    5: HeadingLevel.HEADING_5,
+    6: HeadingLevel.HEADING_6,
+  };
+
+  const flowChildren: unknown[] = [];
+  for (const block of blocks) {
+    if (block.tableEl) {
+      const rows: InstanceType<typeof TableRow>[] = [];
+      block.tableEl.querySelectorAll('tr').forEach((tr) => {
+        const cells: InstanceType<typeof TableCell>[] = [];
+        tr.querySelectorAll('th, td').forEach((cell) => {
+          cells.push(new TableCell({ children: [new Paragraph({ children: materialize(collectRuns(cell)) as never })] }));
+        });
+        if (cells.length > 0) rows.push(new TableRow({ children: cells }));
+      });
+      if (rows.length > 0) flowChildren.push(new Table({ rows, width: { size: 100, type: WidthType.PERCENTAGE } }));
+      continue;
+    }
+    const children = materialize(block.descs ?? []);
+    const effective = block.bulletPrefix && children.length > 0
+      ? [new TextRun({ text: block.bulletPrefix }), ...children]
+      : children;
+    if (block.heading) {
+      flowChildren.push(new Paragraph({ children: effective as never, heading: HeadingLevelMap[block.heading] }));
+    } else if (effective.length > 0) {
+      flowChildren.push(new Paragraph({ children: effective as never, spacing: { after: 140 } }));
+    }
   }
 
-  const doc = new Document({
-    sections: [{ properties: {}, children: paragraphs }],
-  });
+  if (flowChildren.length === 0) {
+    flowChildren.push(new Paragraph({ text: title }));
+  }
+
+  const headerFooter = (text: string | undefined, isHeader: boolean) => {
+    if (!text?.trim()) return undefined;
+    const Wrapper = isHeader ? Header : Footer;
+    return new Wrapper({ children: [new Paragraph({ children: [new TextRun({ text })] })] });
+  };
+
+  const section: Record<string, unknown> = { children: flowChildren };
+  const headers: Record<string, unknown> = {};
+  const footers: Record<string, unknown> = {};
+  const defH = headerFooter(options.headerText, true);
+  const firstH = headerFooter(options.firstHeaderText, true);
+  const evenH = headerFooter(options.evenHeaderText, true);
+  const defF = headerFooter(options.footerText, false);
+  const firstF = headerFooter(options.firstFooterText, false);
+  const evenF = headerFooter(options.evenFooterText, false);
+  if (defH) headers.default = defH;
+  if (firstH) headers.first = firstH;
+  if (evenH) headers.even = evenH;
+  if (defF) footers.default = defF;
+  if (firstF) footers.first = firstF;
+  if (evenF) footers.even = evenF;
+  if (Object.keys(headers).length > 0) section.headers = headers;
+  if (Object.keys(footers).length > 0) section.footers = footers;
+  if (options.differentFirstPage) {
+    section.properties = { titlePage: true };
+  }
+
+  const docOptions: Record<string, unknown> = { sections: [section] };
+  if (options.differentOddEven) docOptions.evenAndOddHeaderAndFooters = true;
+  if ((options.comments ?? []).length > 0) {
+    docOptions.comments = {
+      children: (options.comments ?? []).map(
+        (c) =>
+          new Comment({
+            id: c.id,
+            author: c.author || 'Unknown',
+            initials: (c.author || 'U').split(/\s+/).map((w) => w.charAt(0)).join('').slice(0, 3).toUpperCase(),
+            date: c.date ? new Date(c.date) : undefined,
+            children: [new Paragraph({ children: [new TextRun({ text: c.text })] })],
+          }),
+      ),
+    };
+  }
+
+  const doc = new Document(docOptions as never);
   const blob = await Packer.toBlob(doc);
   downloadBlob(blob, safeFilename(title, 'docx'));
 }

@@ -21,6 +21,7 @@ import {
   type DocPageNumberPos,
   type DocPagelessWidth,
 } from '../../lib/docs/docMenuHelpers';
+import type { SubstitutionPair } from '../../lib/docs/smartQuotes';
 import { ModalFrame } from '../shared/ModalFrame';
 
 export type DocsDialogKind =
@@ -47,6 +48,17 @@ export interface DocsLayoutSettings {
   pageColor: string;
   pagelessWidth: DocPagelessWidth;
   pagelessBackground: string;
+  differentFirstPage: boolean;
+  differentOddEven: boolean;
+  firstHeaderText: string;
+  firstFooterText: string;
+  evenHeaderText: string;
+  evenFooterText: string;
+  watermarkImageUrl: string;
+  watermarkOpacity: number;
+  smartQuotes: boolean;
+  substitutions: SubstitutionPair[];
+  translateEndpoint: string;
   pageNumberPos: DocPageNumberPos;
   headerText: string;
   footerText: string;
@@ -347,6 +359,32 @@ export function DocsMenuDialogs({
                     className="w-full px-3 py-2 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0]"
                   />
                 </label>
+                <ToggleRow label="Different first page" description="Use separate header/footer on page 1" checked={settings.differentFirstPage} onChange={(v) => onUpdateSettings({ differentFirstPage: v })} />
+                {settings.differentFirstPage && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="block">
+                      <span className="text-xs font-semibold text-[#444746] block mb-1.5">First page header</span>
+                      <input value={settings.firstHeaderText} onChange={(e) => onUpdateSettings({ firstHeaderText: e.target.value })} placeholder="First page only…" className="w-full px-3 py-2 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0]" />
+                    </label>
+                    <label className="block">
+                      <span className="text-xs font-semibold text-[#444746] block mb-1.5">First page footer</span>
+                      <input value={settings.firstFooterText} onChange={(e) => onUpdateSettings({ firstFooterText: e.target.value })} placeholder="First page only…" className="w-full px-3 py-2 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0]" />
+                    </label>
+                  </div>
+                )}
+                <ToggleRow label="Different odd & even pages" description="Use separate headers/footers on even pages" checked={settings.differentOddEven} onChange={(v) => onUpdateSettings({ differentOddEven: v })} />
+                {settings.differentOddEven && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="block">
+                      <span className="text-xs font-semibold text-[#444746] block mb-1.5">Even page header</span>
+                      <input value={settings.evenHeaderText} onChange={(e) => onUpdateSettings({ evenHeaderText: e.target.value })} placeholder="Even pages…" className="w-full px-3 py-2 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0]" />
+                    </label>
+                    <label className="block">
+                      <span className="text-xs font-semibold text-[#444746] block mb-1.5">Even page footer</span>
+                      <input value={settings.evenFooterText} onChange={(e) => onUpdateSettings({ evenFooterText: e.target.value })} placeholder="Even pages…" className="w-full px-3 py-2 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0]" />
+                    </label>
+                  </div>
+                )}
               </div>
 
               {onSavePageDefaults && (
@@ -408,6 +446,31 @@ export function DocsMenuDialogs({
               )}
             </div>
           </label>
+
+          <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-3 items-end">
+            <label className="block">
+              <span className="text-xs font-semibold text-[#444746] block mb-1.5">Watermark image URL (optional)</span>
+              <input
+                value={settings.watermarkImageUrl}
+                onChange={(e) => onUpdateSettings({ watermarkImageUrl: e.target.value })}
+                placeholder="https://…/logo.png"
+                className="w-full px-3 py-2 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0]"
+              />
+            </label>
+            <label className="block">
+              <span className="text-xs font-semibold text-[#444746] block mb-1.5">Opacity</span>
+              <input
+                type="range"
+                min={0.02}
+                max={0.6}
+                step={0.02}
+                value={settings.watermarkOpacity}
+                onChange={(e) => onUpdateSettings({ watermarkOpacity: Number(e.target.value) })}
+                className="w-36 accent-[#0B57D0]"
+                aria-label="Watermark opacity"
+              />
+            </label>
+          </div>
 
           <div className="flex justify-end pt-2">
             <button type="button" onClick={onClose} className="px-5 py-2 rounded-full bg-[#0B57D0] text-white text-sm font-medium hover:bg-[#0842A0] cursor-pointer">
@@ -584,6 +647,56 @@ export function DocsMenuDialogs({
           <ToggleRow label="Show line numbers" description="Display subtle left-margin line numbering" checked={settings.showLineNumbers} onChange={(v) => onUpdateSettings({ showLineNumbers: v })} />
           <ToggleRow label="Spellcheck underline" description="Use browser spelling suggestions" checked={settings.spellcheckEnabled} onChange={(v) => onUpdateSettings({ spellcheckEnabled: v })} />
           <ToggleRow label="Document status bar" description="Show page, word, and reading time bar" checked={settings.showStatusBar} onChange={(v) => onUpdateSettings({ showStatusBar: v })} />
+          <ToggleRow label="Smart quotes" description="Replace straight quotes with typographic quotes while typing" checked={settings.smartQuotes} onChange={(v) => onUpdateSettings({ smartQuotes: v })} />
+          <ToggleRow label="Text substitutions" description="Auto-replace --, ..., (c) and your pairs while typing" checked={settings.substitutions.length > 0} onChange={(v) => onUpdateSettings({ substitutions: v ? [{ from: '---', to: '\u2014' }, { from: '--', to: '\u2013' }, { from: '...', to: '\u2026' }, { from: '(c)', to: '\u00a9' }] : [] })} />
+          {settings.substitutions.length > 0 && (
+            <div className="px-3 pt-2 space-y-1.5">
+              <div className="text-xs font-semibold text-[#444746]">Substitutions</div>
+              {settings.substitutions.map((pair, idx) => (
+                <div key={idx} className="flex items-center gap-1.5">
+                  <input
+                    value={pair.from}
+                    onChange={(e) => onUpdateSettings({ substitutions: settings.substitutions.map((p, i) => (i === idx ? { ...p, from: e.target.value } : p)) })}
+                    aria-label="Replace this"
+                    className="w-24 h-8 px-2 rounded-lg border border-[#DADCE0] text-xs font-mono outline-none focus:border-[#0B57D0]"
+                  />
+                  <span className="text-[#80868B] text-xs">→</span>
+                  <input
+                    value={pair.to}
+                    onChange={(e) => onUpdateSettings({ substitutions: settings.substitutions.map((p, i) => (i === idx ? { ...p, to: e.target.value } : p)) })}
+                    aria-label="With this"
+                    className="flex-1 h-8 px-2 rounded-lg border border-[#DADCE0] text-xs font-mono outline-none focus:border-[#0B57D0]"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Remove substitution"
+                    onClick={() => onUpdateSettings({ substitutions: settings.substitutions.filter((_, i) => i !== idx) })}
+                    className="text-[#B3261E] text-xs font-medium hover:underline cursor-pointer shrink-0"
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ substitutions: [...settings.substitutions, { from: '', to: '' }] })}
+                className="text-xs font-medium text-[#0B57D0] hover:underline cursor-pointer"
+              >
+                + Add substitution
+              </button>
+            </div>
+          )}
+          <div className="px-3 pt-3">
+            <label className="block">
+              <span className="text-xs font-semibold text-[#444746] block mb-1.5">Translation endpoint (LibreTranslate)</span>
+              <input
+                value={settings.translateEndpoint}
+                onChange={(e) => onUpdateSettings({ translateEndpoint: e.target.value })}
+                placeholder="https://libretranslate.com/translate"
+                className="w-full px-3 py-2 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0] font-mono"
+              />
+            </label>
+          </div>
           <div className="pt-3 mt-2 border-t border-[#E8EAED] px-3">
             <div className="text-xs font-semibold text-[#444746] mb-2">Text columns</div>
             <div className="flex gap-2">

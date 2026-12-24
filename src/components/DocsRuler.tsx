@@ -1,11 +1,25 @@
 import { useRef, useState } from 'react';
 import { useI18n } from '../lib/i18n';
 
+export type TabStopAlign = 'left' | 'center' | 'right';
+
+export interface TabStop {
+  px: number;
+  align: TabStopAlign;
+}
+
 export interface DocsRulerState {
   leftIndentPx: number;
   rightIndentPx: number;
   firstLineIndentPx: number;
-  tabStopsPx: number[];
+  /** Legacy entries may be plain numbers; normalize with normalizeTabStop. */
+  tabStopsPx: Array<number | TabStop>;
+}
+
+export function normalizeTabStop(entry: number | TabStop): TabStop {
+  if (typeof entry === 'number') return { px: entry, align: 'left' };
+  const align = entry.align === 'center' || entry.align === 'right' ? entry.align : 'left';
+  return { px: Number(entry.px) || 0, align };
 }
 
 interface DocsRulerProps {
@@ -22,6 +36,7 @@ export function DocsRuler({ pageWidthPx, state, editable, onChange, onGuideChang
   const { t } = useI18n();
   const rulerRef = useRef<HTMLDivElement | null>(null);
   const [dragging, setDragging] = useState<DragTarget>(null);
+  const [nextTabAlign, setNextTabAlign] = useState<TabStopAlign>('left');
 
   const cmPx = 37.8; // ~1 cm at 96 DPI
   const totalCm = Math.floor(pageWidthPx / cmPx);
@@ -37,12 +52,15 @@ export function DocsRuler({ pageWidthPx, state, editable, onChange, onGuideChang
     const onMove = (ev: PointerEvent) => {
       const relX = Math.max(0, Math.min(pageWidthPx, Math.round(ev.clientX - rect.left)));
       if (target === 'first') {
-        const clamped = Math.max(24, Math.min(pageWidthPx - state.rightIndentPx - 80, relX));
+        const clamped = Math.max(16, Math.min(pageWidthPx - state.rightIndentPx - 80, relX));
         onChange({ ...state, firstLineIndentPx: clamped - state.leftIndentPx });
         onGuideChange?.(clamped);
       } else if (target === 'left') {
         const clamped = Math.max(24, Math.min(pageWidthPx - state.rightIndentPx - 140, relX));
-        onChange({ ...state, leftIndentPx: clamped });
+        // Independent hanging indent: the first-line marker keeps its
+        // absolute position while the left indent moves.
+        const absoluteFirst = state.leftIndentPx + state.firstLineIndentPx;
+        onChange({ ...state, leftIndentPx: clamped, firstLineIndentPx: absoluteFirst - clamped });
         onGuideChange?.(clamped);
       } else if (target === 'right') {
         const rightEdge = Math.max(state.leftIndentPx + 140, Math.min(pageWidthPx - 24, relX));
@@ -69,16 +87,17 @@ export function DocsRuler({ pageWidthPx, state, editable, onChange, onGuideChang
     const x = Math.round(e.clientX - rect.left);
     if (x < state.leftIndentPx + 12 || x > pageWidthPx - state.rightIndentPx - 12) return;
     // Toggle off if clicking close to existing tab stop
-    const nearIdx = state.tabStopsPx.findIndex((ts) => Math.abs(ts - x) <= 8);
+    const normalized = state.tabStopsPx.map(normalizeTabStop);
+    const nearIdx = normalized.findIndex((ts) => Math.abs(ts.px - x) <= 8);
     if (nearIdx >= 0) {
       onChange({
         ...state,
-        tabStopsPx: state.tabStopsPx.filter((_, i) => i !== nearIdx),
+        tabStopsPx: normalized.filter((_, i) => i !== nearIdx),
       });
     } else {
       onChange({
         ...state,
-        tabStopsPx: [...state.tabStopsPx, x].sort((a, b) => a - b),
+        tabStopsPx: [...normalized, { px: x, align: nextTabAlign }].sort((a, b) => a.px - b.px),
       });
     }
   };
@@ -127,13 +146,36 @@ export function DocsRuler({ pageWidthPx, state, editable, onChange, onGuideChang
           );
         })}
 
-        {/* User Tab Stop Markers */}
-        {state.tabStopsPx.map((ts, idx) => (
+        {/* Next tab stop alignment picker */}
+        <div className="absolute left-1 top-1/2 -translate-y-1/2 z-20 flex items-center gap-0.5 bg-white/90 rounded-full border border-[#DADCE0] px-1 py-0.5">
+          {(['left', 'center', 'right'] as TabStopAlign[]).map((align) => (
+            <button
+              key={align}
+              type="button"
+              title={`${align} tab stop (click ruler to place)`}
+              aria-label={`${align} tab stop`}
+              onClick={(e) => { e.stopPropagation(); setNextTabAlign(align); }}
+              onPointerDown={(e) => e.stopPropagation()}
+              className={`w-4 h-4 rounded text-[9px] font-bold cursor-pointer ${nextTabAlign === align ? 'bg-[#0B57D0] text-white' : 'text-[#5F6368] hover:bg-[#EDF2FA]'}`}
+            >
+              {align === 'left' ? 'L' : align === 'center' ? 'C' : 'R'}
+            </button>
+          ))}
+        </div>
+
+        {/* User Tab Stop Markers (shape encodes alignment) */}
+        {state.tabStopsPx.map(normalizeTabStop).map((ts, idx) => (
           <div
-            key={`${ts}-${idx}`}
-            style={{ left: ts - 3 }}
-            title={`Tab stop ${Math.round(ts)}px`}
-            className="absolute bottom-[3px] w-[7px] h-[7px] border-l-2 border-b-2 border-[#0B57D0] pointer-events-none"
+            key={`${ts.px}-${ts.align}-${idx}`}
+            style={{ left: ts.px - 3 }}
+            title={`${ts.align} tab stop at ${Math.round(ts.px)}px (click to remove)`}
+            className={`absolute bottom-[3px] w-[7px] h-[7px] border-[#0B57D0] pointer-events-none ${
+              ts.align === 'center'
+                ? 'bg-[#0B57D0] rotate-45'
+                : ts.align === 'right'
+                  ? 'border-r-2 border-b-2'
+                  : 'border-l-2 border-b-2'
+            }`}
           />
         ))}
 

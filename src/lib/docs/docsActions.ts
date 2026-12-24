@@ -40,6 +40,18 @@ export interface BuildDocsActionsInput {
   onOpenComments: () => void;
   onOpenReviewSuggestions?: () => void;
   onOpenCompareDocs?: () => void;
+  onInsertFootnote?: () => void;
+  onInsertEquation?: () => void;
+  onInsertCitation?: () => void;
+  onInsertBookmark?: () => void;
+  onInsertDropdown?: () => void;
+  onInsertSmartChip?: () => void;
+  onInsertToc?: (style: 'plain' | 'dotted' | 'links') => void;
+  onInsertBibliography?: () => void;
+  onInsertSectionBreakNext?: () => void;
+  onInsertSectionBreakContinuous?: (columns: number) => void;
+  onOpenTranslate?: () => void;
+  exportComments?: import('../export/exporters').DocxExportComment[];
   onSetMode?: (mode: 'editing' | 'suggesting' | 'viewing') => void;
   viewingPreview?: boolean;
   onNotify: (message: string) => void;
@@ -61,6 +73,8 @@ export const DOCS_SUBMENUS: Record<string, { label: string; order: number; divid
   'format.lists': { label: 'Bullets & numbering', order: 60 },
   'format.orientation': { label: 'Page orientation', order: 80 },
   'tools.spelling': { label: 'Spelling & grammar', order: 10 },
+  'insert.toc': { label: 'Table of contents', order: 75 },
+  'insert.sectionBreak': { label: 'Section break', order: 80 },
   'extensions.addons': { label: 'Add-ons', order: 10 },
 };
 
@@ -95,7 +109,21 @@ export function buildDocsActions(ctx: BuildDocsActionsInput): ActionDefinition[]
       order: 10,
       isEnabled: (c) => !c.blockExport,
       disabledReason: getExportDisabledReason,
-      run: () => { if (editor) exportDocDocx(meta.title, editor.getHTML()); },
+      run: () => {
+        if (editor) {
+          exportDocDocx(meta.title, editor.getHTML(), {
+            headerText: settings.headerText,
+            footerText: settings.footerText,
+            firstHeaderText: settings.firstHeaderText,
+            firstFooterText: settings.firstFooterText,
+            evenHeaderText: settings.evenHeaderText,
+            evenFooterText: settings.evenFooterText,
+            differentFirstPage: settings.differentFirstPage,
+            differentOddEven: settings.differentOddEven,
+            comments: ctx.exportComments,
+          });
+        }
+      },
     },
     {
       id: 'docs.file.dl.rtf',
@@ -444,6 +472,97 @@ export function buildDocsActions(ctx: BuildDocsActionsInput): ActionDefinition[]
       run: () => ctx.onOpenDialog('pageSetup'),
     },
     {
+      id: 'docs.insert.footnote',
+      menuPath: ['insert', 'footnote'],
+      label: 'Footnote',
+      shortcut: 'Ctrl+Alt+F',
+      order: 60,
+      isEnabled: (c) => c.canEdit,
+      disabledReason: getEditDisabledReason,
+      run: () => ctx.onInsertFootnote?.(),
+    },
+    {
+      id: 'docs.insert.equation',
+      menuPath: ['insert', 'equation'],
+      label: 'Equation…',
+      order: 65,
+      isEnabled: (c) => c.canEdit,
+      disabledReason: getEditDisabledReason,
+      run: () => ctx.onInsertEquation?.(),
+    },
+    {
+      id: 'docs.insert.citation',
+      menuPath: ['insert', 'citation'],
+      label: 'Citation (BibTeX)…',
+      order: 70,
+      isEnabled: (c) => c.canEdit,
+      disabledReason: getEditDisabledReason,
+      run: () => ctx.onInsertCitation?.(),
+    },
+    {
+      id: 'docs.insert.dropdown',
+      menuPath: ['insert', 'dropdown'],
+      label: 'Dropdown…',
+      order: 72,
+      isEnabled: (c) => c.canEdit,
+      disabledReason: getEditDisabledReason,
+      run: () => ctx.onInsertDropdown?.(),
+    },
+    {
+      id: 'docs.insert.smartChip',
+      menuPath: ['insert', 'chips', 'smart'],
+      label: 'Smart chip (type @)…',
+      order: 30,
+      isEnabled: (c) => c.canEdit,
+      disabledReason: getEditDisabledReason,
+      run: () => ctx.onInsertSmartChip?.(),
+    },
+    {
+      id: 'docs.insert.bookmark',
+      menuPath: ['insert', 'bookmark'],
+      label: 'Bookmark…',
+      order: 74,
+      isEnabled: (c) => c.canEdit,
+      disabledReason: getEditDisabledReason,
+      run: () => ctx.onInsertBookmark?.(),
+    },
+    ...(['plain', 'dotted', 'links'] as const).map((style, i) => ({
+      id: `docs.insert.toc.${style}`,
+      menuPath: ['insert', 'toc', style],
+      label: style === 'plain' ? 'Plain text' : style === 'dotted' ? 'With leader dots' : 'Blue links',
+      order: 10 + i * 10,
+      isEnabled: (c: { canEdit: boolean }) => c.canEdit,
+      disabledReason: getEditDisabledReason,
+      run: () => ctx.onInsertToc?.(style),
+    })),
+    {
+      id: 'docs.insert.bibliography',
+      menuPath: ['insert', 'bibliography'],
+      label: 'Bibliography',
+      order: 76,
+      isEnabled: (c) => c.canEdit,
+      disabledReason: getEditDisabledReason,
+      run: () => ctx.onInsertBibliography?.(),
+    },
+    {
+      id: 'docs.insert.sectionBreak.next',
+      menuPath: ['insert', 'sectionBreak', 'nextPage'],
+      label: 'Next page',
+      order: 10,
+      isEnabled: (c) => c.canEdit,
+      disabledReason: getEditDisabledReason,
+      run: () => ctx.onInsertSectionBreakNext?.(),
+    },
+    ...([1, 2, 3] as const).map((cols) => ({
+      id: `docs.insert.sectionBreak.cont${cols}`,
+      menuPath: ['insert', 'sectionBreak', `continuous${cols}`],
+      label: `${cols} column${cols === 1 ? '' : 's'}`,
+      order: 20 + cols * 10,
+      isEnabled: (c: { canEdit: boolean }) => c.canEdit,
+      disabledReason: getEditDisabledReason,
+      run: () => ctx.onInsertSectionBreakContinuous?.(cols),
+    })),
+    {
       id: 'docs.insert.comment',
       menuPath: ['insert', 'comment'],
       label: t('addComment'),
@@ -531,6 +650,8 @@ export function buildDocsActions(ctx: BuildDocsActionsInput): ActionDefinition[]
     { id: 'docs.tools.wordCount', menuPath: ['tools', 'wordCount'], label: 'Word count', shortcut: 'Mod+Shift+C', order: 20, run: ctx.onOpenWordCount },
     { id: 'docs.tools.review', menuPath: ['tools', 'review'], label: 'Review suggested edits', order: 30, run: () => (ctx.onOpenReviewSuggestions ? ctx.onOpenReviewSuggestions() : ctx.onOpenComments()) },
     { id: 'docs.tools.compare', menuPath: ['tools', 'compare'], label: 'Compare documents…', order: 35, run: () => ctx.onOpenCompareDocs?.() },
+    { id: 'docs.tools.translate', menuPath: ['tools', 'translate'], label: 'Translate document…', order: 36, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onOpenTranslate?.() },
+    { id: 'docs.tools.bookmarks', menuPath: ['tools', 'bookmarks'], label: 'Bookmarks…', order: 37, run: () => ctx.onInsertBookmark?.() },
     { id: 'docs.tools.linkedObjects', menuPath: ['tools', 'linkedObjects'], label: 'Linked objects', order: 50, dividerBefore: true, run: () => ctx.onOpenDialog('linkedObjects') },
     { id: 'docs.tools.prefs', menuPath: ['tools', 'prefs'], label: 'Preferences', order: 60, dividerBefore: true, run: () => ctx.onOpenDialog('preferences') },
 

@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
+import type { Editor as TiptapEditor } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import Underline from '@tiptap/extension-underline';
 import TextAlign from '@tiptap/extension-text-align';
 import Highlight from '@tiptap/extension-highlight';
 import Link from '@tiptap/extension-link';
 import Image from '@tiptap/extension-image';
-import { TextStyle, Color, FontFamily } from '@tiptap/extension-text-style';
+import { TextStyle, Color, FontFamily, FontSize } from '@tiptap/extension-text-style';
 import { Table, TableRow, TableHeader, TableCell } from '@tiptap/extension-table';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
@@ -50,6 +51,12 @@ import {
   RemoveFormatting,
   BarChart3,
   Clock,
+  Paintbrush,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  CaseSensitive,
+  WholeWord,
 } from 'lucide-react';
 import { useDocSession } from '../hooks/useDocSession';
 import { EditorShell, type EditorCoreActions } from '../components/EditorShell';
@@ -87,8 +94,52 @@ import {
 } from '../components/docs/SuggestionExtension';
 import { SuggestionReviewModal } from '../components/docs/SuggestionReviewModal';
 import { CompareDocsModal, type ComparableDoc } from '../components/docs/CompareDocsModal';
-import { buildCompareHtml, diffLines, normalizeDocLines } from '../lib/docs/suggestionDiff';
+import { buildCompareHtml, diffLines, escapeHtml, normalizeDocLines } from '../lib/docs/suggestionDiff';
 import { DOMParser as PmDOMParser } from '@tiptap/pm/model';
+import { TextSelection as PmTextSelection } from '@tiptap/pm/state';
+import { BookmarkModal, CitationModal, DropdownPillModal, EquationModal, TranslateModal, type BookmarkEntry } from '../components/docs/DocsInsertModals';
+import type { CslItem } from '../lib/docs/bibtex';
+import { getSelectionStyleSummary, type SelectionStyleSummary } from '../lib/docs/selectionStyle';
+import { findMatches, type FindMatch } from '../lib/docs/findReplace';
+import { DEFAULT_SUBSTITUTIONS, type SmartTextPreferences, type SubstitutionPair } from '../lib/docs/smartQuotes';
+import {
+  BibliographySection,
+  BookmarkAnchor,
+  Citation,
+  DropdownPill,
+  Equation,
+  FootnoteBody,
+  FootnoteRef,
+  FootnoteSection,
+  InlineNodesExtension,
+  SectionBreak,
+  SmartChip,
+  TableOfContents,
+  insertFootnoteAtCaret,
+} from '../components/docs/InlineNodesExtension';
+import { BulletListStyled, OrderedListStyled, type BulletChar, type OrderedListType } from '../components/docs/ListStyleExtension';
+import { invisiblesPluginKey } from '../components/docs/InlineNodesExtension';
+
+const DocImage = Image.extend({
+  addAttributes() {
+    return {
+      align: {
+        default: 'center',
+        parseHTML: (element: HTMLElement) => element.getAttribute('data-align') ?? 'center',
+        renderHTML: (attributes: Record<string, unknown>) => ({
+          'data-align': String(attributes.align ?? 'center'),
+          class: `wd-img-${String(attributes.align ?? 'center')}`,
+        }),
+      },
+      width: {
+        default: null,
+        parseHTML: (element: HTMLElement) => element.getAttribute('width'),
+        renderHTML: (attributes: Record<string, unknown>) =>
+          attributes.width ? { width: String(attributes.width) } : {},
+      },
+    };
+  },
+});
 import {
   DocsMenuDialogs,
   type DocsDialogKind,
@@ -189,6 +240,7 @@ interface StoredDocsPrefs {
   spellcheckEnabled?: boolean;
   zenMode?: boolean;
   showStatusBar?: boolean;
+  showWordCountHud?: boolean;
 }
 
 function readStoredDocsPrefs(): StoredDocsPrefs {
@@ -341,6 +393,17 @@ function DocsEditorInner({
   const [headerText, setHeaderText] = useState('');
   const [footerText, setFooterText] = useState('');
   const [watermarkText, setWatermarkText] = useState('');
+  const [watermarkImageUrl, setWatermarkImageUrl] = useState('');
+  const [watermarkOpacity, setWatermarkOpacity] = useState(0.18);
+  const [differentFirstPage, setDifferentFirstPage] = useState(false);
+  const [differentOddEven, setDifferentOddEven] = useState(false);
+  const [firstHeaderText, setFirstHeaderText] = useState('');
+  const [firstFooterText, setFirstFooterText] = useState('');
+  const [evenHeaderText, setEvenHeaderText] = useState('');
+  const [evenFooterText, setEvenFooterText] = useState('');
+  const [smartQuotesPref, setSmartQuotesPref] = useState(true);
+  const [substitutionsPref, setSubstitutionsPref] = useState<SubstitutionPair[]>(DEFAULT_SUBSTITUTIONS);
+  const [translateEndpoint, setTranslateEndpoint] = useState('https://libretranslate.com/translate');
   const [docLanguage, setDocLanguage] = useState('en');
   const [columns, setColumns] = useState<DocColumns>(storedPrefs.columns ?? 1);
   const [lineSpacing, setLineSpacing] = useState<DocLineSpacing>(storedPrefs.lineSpacing ?? '1.5');
@@ -364,6 +427,15 @@ function DocsEditorInner({
   const [reviewSuggestionsOpen, setReviewSuggestionsOpen] = useState(false);
   const [suggestionsTick, setSuggestionsTick] = useState(0);
   const [compareOpen, setCompareOpen] = useState(false);
+  const [citationOpen, setCitationOpen] = useState(false);
+  const [bookmarkOpen, setBookmarkOpen] = useState(false);
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [translateOpen, setTranslateOpen] = useState(false);
+  const [mentionPopup, setMentionPopup] = useState<{ query: string; from: number; x: number; y: number } | null>(null);
+  const [mentionItems, setMentionItemsState] = useState<Array<{ kind: 'person' | 'file'; label: string; refId: string; email?: string }>>([]);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const mentionDismissedRef = useRef<string | null>(null);
+  const mentionDocsCacheRef = useRef<ComparableDoc[] | null>(null);
   const [compareDocs, setCompareDocs] = useState<ComparableDoc[]>([]);
   const [compareDocsLoading, setCompareDocsLoading] = useState(false);
   const [docTabs, setDocTabs] = useState<DocTabMeta[]>([]);
@@ -373,6 +445,12 @@ function DocsEditorInner({
   const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [findText, setFindText] = useState('');
+  const [findMatchCase, setFindMatchCase] = useState(false);
+  const [findRegex, setFindRegex] = useState(false);
+  const [findDiacritics, setFindDiacritics] = useState(false);
+  const [findWholeWord, setFindWholeWord] = useState(false);
+  const [docTick, setDocTick] = useState(0);
+  const [showWordHud, setShowWordHud] = useState(() => storedPrefs.showWordCountHud !== false);
   const [replaceText, setReplaceText] = useState('');
   const [wordCountOpen, setWordCountOpen] = useState(false);
   const [draftAnchor, setDraftAnchor] = useState('');
@@ -502,6 +580,35 @@ function DocsEditorInner({
       if (typeof metaMap.get('headerText') === 'string') setHeaderText(metaMap.get('headerText') as string);
       if (typeof metaMap.get('footerText') === 'string') setFooterText(metaMap.get('footerText') as string);
       if (typeof metaMap.get('watermarkText') === 'string') setWatermarkText(metaMap.get('watermarkText') as string);
+      if (typeof metaMap.get('watermarkImageUrl') === 'string') setWatermarkImageUrl(metaMap.get('watermarkImageUrl') as string);
+      if (typeof metaMap.get('watermarkOpacity') === 'number') setWatermarkOpacity(metaMap.get('watermarkOpacity') as number);
+      if (typeof metaMap.has === 'function' && metaMap.has('differentFirstPage')) setDifferentFirstPage(metaMap.get('differentFirstPage') === true);
+      if (metaMap.has('differentOddEven')) setDifferentOddEven(metaMap.get('differentOddEven') === true);
+      if (typeof metaMap.get('firstHeaderText') === 'string') setFirstHeaderText(metaMap.get('firstHeaderText') as string);
+      if (typeof metaMap.get('firstFooterText') === 'string') setFirstFooterText(metaMap.get('firstFooterText') as string);
+      if (typeof metaMap.get('evenHeaderText') === 'string') setEvenHeaderText(metaMap.get('evenHeaderText') as string);
+      if (typeof metaMap.get('evenFooterText') === 'string') setEvenFooterText(metaMap.get('evenFooterText') as string);
+      if (metaMap.has('smartQuotes')) setSmartQuotesPref(metaMap.get('smartQuotes') === true);
+      if (typeof metaMap.get('substitutions') === 'string') {
+        try {
+          const parsedSubs = JSON.parse(metaMap.get('substitutions') as string) as unknown;
+          if (Array.isArray(parsedSubs)) {
+            setSubstitutionsPref(parsedSubs.filter((x): x is SubstitutionPair => !!x && typeof x === 'object' && typeof (x as SubstitutionPair).from === 'string'));
+          }
+        } catch { /* keep defaults */ }
+      }
+      if (typeof metaMap.get('translateEndpoint') === 'string') setTranslateEndpoint(metaMap.get('translateEndpoint') as string);
+      if (typeof metaMap.get('paraStyles') === 'string') {
+        try {
+          const parsedStyles = JSON.parse(metaMap.get('paraStyles') as string) as Record<string, { fontFamily?: string; fontSize?: string; color?: string; bold?: boolean }>;
+          const normalized: Record<number, { fontFamily?: string; fontSize?: string; color?: string; bold?: boolean }> = {};
+          for (const [k, v] of Object.entries(parsedStyles ?? {})) {
+            const lvl = Number(k);
+            if (lvl >= 1 && lvl <= 6 && v && typeof v === 'object') normalized[lvl] = v;
+          }
+          setParaStyles(normalized);
+        } catch { /* keep empty */ }
+      }
       if (typeof metaMap.get('docLanguage') === 'string') setDocLanguage(metaMap.get('docLanguage') as string);
     };
     readMeta();
@@ -520,12 +627,13 @@ function DocsEditorInner({
         spellcheckEnabled,
         zenMode,
         showStatusBar,
+        showWordCountHud: showWordHud,
       };
       localStorage.setItem(DOCS_PREFS_STORAGE_KEY, JSON.stringify(prefs));
     } catch {
       // ignore storage errors
     }
-  }, [columns, lineSpacing, showNonPrinting, showLineNumbers, spellcheckEnabled, zenMode, showStatusBar]);
+  }, [columns, lineSpacing, showNonPrinting, showLineNumbers, spellcheckEnabled, zenMode, showStatusBar, showWordHud]);
 
   const settings = useMemo<DocsLayoutSettings>(
     () => ({
@@ -541,6 +649,17 @@ function DocsEditorInner({
       pageColor,
       pagelessWidth,
       pagelessBackground,
+      differentFirstPage,
+      differentOddEven,
+      firstHeaderText,
+      firstFooterText,
+      evenHeaderText,
+      evenFooterText,
+      watermarkImageUrl,
+      watermarkOpacity,
+      smartQuotes: smartQuotesPref,
+      substitutions: substitutionsPref,
+      translateEndpoint,
       pageNumberPos,
       headerText,
       footerText,
@@ -569,6 +688,17 @@ function DocsEditorInner({
       pageColor,
       pagelessWidth,
       pagelessBackground,
+      differentFirstPage,
+      differentOddEven,
+      firstHeaderText,
+      firstFooterText,
+      evenHeaderText,
+      evenFooterText,
+      watermarkImageUrl,
+      watermarkOpacity,
+      smartQuotesPref,
+      substitutionsPref,
+      translateEndpoint,
       pageNumberPos,
       headerText,
       footerText,
@@ -651,6 +781,50 @@ function DocsEditorInner({
         setWatermarkText(patch.watermarkText);
         metaMap.set('watermarkText', patch.watermarkText);
       }
+      if (patch.watermarkImageUrl !== undefined) {
+        setWatermarkImageUrl(patch.watermarkImageUrl);
+        metaMap.set('watermarkImageUrl', patch.watermarkImageUrl);
+      }
+      if (patch.watermarkOpacity !== undefined) {
+        setWatermarkOpacity(patch.watermarkOpacity);
+        metaMap.set('watermarkOpacity', patch.watermarkOpacity);
+      }
+      if (patch.differentFirstPage !== undefined) {
+        setDifferentFirstPage(patch.differentFirstPage);
+        metaMap.set('differentFirstPage', patch.differentFirstPage);
+      }
+      if (patch.differentOddEven !== undefined) {
+        setDifferentOddEven(patch.differentOddEven);
+        metaMap.set('differentOddEven', patch.differentOddEven);
+      }
+      if (patch.firstHeaderText !== undefined) {
+        setFirstHeaderText(patch.firstHeaderText);
+        metaMap.set('firstHeaderText', patch.firstHeaderText);
+      }
+      if (patch.firstFooterText !== undefined) {
+        setFirstFooterText(patch.firstFooterText);
+        metaMap.set('firstFooterText', patch.firstFooterText);
+      }
+      if (patch.evenHeaderText !== undefined) {
+        setEvenHeaderText(patch.evenHeaderText);
+        metaMap.set('evenHeaderText', patch.evenHeaderText);
+      }
+      if (patch.evenFooterText !== undefined) {
+        setEvenFooterText(patch.evenFooterText);
+        metaMap.set('evenFooterText', patch.evenFooterText);
+      }
+      if (patch.smartQuotes !== undefined) {
+        setSmartQuotesPref(patch.smartQuotes);
+        metaMap.set('smartQuotes', patch.smartQuotes);
+      }
+      if (patch.substitutions !== undefined) {
+        setSubstitutionsPref(patch.substitutions);
+        metaMap.set('substitutions', JSON.stringify(patch.substitutions));
+      }
+      if (patch.translateEndpoint !== undefined) {
+        setTranslateEndpoint(patch.translateEndpoint);
+        metaMap.set('translateEndpoint', patch.translateEndpoint);
+      }
       if (patch.docLanguage !== undefined) {
         setDocLanguage(patch.docLanguage);
         metaMap.set('docLanguage', patch.docLanguage);
@@ -716,6 +890,108 @@ function DocsEditorInner({
     });
   };
 
+  function updateTableOverlay(ed: TiptapEditor) {
+    try {
+      const { from } = ed.state.selection;
+      const $pos = ed.state.doc.resolve(Math.min(from, ed.state.doc.content.size - 1));
+      let inTable = false;
+      for (let d = $pos.depth; d >= 0; d--) {
+        const name = $pos.node(d).type.name;
+        if (name === 'tableCell' || name === 'tableHeader') { inTable = true; break; }
+      }
+      const paperEl = paperRef.current;
+      if (!inTable || !canEditRef.current || !paperEl) {
+        setTableOverlay(null);
+        return;
+      }
+      const domNode = ed.view.domAtPos(Math.min(from, ed.state.doc.content.size - 1)).node as HTMLElement;
+      const wrapper = (domNode.closest?.('.tableWrapper') ?? domNode.querySelector?.('.tableWrapper')) as HTMLElement | null;
+      if (!wrapper) {
+        setTableOverlay(null);
+        return;
+      }
+      const wr = wrapper.getBoundingClientRect();
+      const pr = paperEl.getBoundingClientRect();
+      setTableOverlay({ left: wr.left - pr.left, top: wr.top - pr.top, width: wr.width, height: wr.height });
+    } catch {
+      setTableOverlay(null);
+    }
+  }
+
+  function updateImageBar(ed: TiptapEditor) {
+    try {
+      const sel = ed.state.selection as unknown as { node?: { type: { name: string }; attrs: Record<string, unknown>; nodeSize: number } };
+      let pos: number | null = null;
+      let node: { attrs: Record<string, unknown>; nodeSize: number } | null = null;
+      if (sel.node && sel.node.type.name === 'image') {
+        pos = ed.state.selection.from;
+        node = sel.node;
+      } else {
+        const $from = ed.state.selection.$from;
+        const before = $from.nodeBefore;
+        const after = $from.nodeAfter;
+        if (before && before.type.name === 'image') {
+          pos = $from.pos - before.nodeSize;
+          node = before;
+        } else if (after && after.type.name === 'image') {
+          pos = $from.pos;
+          node = after;
+        }
+      }
+      if (pos === null || !node || !canEditRef.current) {
+        setImageBar(null);
+        return;
+      }
+      const coords = ed.view.coordsAtPos(pos);
+      const align = typeof node.attrs.align === 'string' ? node.attrs.align : 'center';
+      let widthPct = 100;
+      const wAttr = node.attrs.width;
+      if (typeof wAttr === 'string' && wAttr.endsWith('%')) {
+        const n = Number(wAttr.slice(0, -1));
+        if (Number.isFinite(n)) widthPct = n;
+      } else if (typeof wAttr === 'number') {
+        widthPct = 100;
+      }
+      setImageBar({ pos, x: coords.left, y: coords.top, align, widthPct });
+    } catch {
+      setImageBar(null);
+    }
+  }
+
+  const equationEditRequestRef = useRef<(pos: number, latex: string) => void>(() => {});
+  const headingJumpRef = useRef<(index: number) => void>(() => {});
+  const bookmarkJumpRef = useRef<(pos: number) => void>(() => {});
+  const smartPrefsRef = useRef<SmartTextPreferences>({ smartQuotes: true, substitutions: DEFAULT_SUBSTITUTIONS });
+  const paintFormatRef = useRef<{ marks: { type: string; attrs: Record<string, unknown> }[]; textAlign?: string; sticky: boolean } | null>(null);
+  const paintApplyingRef = useRef(false);
+  const [paintActive, setPaintActive] = useState(false);
+  const [mixedStyles, setMixedStyles] = useState<SelectionStyleSummary | null>(null);
+  const [tableOverlay, setTableOverlay] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+  const [imageBar, setImageBar] = useState<{ pos: number; x: number; y: number; align: string; widthPct: number } | null>(null);
+  const canEditRef = useRef(canEdit);
+  canEditRef.current = canEdit;
+  const [fontSizeDraft, setFontSizeDraft] = useState('');
+  const [listMenuOpen, setListMenuOpen] = useState<'bullet' | 'ordered' | null>(null);
+  const [paraStyles, setParaStyles] = useState<Record<number, { fontFamily?: string; fontSize?: string; color?: string; bold?: boolean }>>({});
+  const paraStyleVars = useMemo(() => {
+    const vars: Record<string, string> = {};
+    for (const [lvl, st] of Object.entries(paraStyles)) {
+      if (st.fontSize) vars[`--wd-h${lvl}-size`] = st.fontSize;
+      if (st.fontFamily) vars[`--wd-h${lvl}-family`] = st.fontFamily;
+      if (st.color) vars[`--wd-h${lvl}-color`] = st.color;
+      if (st.bold !== undefined) vars[`--wd-h${lvl}-weight`] = st.bold ? '700' : '400';
+    }
+    return vars;
+  }, [paraStyles]);
+
+  const [equationEdit, setEquationEdit] = useState<{ pos: number | null; latex: string } | null>(null);
+
+  const headerForPage = (idx: number) =>
+    differentFirstPage && idx === 0 ? firstHeaderText : differentOddEven && idx % 2 === 1 ? evenHeaderText || headerText : headerText;
+  const footerForPage = (idx: number) =>
+    differentFirstPage && idx === 0 ? firstFooterText : differentOddEven && idx % 2 === 1 ? evenFooterText || footerText : footerText;
+  const safeWatermarkImageUrl = watermarkImageUrl.trim() ? sanitizeUrl(watermarkImageUrl.trim()) : '';
+
   const editor = useEditor(
     {
       editable: canEdit || role === 'commenter',
@@ -724,7 +1000,11 @@ function DocsEditorInner({
           undoRedo: false,
           link: false,
           underline: false,
+          bulletList: false,
+          orderedList: false,
         }),
+        BulletListStyled,
+        OrderedListStyled,
         Underline,
         TextStyle,
         Color,
@@ -737,7 +1017,7 @@ function DocsEditorInner({
           openOnClick: true,
           HTMLAttributes: { rel: 'noopener noreferrer', target: '_blank' },
         }),
-        Image.configure({ allowBase64: true }),
+        DocImage.configure({ allowBase64: true }),
         Table.configure({ resizable: true }),
         TableRow,
         TableHeader,
@@ -761,6 +1041,24 @@ function DocsEditorInner({
           getMode: () => docModeRef.current,
           getAuthor: () => ({ id: user.id || user.email, name: user.name }),
         }),
+        FontSize,
+        FootnoteRef,
+        FootnoteBody,
+        FootnoteSection,
+        Equation,
+        SmartChip,
+        DropdownPill,
+        BookmarkAnchor,
+        SectionBreak,
+        Citation,
+        BibliographySection,
+        TableOfContents,
+        InlineNodesExtension.configure({
+          onEditEquation: (pos, latex) => equationEditRequestRef.current(pos, latex),
+          onJumpToHeadingIndex: (index) => headingJumpRef.current(index),
+          onBookmarkClick: (pos) => bookmarkJumpRef.current(pos),
+          getSmartPrefs: () => smartPrefsRef.current,
+        }),
       ],
       onUpdate: ({ editor: ed }) => {
         const text = ed.getText();
@@ -777,6 +1075,7 @@ function DocsEditorInner({
         queueMicrotask(() => {
           setStats(nextStats);
           setHeadings(list);
+          setDocTick((v) => v + 1);
           schedulePaginationRef.current();
         });
       },
@@ -803,6 +1102,68 @@ function DocsEditorInner({
           });
         } else {
           setSelectionStats({ words: 0, chars: 0 });
+        }
+        // Mixed-selection summary for toolbar precision.
+        setMixedStyles(getSelectionStyleSummary(ed.state));
+        updateTableOverlay(ed);
+        updateImageBar(ed);
+        // @-mention smart-chip popup detection.
+        try {
+          const $from = ed.state.selection.$from;
+          if ($from.parent.isTextblock && ed.state.selection.to === ed.state.selection.from) {
+            const before = $from.parent.textBetween(0, $from.parentOffset);
+            const match = before.match(/@([\p{L}\p{N}_.-]*)$/u);
+            if (match) {
+              const fromPos = ed.state.selection.from - match[0].length;
+              const key = `${fromPos}:${match[1]}`;
+              if (mentionDismissedRef.current !== key) {
+                const coords = ed.view.coordsAtPos(ed.state.selection.from);
+                setMentionPopup((prev) =>
+                  prev && prev.query === match[1] && prev.from === fromPos
+                    ? prev
+                    : { query: match[1], from: fromPos, x: coords.left, y: coords.bottom },
+                );
+              }
+            } else {
+              setMentionPopup(null);
+            }
+          } else {
+            setMentionPopup(null);
+          }
+        } catch {
+          setMentionPopup(null);
+        }
+        // Paint Format: apply captured formatting to the next selection.
+        const paint = paintFormatRef.current;
+        if (paint && !paintApplyingRef.current && to > from) {
+          paintApplyingRef.current = true;
+          try {
+            const tr = ed.state.tr;
+            for (const typeName of ['bold', 'italic', 'underline', 'strike', 'code', 'highlight', 'subscript', 'superscript', 'textStyle']) {
+              const mt = ed.schema.marks[typeName];
+              if (mt) tr.removeMark(from, to, mt);
+            }
+            for (const m of paint.marks) {
+              if (m.type === 'suggestion') continue;
+              const mt = ed.schema.marks[m.type];
+              if (mt) tr.addMark(from, to, mt.create(m.attrs));
+            }
+            if (paint.textAlign) {
+              const $from = ed.state.doc.resolve(from);
+              if ($from.depth > 0) {
+                const blockPos = $from.before($from.depth);
+                const blockNode = ed.state.doc.nodeAt(blockPos);
+                if (blockNode) tr.setNodeMarkup(blockPos, undefined, { ...blockNode.attrs, textAlign: paint.textAlign });
+              }
+            }
+            ed.view.dispatch(tr);
+          } finally {
+            paintApplyingRef.current = false;
+          }
+          if (!paint.sticky) {
+            paintFormatRef.current = null;
+            queueMicrotask(() => setPaintActive(false));
+          }
         }
         // Floating suggestion review card follows the caret.
         const caretSuggestion = suggestionAtCaret(ed.state);
@@ -946,6 +1307,27 @@ function DocsEditorInner({
     };
   }, [editor, session, docId]);
 
+  // Inline-node callbacks (assigned each render; extension reads via refs).
+  equationEditRequestRef.current = (pos, latex) => {
+    setEquationEdit({ pos, latex });
+  };
+  headingJumpRef.current = (index) => {
+    if (!editor) return;
+    const positions: number[] = [];
+    editor.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'heading') positions.push(pos);
+      return true;
+    });
+    const target = positions[index];
+    if (target !== undefined) {
+      editor.chain().focus().setTextSelection(target).scrollIntoView().run();
+    }
+  };
+  bookmarkJumpRef.current = (pos) => {
+    if (!editor) return;
+    editor.chain().focus().setTextSelection(Math.min(pos + 1, editor.state.doc.content.size - 1)).scrollIntoView().run();
+  };
+
   // ---- Document Tabs (Yjs meta: docTabs JSON + docTabContents map) ----
   function persistDocTabs(nextTabs: DocTabMeta[], nextActiveId: string | null) {
     const metaMap = session.doc.getMap('meta');
@@ -1072,6 +1454,44 @@ function DocsEditorInner({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [role, editor]);
 
+  useEffect(() => {
+    const fs = mixedStyles?.fontSize;
+    setFontSizeDraft(fs ? fs.replace(/px$/, '') : '');
+  }, [mixedStyles?.fontSize]);
+
+  useEffect(() => {
+    smartPrefsRef.current = { smartQuotes: smartQuotesPref, substitutions: substitutionsPref };
+  }, [smartQuotesPref, substitutionsPref]);
+
+  useEffect(() => {
+    if (editor) editor.view.dispatch(editor.state.tr.setMeta(invisiblesPluginKey, true));
+  }, [editor, showNonPrinting]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.altKey && !e.metaKey && (e.key === 'f' || e.key === 'F')) {
+        if (!editor || !canEditRef.current) return;
+        e.preventDefault();
+        insertFootnoteAtCaret(editor);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [editor]);
+
+  // Esc exits sticky paint-format mode.
+  useEffect(() => {
+    if (!paintActive) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        paintFormatRef.current = null;
+        setPaintActive(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [paintActive]);
+
   // Keep editor.editable in sync with mode + role + trash state.
   useEffect(() => {
     if (!editor) return;
@@ -1089,6 +1509,159 @@ function DocsEditorInner({
     void suggestionsTick;
     return collectSuggestions(editor.state.doc);
   }, [editor, reviewSuggestionsOpen, suggestionsTick]);
+
+  // ---- Inline inserts (footnotes, equations, citations, chips...) ----
+  const collectBookmarks = useCallback((): BookmarkEntry[] => {
+    if (!editor) return [];
+    const out: BookmarkEntry[] = [];
+    editor.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'bookmarkAnchor') out.push({ name: String(node.attrs.name ?? 'Bookmark'), pos });
+      return true;
+    });
+    return out;
+  }, [editor]);
+
+  const ensureBibliography = useCallback(() => {
+    if (!editor) return;
+    let exists = false;
+    editor.state.doc.descendants((node) => {
+      if (node.type.name === 'bibliographySection') exists = true;
+      return !exists;
+    });
+    if (!exists) {
+      editor.chain().focus('end').insertContent({ type: 'bibliographySection', attrs: { itemsJson: '[]' } }).run();
+    }
+  }, [editor]);
+
+  const handleInsertCitation = useCallback((item: CslItem, rendered: string) => {
+    if (!editor) return;
+    editor.chain().focus().insertContent({ type: 'citation', attrs: { cslJson: JSON.stringify(item), rendered } }).run();
+    ensureBibliography();
+    setCitationOpen(false);
+  }, [editor, ensureBibliography]);
+
+  const handleTranslateDocument = useCallback(async (targetLang: string): Promise<{ id: string; title: string } | null> => {
+    if (!editor) return null;
+    const segments: { level: number; text: string }[] = [];
+    editor.state.doc.forEach((child) => {
+      const text = child.textContent.trim();
+      if (!text) return;
+      const level = child.type.name === 'heading' ? Number(child.attrs.level) || 1 : 0;
+      segments.push({ level, text });
+    });
+    if (segments.length === 0) throw new Error('Document has no text to translate.');
+    const translated: string[] = [];
+    for (const seg of segments) {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 20000);
+      try {
+        const res = await fetch(translateEndpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ q: seg.text, source: 'auto', target: targetLang }),
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`Translation endpoint returned ${res.status}.`);
+        const data = (await res.json()) as { translatedText?: string };
+        if (!data.translatedText) throw new Error('Translation endpoint returned no text.');
+        translated.push(seg.level > 0 ? `<h${Math.min(6, seg.level)}>${escapeHtml(data.translatedText)}</h${Math.min(6, seg.level)}>` : `<p>${escapeHtml(data.translatedText)}</p>`);
+      } finally {
+        window.clearTimeout(timer);
+      }
+    }
+    const title = `${meta.title} (${targetLang})`;
+    const createRes = await apiFetch('/api/docs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'doc', title, html: translated.join('\n'), ownerEmail: user.email }),
+    });
+    if (!createRes.ok) return null;
+    const created = (await createRes.json()) as { doc?: { id: string; title: string } };
+    return created.doc ?? null;
+  }, [editor, translateEndpoint, meta.title, user.email]);
+
+  // @-mention suggestions: people directory + workspace docs.
+  useEffect(() => {
+    if (!mentionPopup) return;
+    const query = mentionPopup.query;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const items: Array<{ kind: 'person' | 'file'; label: string; refId: string; email?: string }> = [];
+        try {
+          const res = await apiFetch(`/api/users/search?q=${encodeURIComponent(query)}&limit=8`);
+          if (res.ok) {
+            const data = (await res.json()) as { users?: Array<{ id: string; name: string; email: string }> };
+            for (const u of data.users ?? []) items.push({ kind: 'person', label: u.name, refId: u.id, email: u.email });
+          }
+        } catch { /* people lookup optional */ }
+        try {
+          if (!mentionDocsCacheRef.current) {
+            const qs = user.email ? `?userEmail=${encodeURIComponent(user.email)}` : '';
+            const res = await apiFetch(`/api/docs${qs}`);
+            if (res.ok) {
+              const data = (await res.json()) as { docs?: Array<DocMeta> };
+              mentionDocsCacheRef.current = (data.docs ?? []).filter((d) => !d.trashed).map((d) => ({ id: d.id, title: d.title }));
+            }
+          }
+          const qLower = query.toLowerCase();
+          for (const d of mentionDocsCacheRef.current ?? []) {
+            if (items.length >= 10) break;
+            if (!qLower || d.title.toLowerCase().includes(qLower)) items.push({ kind: 'file', label: d.title, refId: d.id });
+          }
+        } catch { /* docs lookup optional */ }
+        if (!cancelled) {
+          setMentionItemsState(items);
+          setMentionIndex(0);
+        }
+      })();
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mentionPopup?.query, mentionPopup?.from, user.email]);
+
+  const selectMentionItem = useCallback((item: { kind: 'person' | 'file'; label: string; refId: string; email?: string }) => {
+    if (!editor || !mentionPopup) return;
+    const chipNode = editor.schema.nodes.smartChip.create({ kind: item.kind, label: item.label, refId: item.refId, email: item.email ?? '' });
+    const tr = editor.state.tr
+      .replaceWith(mentionPopup.from, editor.state.selection.to, chipNode)
+      .setMeta('workdeskSuggestionInternal', true);
+    tr.setSelection(PmTextSelection.create(tr.doc, mentionPopup.from + chipNode.nodeSize));
+    editor.view.dispatch(tr);
+    editor.commands.focus();
+    setMentionPopup(null);
+  }, [editor, mentionPopup]);
+
+  useEffect(() => {
+    if (!mentionPopup) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (mentionItems.length === 0) {
+        if (e.key === 'Escape') {
+          mentionDismissedRef.current = `${mentionPopup.from}:${mentionPopup.query}`;
+          setMentionPopup(null);
+        }
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setMentionIndex((i) => (i + 1) % mentionItems.length);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMentionIndex((i) => (i - 1 + mentionItems.length) % mentionItems.length);
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const item = mentionItems[mentionIndex] ?? mentionItems[0];
+        if (item) selectMentionItem(item);
+      } else if (e.key === 'Escape') {
+        mentionDismissedRef.current = `${mentionPopup.from}:${mentionPopup.query}`;
+        setMentionPopup(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [mentionPopup, mentionItems, mentionIndex, selectMentionItem]);
 
   // ---- Compare Documents ----
   useEffect(() => {
@@ -1353,12 +1926,65 @@ function DocsEditorInner({
     [editor, session.doc]
   );
 
+  const findResult = useMemo(() => {
+    if (!editor || !findText) return { matches: [] as FindMatch[], error: undefined as string | undefined };
+    void docTick;
+    const segments: { text: string; from: number }[] = [];
+    editor.state.doc.descendants((node, pos) => {
+      if (node.isText && node.text) segments.push({ text: node.text, from: pos });
+      return true;
+    });
+    return findMatches(segments, {
+      query: findText,
+      matchCase: findMatchCase,
+      useRegex: findRegex,
+      matchDiacritics: findDiacritics,
+      wholeWord: findWholeWord,
+    });
+  }, [editor, findText, findMatchCase, findRegex, findDiacritics, findWholeWord, docTick]);
+
+  const findCurrentIdx = useMemo(() => {
+    if (!editor || findResult.matches.length === 0) return -1;
+    const selFrom = editor.state.selection.from;
+    const idx = findResult.matches.findIndex((m) => m.to > selFrom);
+    return idx >= 0 ? idx : findResult.matches.length - 1;
+  }, [editor, findResult.matches, docTick, findOpen]);
+
+  const gotoFindMatch = (match: FindMatch) => {
+    if (!editor) return;
+    editor.chain().focus().setTextSelection({ from: match.from, to: match.to }).scrollIntoView().run();
+  };
+
+  const handleFindNext = () => {
+    const matches = findResult.matches;
+    if (!editor || matches.length === 0) return;
+    const selFrom = editor.state.selection.from;
+    const next = matches.find((m) => m.from > selFrom) ?? matches[0];
+    gotoFindMatch(next);
+  };
+
+  const handleFindPrev = () => {
+    const matches = findResult.matches;
+    if (!editor || matches.length === 0) return;
+    const selFrom = editor.state.selection.from;
+    const prev = [...matches].reverse().find((m) => m.to <= selFrom) ?? matches[matches.length - 1];
+    gotoFindMatch(prev);
+  };
+
+  const handleReplaceCurrent = () => {
+    if (!editor || findResult.matches.length === 0 || !canEdit) return;
+    const target = findResult.matches[findCurrentIdx >= 0 ? findCurrentIdx : 0];
+    if (!target) return;
+    const tr = editor.state.tr.insertText(replaceText, target.from, target.to);
+    editor.view.dispatch(tr.scrollIntoView());
+  };
+
   const handleReplaceAll = () => {
-    if (!editor || !findText) return;
-    const html = editor.getHTML();
-    const escaped = findText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const updated = html.replace(new RegExp(escaped, 'gi'), replaceText);
-    editor.commands.setContent(updated);
+    if (!editor || findResult.matches.length === 0 || !canEdit) return;
+    const tr = editor.state.tr;
+    const desc = [...findResult.matches].sort((a, b) => b.from - a.from);
+    for (const m of desc) tr.insertText(replaceText, m.from, m.to);
+    editor.view.dispatch(tr);
   };
 
   const handleInsertLink = () => {
@@ -1552,10 +2178,39 @@ function DocsEditorInner({
         onOpenImageUpload: () => imageInputRef.current?.click(),
         onOpenLink: handleInsertLink,
         onOpenChart: handleOpenInsertChart,
-        onOpenWordCount: () => setWordCountOpen(true),
+        onOpenWordCount: () => setShowWordHud((v) => !v),
         onOpenComments: handleOpenComments,
         onOpenReviewSuggestions: () => setReviewSuggestionsOpen(true),
         onOpenCompareDocs: () => setCompareOpen(true),
+        onInsertFootnote: () => { if (editor) insertFootnoteAtCaret(editor); },
+        onInsertEquation: () => setEquationEdit({ pos: null, latex: 'x^2 + y^2 = z^2' }),
+        onInsertCitation: () => setCitationOpen(true),
+        onInsertBookmark: () => setBookmarkOpen(true),
+        onInsertDropdown: () => setDropdownOpen(true),
+        onInsertSmartChip: () => { editor?.chain().focus().insertContent('@').run(); },
+        onInsertToc: (style) => {
+          if (!editor) return;
+          const items: { level: number; text: string }[] = [];
+          editor.state.doc.descendants((node) => {
+            if (node.type.name === 'heading') items.push({ level: Number(node.attrs.level) || 1, text: node.textContent.trim() || 'Untitled heading' });
+            return true;
+          });
+          editor.chain().focus().insertContent({ type: 'tableOfContents', attrs: { style, itemsJson: JSON.stringify(items) } }).run();
+        },
+        onInsertBibliography: () => ensureBibliography(),
+        onInsertSectionBreakNext: () => { editor?.chain().focus().setPageBreak().run(); },
+        onInsertSectionBreakContinuous: (columns) => {
+          editor?.chain().focus().insertContent({ type: 'sectionBreak', attrs: { kind: 'continuous', columns } }).run();
+          handleUpdateSettings({ columns: columns as 1 | 2 | 3 });
+        },
+        onOpenTranslate: () => setTranslateOpen(true),
+        exportComments: threads.map((thread, i) => ({
+          id: i,
+          author: thread.comments[0]?.authorName ?? 'Unknown',
+          date: thread.comments[0]?.ts ? new Date(thread.comments[0].ts).toISOString() : undefined,
+          text: thread.comments.map((c) => `${c.authorName}: ${c.body}`).join('\n'),
+          anchorText: thread.anchorText || undefined,
+        })),
         viewingPreview,
         onSetMode: (mode) => applyDocMode(mode),
         onNotify: handleNotify,
@@ -1633,6 +2288,44 @@ function DocsEditorInner({
     [editor, canEdit, t]
   );
 
+  const capturePaintFormat = (sticky = false) => {
+    if (!editor) return;
+    const marks = (editor.state.storedMarks ?? editor.state.selection.$from.marks()).map((m) => ({
+      type: m.type.name,
+      attrs: { ...(m.attrs as Record<string, unknown>) },
+    }));
+    const $from = editor.state.selection.$from;
+    let textAlign: string | undefined;
+    if ($from.depth > 0) {
+      const align = $from.parent.attrs?.textAlign;
+      if (typeof align === 'string') textAlign = align;
+    }
+    paintFormatRef.current = { marks, textAlign, sticky };
+    setPaintActive(true);
+    showSnackbar({ message: sticky ? 'Paint format locked until Esc.' : 'Paint format: select text to apply (double-click locks until Esc).', tone: 'info' });
+  };
+
+  const currentHeadingLevel = editor
+    ? ([1, 2, 3, 4, 5, 6] as const).find((lvl) => editor.isActive('heading', { level: lvl })) ?? null
+    : null;
+
+  const updateHeadingStyleToMatch = () => {
+    if (!editor || !currentHeadingLevel) return;
+    const summary = mixedStyles ?? getSelectionStyleSummary(editor.state);
+    const next = { ...paraStyles };
+    const prev = next[currentHeadingLevel] ?? {};
+    next[currentHeadingLevel] = {
+      ...prev,
+      ...(summary.fontFamily ? { fontFamily: summary.fontFamily } : {}),
+      ...(summary.fontSize ? { fontSize: summary.fontSize } : {}),
+      ...(summary.colors[0] ? { color: summary.colors[0] } : {}),
+      ...(summary.bold !== 'mixed' ? { bold: summary.bold } : {}),
+    };
+    setParaStyles(next);
+    session.doc.getMap('meta').set('paraStyles', JSON.stringify(next));
+    showSnackbar({ message: `Heading ${currentHeadingLevel} style updated to match selection.`, tone: 'success' });
+  };
+
   const toolbarBtn = (
     active: boolean,
     label: string,
@@ -1660,6 +2353,18 @@ function DocsEditorInner({
     <div className="flex items-center gap-0.5 py-0.5">
       {toolbarBtn(false, t('undo'), () => editor.chain().focus().undo().run(), <Undo2 className="w-4 h-4" />)}
       {toolbarBtn(false, t('redo'), () => editor.chain().focus().redo().run(), <Redo2 className="w-4 h-4" />)}
+      <button
+        type="button"
+        data-testid="docs-paint-format"
+        title="Paint format (double-click to lock until Esc)"
+        aria-label="Paint format"
+        disabled={!canEdit}
+        onClick={() => capturePaintFormat(false)}
+        onDoubleClick={() => capturePaintFormat(true)}
+        className={`p-1.5 rounded-full transition-colors shrink-0 disabled:opacity-35 ${paintActive ? 'bg-[#D3E3FD] text-[#0B57D0]' : 'text-[#444746] hover:bg-[#DCE4F0] hover:text-[#1F1F1F]'}`}
+      >
+        <Paintbrush className="w-4 h-4" />
+      </button>
       <div className="w-px h-5 bg-[#C4C7C5] mx-1.5 shrink-0" />
 
       {/* Expressive block style selector */}
@@ -1678,21 +2383,41 @@ function DocsEditorInner({
               ? 'h2'
               : editor.isActive('heading', { level: 3 })
                 ? 'h3'
-                : 'p'
+                : editor.isActive('heading', { level: 4 })
+                  ? 'h4'
+                  : editor.isActive('heading', { level: 5 })
+                    ? 'h5'
+                    : editor.isActive('heading', { level: 6 })
+                      ? 'h6'
+                      : 'p'
         }
         onChange={(val) => {
           if (val === 'p') editor.chain().focus().setParagraph().run();
-          else if (val === 'h1') editor.chain().focus().toggleHeading({ level: 1 }).run();
-          else if (val === 'h2') editor.chain().focus().toggleHeading({ level: 2 }).run();
-          else if (val === 'h3') editor.chain().focus().toggleHeading({ level: 3 }).run();
+          else if (val.startsWith('h')) editor.chain().focus().toggleHeading({ level: Number(val.slice(1)) as 1 | 2 | 3 | 4 | 5 | 6 }).run();
         }}
         options={[
           { value: 'p', label: t('docsNormalText') },
           { value: 'h1', label: t('docsHeading1'), stylePreview: { fontWeight: 700, fontSize: '14px' } },
           { value: 'h2', label: t('docsHeading2'), stylePreview: { fontWeight: 600, fontSize: '13px' } },
           { value: 'h3', label: t('docsHeading3'), stylePreview: { fontWeight: 600, fontSize: '12px' } },
+          { value: 'h4', label: 'Heading 4', stylePreview: { fontWeight: 600, fontSize: '11px' } },
+          { value: 'h5', label: 'Heading 5', stylePreview: { fontWeight: 600, fontSize: '10px' } },
+          { value: 'h6', label: 'Heading 6', stylePreview: { fontWeight: 600, fontSize: '10px' } },
         ]}
       />
+
+      {currentHeadingLevel !== null && (
+        <button
+          type="button"
+          onClick={updateHeadingStyleToMatch}
+          disabled={!canEdit}
+          data-testid="docs-update-heading-style"
+          title={`Update Heading ${currentHeadingLevel} to match current selection formatting`}
+          className="hidden md:inline-flex shrink-0 items-center text-[11.5px] font-medium text-[#0B57D0] hover:bg-[#D3E3FD]/60 rounded-full px-2 py-1 disabled:opacity-35 cursor-pointer"
+        >
+          Update 'Heading {currentHeadingLevel}' to match
+        </button>
+      )}
 
       <div className="hidden sm:block shrink-0">
         <ExpressiveSelect
@@ -1703,12 +2428,13 @@ function DocsEditorInner({
           accent="#0B57D0"
           accentTint="#D3E3FD"
           triggerClassName="bg-transparent hover:bg-[#DCE4F0] text-[#444746]"
-          value={fontFamily}
+          value={mixedStyles ? (mixedStyles.fontFamily ?? '') : fontFamily}
           onChange={(val) => {
             setFontFamily(val);
             editor.chain().focus().setFontFamily(val).run();
           }}
           options={[
+            ...(mixedStyles && mixedStyles.fontFamilies.length > 1 ? [{ value: '', label: 'Mixed fonts' }] : []),
             { value: 'DM Sans', label: 'DM Sans', stylePreview: { fontFamily: 'DM Sans' } },
             { value: 'Plus Jakarta Sans', label: 'Plus Jakarta Sans', stylePreview: { fontFamily: 'Plus Jakarta Sans' } },
             { value: 'Lora', label: 'Lora (Serif)', stylePreview: { fontFamily: 'Lora' } },
@@ -1717,12 +2443,35 @@ function DocsEditorInner({
         />
       </div>
 
+      <input
+        type="number"
+        min={6}
+        max={96}
+        data-testid="docs-font-size-input"
+        aria-label="Font size"
+        title="Font size"
+        disabled={!canEdit}
+        value={fontSizeDraft}
+        placeholder={mixedStyles && mixedStyles.fontSizes.length > 1 ? '—' : ''}
+        onChange={(e) => setFontSizeDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            const n = Number(fontSizeDraft);
+            if (Number.isFinite(n) && n >= 6 && n <= 96) editor.chain().focus().setFontSize(`${n}px`).run();
+          }
+        }}
+        onBlur={() => {
+          const n = Number(fontSizeDraft);
+          if (Number.isFinite(n) && n >= 6 && n <= 96) editor.chain().focus().setFontSize(`${n}px`).run();
+        }}
+        className="w-14 shrink-0 h-8 px-2 rounded-lg border border-[#DADCE0] bg-white text-[12.5px] text-center tabular-nums outline-none focus:border-[#0B57D0] disabled:opacity-35"
+      />
       <div className="w-px h-5 bg-slate-200 mx-1 shrink-0" />
-      {toolbarBtn(editor.isActive('bold'), 'Bold', () => editor.chain().focus().toggleBold().run(), <Bold className="w-4 h-4" />)}
-      {toolbarBtn(editor.isActive('italic'), 'Italic', () => editor.chain().focus().toggleItalic().run(), <Italic className="w-4 h-4" />)}
-      {toolbarBtn(editor.isActive('underline'), 'Underline', () => editor.chain().focus().toggleUnderline().run(), <UnderlineIcon className="w-4 h-4" />)}
-      {toolbarBtn(editor.isActive('strike'), 'Strikethrough', () => editor.chain().focus().toggleStrike().run(), <Strikethrough className="w-4 h-4" />)}
-      {toolbarBtn(editor.isActive('code'), 'Inline code', () => editor.chain().focus().toggleCode().run(), <Code className="w-4 h-4" />)}
+      {toolbarBtn(mixedStyles ? mixedStyles.bold === true : editor.isActive('bold'), 'Bold', () => editor.chain().focus().toggleBold().run(), <Bold className="w-4 h-4" />)}
+      {toolbarBtn(mixedStyles ? mixedStyles.italic === true : editor.isActive('italic'), 'Italic', () => editor.chain().focus().toggleItalic().run(), <Italic className="w-4 h-4" />)}
+      {toolbarBtn(mixedStyles ? mixedStyles.underline === true : editor.isActive('underline'), 'Underline', () => editor.chain().focus().toggleUnderline().run(), <UnderlineIcon className="w-4 h-4" />)}
+      {toolbarBtn(mixedStyles ? mixedStyles.strike === true : editor.isActive('strike'), 'Strikethrough', () => editor.chain().focus().toggleStrike().run(), <Strikethrough className="w-4 h-4" />)}
+      {toolbarBtn(mixedStyles ? mixedStyles.code === true : editor.isActive('code'), 'Inline code', () => editor.chain().focus().toggleCode().run(), <Code className="w-4 h-4" />)}
       <ExpressiveColorPicker
         testId="docs-highlight-color"
         ariaLabel="Highlight color"
@@ -1768,8 +2517,75 @@ function DocsEditorInner({
       {toolbarBtn(editor.isActive({ textAlign: 'right' }), 'Align right', () => editor.chain().focus().setTextAlign('right').run(), <AlignRight className="w-4 h-4" />)}
 
       <div className="w-px h-5 bg-slate-200 mx-1 shrink-0" />
-      {toolbarBtn(editor.isActive('bulletList'), 'Bullet list', () => editor.chain().focus().toggleBulletList().run(), <List className="w-4 h-4" />)}
-      {toolbarBtn(editor.isActive('orderedList'), 'Numbered list', () => editor.chain().focus().toggleOrderedList().run(), <ListOrdered className="w-4 h-4" />)}
+      <div className="relative flex items-center shrink-0">
+        {toolbarBtn(editor.isActive('bulletList'), 'Bullet list', () => editor.chain().focus().toggleBulletList().run(), <List className="w-4 h-4" />)}
+        <button
+          type="button"
+          aria-label="Bullet style"
+          title="Bullet style"
+          disabled={!canEdit}
+          onClick={() => setListMenuOpen((v) => (v === 'bullet' ? null : 'bullet'))}
+          className="p-0.5 -ml-1 rounded-full text-[#444746] hover:bg-[#DCE4F0] disabled:opacity-35 cursor-pointer"
+        >
+          <ChevronDown className="w-3 h-3" />
+        </button>
+        {listMenuOpen === 'bullet' && (
+          <div className="absolute top-full left-0 mt-1 z-40 bg-white border border-[#DADCE0] rounded-xl shadow-[0_4px_16px_rgba(60,64,67,0.18)] p-1 w-44" data-testid="bullet-style-menu">
+            {(['•', '◦', '▪'] as BulletChar[]).map((ch) => (
+              <button
+                key={ch}
+                type="button"
+                onClick={() => {
+                  if (!editor.isActive('bulletList')) editor.chain().focus().toggleBulletList().run();
+                  editor.chain().focus().setBulletChar(ch).run();
+                  setListMenuOpen(null);
+                }}
+                className="flex w-full items-center gap-2 px-2.5 py-1.5 rounded-lg text-sm text-[#202124] hover:bg-[#F1F3F4] cursor-pointer"
+              >
+                <span className="w-5 text-center">{ch}</span>
+                <span>{ch === '•' ? 'Round bullet' : ch === '◦' ? 'Hollow bullet' : 'Square bullet'}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="relative flex items-center shrink-0">
+        {toolbarBtn(editor.isActive('orderedList'), 'Numbered list', () => editor.chain().focus().toggleOrderedList().run(), <ListOrdered className="w-4 h-4" />)}
+        <button
+          type="button"
+          aria-label="Numbering style"
+          title="Numbering style"
+          disabled={!canEdit}
+          onClick={() => setListMenuOpen((v) => (v === 'ordered' ? null : 'ordered'))}
+          className="p-0.5 -ml-1 rounded-full text-[#444746] hover:bg-[#DCE4F0] disabled:opacity-35 cursor-pointer"
+        >
+          <ChevronDown className="w-3 h-3" />
+        </button>
+        {listMenuOpen === 'ordered' && (
+          <div className="absolute top-full left-0 mt-1 z-40 bg-white border border-[#DADCE0] rounded-xl shadow-[0_4px_16px_rgba(60,64,67,0.18)] p-1 w-52" data-testid="ordered-style-menu">
+            {([
+              ['1', '1. 2. 3.'],
+              ['a', 'a. b. c.'],
+              ['i', 'i. ii. iii.'],
+              ['A', 'A. B. C.'],
+              ['I', 'I. II. III.'],
+            ] as [OrderedListType, string][]).map(([type, label]) => (
+              <button
+                key={type}
+                type="button"
+                onClick={() => {
+                  if (!editor.isActive('orderedList')) editor.chain().focus().toggleOrderedList().run();
+                  editor.chain().focus().setOrderedListType(type).run();
+                  setListMenuOpen(null);
+                }}
+                className="flex w-full items-center px-2.5 py-1.5 rounded-lg text-sm text-[#202124] hover:bg-[#F1F3F4] cursor-pointer"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
       {toolbarBtn(editor.isActive('taskList'), 'Checklist', () => editor.chain().focus().toggleTaskList().run(), <CheckSquare className="w-4 h-4" />)}
       {toolbarBtn(editor.isActive('blockquote'), 'Quote', () => editor.chain().focus().toggleBlockquote().run(), <Quote className="w-4 h-4" />)}
 
@@ -1964,36 +2780,73 @@ function DocsEditorInner({
           )}
 
           {findOpen && (
-            <div className="no-print sticky top-0 z-10 bg-white border-b border-[#E1E3E1] px-4 py-2 flex flex-wrap items-center gap-2 shadow-sm">
+            <div className="no-print sticky top-0 z-10 bg-white border-b border-[#E1E3E1] px-4 py-2 flex flex-wrap items-center gap-2 shadow-sm" data-testid="docs-find-bar">
               <input
                 type="text"
                 value={findText}
                 onChange={(e) => setFindText(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleFindNext(); } }}
                 placeholder={t('findReplace')}
                 aria-label="Find text"
+                data-testid="docs-find-input"
                 className="text-xs px-3 py-1.5 border border-[#C4C7C5] rounded-full w-44 outline-none focus:border-[#0B57D0]"
               />
+              <span className="text-[11px] text-[#5F6368] tabular-nums min-w-14 text-center" data-testid="docs-find-counter">
+                {findResult.error ? findResult.error : `${findResult.matches.length === 0 ? 0 : findCurrentIdx + 1} of ${findResult.matches.length}`}
+              </span>
+              <button type="button" onClick={handleFindPrev} disabled={findResult.matches.length === 0} aria-label="Previous match" title="Previous match" className="p-1.5 rounded-full text-[#444746] hover:bg-[#EDF2FA] disabled:opacity-35 cursor-pointer">
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button type="button" onClick={handleFindNext} disabled={findResult.matches.length === 0} aria-label="Next match" title="Next match" className="p-1.5 rounded-full text-[#444746] hover:bg-[#EDF2FA] disabled:opacity-35 cursor-pointer">
+                <ChevronRight className="w-4 h-4" />
+              </button>
               <input
                 type="text"
                 value={replaceText}
                 onChange={(e) => setReplaceText(e.target.value)}
                 placeholder="→"
                 aria-label="Replace with"
-                className="text-xs px-3 py-1.5 border border-[#C4C7C5] rounded-full w-44 outline-none focus:border-[#0B57D0]"
+                className="text-xs px-3 py-1.5 border border-[#C4C7C5] rounded-full w-36 outline-none focus:border-[#0B57D0]"
               />
               <button
                 type="button"
-                onClick={handleReplaceAll}
-                disabled={!canEdit || !findText}
-                className="px-3.5 py-1.5 text-xs font-medium bg-[#0B57D0] text-white rounded-full hover:bg-[#0842A0] disabled:opacity-40"
+                onClick={handleReplaceCurrent}
+                disabled={!canEdit || findResult.matches.length === 0}
+                className="px-3 py-1.5 text-xs font-medium border border-[#DADCE0] text-[#0B57D0] rounded-full hover:bg-[#F0F4F9] disabled:opacity-40 cursor-pointer"
               >
-                OK
+                Replace
               </button>
+              <button
+                type="button"
+                onClick={handleReplaceAll}
+                disabled={!canEdit || findResult.matches.length === 0}
+                className="px-3.5 py-1.5 text-xs font-medium bg-[#0B57D0] text-white rounded-full hover:bg-[#0842A0] disabled:opacity-40 cursor-pointer"
+              >
+                Replace all
+              </button>
+              <span className="flex items-center gap-1.5 text-[11px] text-[#444746]">
+                <label className="flex items-center gap-1 cursor-pointer" title={`Match case`}>
+                  <input type="checkbox" checked={findMatchCase} onChange={(e) => setFindMatchCase(e.target.checked)} className="accent-[#0B57D0]" />
+                  <CaseSensitive className="w-3.5 h-3.5" /> Aa
+                </label>
+                <label className="flex items-center gap-1 cursor-pointer" title="Regular expression">
+                  <input type="checkbox" checked={findRegex} onChange={(e) => setFindRegex(e.target.checked)} className="accent-[#0B57D0]" />
+                  .*
+                </label>
+                <label className="flex items-center gap-1 cursor-pointer" title="Match diacritics (accents)">
+                  <input type="checkbox" checked={findDiacritics} onChange={(e) => setFindDiacritics(e.target.checked)} className="accent-[#0B57D0]" />
+                  Áa
+                </label>
+                <label className="flex items-center gap-1 cursor-pointer" title="Whole words only">
+                  <input type="checkbox" checked={findWholeWord} onChange={(e) => setFindWholeWord(e.target.checked)} className="accent-[#0B57D0]" />
+                  <WholeWord className="w-3.5 h-3.5" />
+                </label>
+              </span>
               <button
                 type="button"
                 onClick={() => setFindOpen(false)}
                 aria-label="Close find bar"
-                className="p-1.5 rounded-full text-[#5F6368] hover:bg-[#EDF2FA] ml-auto"
+                className="p-1.5 rounded-full text-[#5F6368] hover:bg-[#EDF2FA] ml-auto cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2017,6 +2870,7 @@ function DocsEditorInner({
               data-orientation={orientation}
               style={
                 {
+                  ...paraStyleVars,
                   width: pagedMode ? `${pageWidthPx}px` : '100%',
                   maxWidth: `${pageWidthPx}px`,
                   minHeight: pagedMode ? `${totalPaperHeightPx}px` : '820px',
@@ -2051,14 +2905,18 @@ function DocsEditorInner({
                     }}
                     className="no-print pointer-events-none absolute inset-x-0 z-0 border border-[#DADCE0] shadow-[0_1px_3px_rgba(60,64,67,0.12),0_2px_6px_rgba(60,64,67,0.06)] rounded-[2px]"
                   >
-                    {watermarkText.trim() && (
+                    {(watermarkText.trim() || safeWatermarkImageUrl !== '#') && (
                       <div className="workdesk-watermark">
-                        <span>{watermarkText.trim()}</span>
+                        {safeWatermarkImageUrl !== '#' && watermarkImageUrl.trim() ? (
+                          <img src={safeWatermarkImageUrl} alt="" aria-hidden="true" className="workdesk-watermark-img" style={{ opacity: watermarkOpacity }} />
+                        ) : (
+                          <span>{watermarkText.trim()}</span>
+                        )}
                       </div>
                     )}
-                    {headerText.trim() && (
+                    {headerForPage(idx).trim() && (
                       <span className="absolute top-5 left-8 right-8 text-[11px] font-medium text-[#80868B] truncate select-none">
-                        {headerText.trim()}
+                        {headerForPage(idx).trim()}
                       </span>
                     )}
                     {pageNumberPos === 'top-right' && (
@@ -2066,9 +2924,9 @@ function DocsEditorInner({
                         Page {idx + 1} of {pageCount}
                       </span>
                     )}
-                    {footerText.trim() && (
+                    {footerForPage(idx).trim() && (
                       <span className="absolute bottom-5 left-8 max-w-[60%] text-[11px] font-medium text-[#80868B] truncate select-none">
-                        {footerText.trim()}
+                        {footerForPage(idx).trim()}
                       </span>
                     )}
                     {pageNumberPos === 'bottom-right' && (
@@ -2100,9 +2958,9 @@ function DocsEditorInner({
                         }}
                         className="absolute inset-x-[1px] z-[12]"
                       >
-                        {footerText.trim() && (
+                        {footerForPage(idx).trim() && (
                           <span className="absolute bottom-[19px] left-[31px] max-w-[60%] text-[11px] font-medium text-[#80868B] truncate select-none">
-                            {footerText.trim()}
+                            {footerForPage(idx).trim()}
                           </span>
                         )}
                         {pageNumberPos === 'bottom-right' && (
@@ -2136,9 +2994,9 @@ function DocsEditorInner({
                         }}
                         className="absolute inset-x-[1px] z-[12]"
                       >
-                        {headerText.trim() && (
+                        {headerForPage(idx + 1).trim() && (
                           <span className="absolute top-[19px] left-[31px] max-w-[60%] text-[11px] font-medium text-[#80868B] truncate select-none">
-                            {headerText.trim()}
+                            {headerForPage(idx + 1).trim()}
                           </span>
                         )}
                         {pageNumberPos === 'top-right' && (
@@ -2162,6 +3020,37 @@ function DocsEditorInner({
               <div className="relative z-10">
                 <EditorContent editor={editor} />
               </div>
+
+              {tableOverlay && canEdit && editor && (
+                <div
+                  className="no-print absolute z-30 pointer-events-none"
+                  style={{ left: tableOverlay.left, top: tableOverlay.top, width: tableOverlay.width, height: tableOverlay.height }}
+                  data-testid="docs-table-overlay"
+                >
+                  <button
+                    type="button"
+                    title="Add column after"
+                    aria-label="Add column after"
+                    data-testid="docs-table-add-col"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => editor.chain().focus().addColumnAfter().run()}
+                    className="pointer-events-auto absolute right-0 top-1/2 translate-x-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-[#0B57D0] text-white text-sm font-bold shadow cursor-pointer flex items-center justify-center"
+                  >
+                    +
+                  </button>
+                  <button
+                    type="button"
+                    title="Add row below"
+                    aria-label="Add row below"
+                    data-testid="docs-table-add-row"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => editor.chain().focus().addRowAfter().run()}
+                    className="pointer-events-auto absolute bottom-0 left-1/2 -translate-x-1/2 translate-y-1/2 w-6 h-6 rounded-full bg-[#0B57D0] text-white text-sm font-bold shadow cursor-pointer flex items-center justify-center"
+                  >
+                    +
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -2228,6 +3117,58 @@ function DocsEditorInner({
         )}
       </div>
 
+      {showWordHud && (
+        <button
+          type="button"
+          onClick={() => setWordCountOpen(true)}
+          data-testid="docs-wordcount-hud"
+          title="Word count (Ctrl+Shift+C toggles this HUD)"
+          className="no-print fixed bottom-3 left-3 z-40 bg-white/95 backdrop-blur border border-[#DADCE0] shadow-[0_2px_10px_rgba(60,64,67,0.16)] rounded-full px-3.5 py-1.5 text-[11.5px] text-[#3C4043] tabular-nums hover:bg-white cursor-pointer"
+        >
+          {stats.words} words · {stats.chars} chars · {pagedMode ? `${currentPage}/${pageCount} pages` : 'Pageless'} · {stats.readingTimeLabel}
+        </button>
+      )}
+
+      {imageBar && editor && (
+        <div
+          style={{ left: imageBar.x, top: Math.max(64, imageBar.y - 46), transform: 'translateX(-50%)' }}
+          onMouseDown={(e) => e.preventDefault()}
+          className="no-print fixed z-40 flex items-center gap-1 px-2 py-1.5 bg-white border border-[#E1E3E1] rounded-full shadow-[0_4px_14px_rgba(31,31,31,0.16)]"
+          data-testid="docs-image-bar"
+        >
+          {toolbarBtn(imageBar.align === 'left', 'Wrap left', () => { editor.chain().focus().updateAttributes('image', { align: 'left' }).run(); setImageBar((v) => (v ? { ...v, align: 'left' } : v)); }, <AlignLeft className="w-3.5 h-3.5" />)}
+          {toolbarBtn(imageBar.align === 'center', 'Center', () => { editor.chain().focus().updateAttributes('image', { align: 'center' }).run(); setImageBar((v) => (v ? { ...v, align: 'center' } : v)); }, <AlignCenter className="w-3.5 h-3.5" />)}
+          {toolbarBtn(imageBar.align === 'right', 'Wrap right', () => { editor.chain().focus().updateAttributes('image', { align: 'right' }).run(); setImageBar((v) => (v ? { ...v, align: 'right' } : v)); }, <AlignRight className="w-3.5 h-3.5" />)}
+          <input
+            type="range"
+            min={15}
+            max={100}
+            value={imageBar.widthPct}
+            aria-label="Image width percent"
+            title="Resize image"
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              editor.chain().focus().updateAttributes('image', { width: `${v}%` }).run();
+              setImageBar((prev) => (prev ? { ...prev, widthPct: v } : prev));
+            }}
+            className="w-20 accent-[#0B57D0]"
+          />
+          <button
+            type="button"
+            aria-label="Delete image"
+            title="Delete image"
+            onClick={() => {
+              const node = editor.state.doc.nodeAt(imageBar.pos);
+              if (node) editor.view.dispatch(editor.state.tr.delete(imageBar.pos, imageBar.pos + node.nodeSize));
+              setImageBar(null);
+            }}
+            className="p-1.5 rounded-full text-[#B3261E] hover:bg-[#FCE8E6] cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Floating Selection Quick-Action Bubble Bar */}
       {selectionBubble && editor && (
         <div
@@ -2238,7 +3179,7 @@ function DocsEditorInner({
           <button
             type="button"
             onClick={() => editor.chain().focus().toggleBold().run()}
-            className={`p-1.5 rounded-full ${editor.isActive('bold') ? 'bg-[#D3E3FD] text-[#0B57D0]' : 'text-[#444746] hover:bg-[#EDF2FA]'}`}
+            className={`p-1.5 rounded-full ${(mixedStyles ? mixedStyles.bold === true : editor.isActive('bold')) ? 'bg-[#D3E3FD] text-[#0B57D0]' : 'text-[#444746] hover:bg-[#EDF2FA]'}`}
             aria-label="Bold"
           >
             <Bold className="w-3.5 h-3.5" />
@@ -2246,7 +3187,7 @@ function DocsEditorInner({
           <button
             type="button"
             onClick={() => editor.chain().focus().toggleItalic().run()}
-            className={`p-1.5 rounded-full ${editor.isActive('italic') ? 'bg-[#D3E3FD] text-[#0B57D0]' : 'text-[#444746] hover:bg-[#EDF2FA]'}`}
+            className={`p-1.5 rounded-full ${(mixedStyles ? mixedStyles.italic === true : editor.isActive('italic')) ? 'bg-[#D3E3FD] text-[#0B57D0]' : 'text-[#444746] hover:bg-[#EDF2FA]'}`}
             aria-label="Italic"
           >
             <Italic className="w-3.5 h-3.5" />
@@ -2328,6 +3269,87 @@ function DocsEditorInner({
           onSwitchPreviewRole={setRole}
         />
       )}
+
+      {mentionPopup && mentionItems.length > 0 && (
+        <div
+          className="no-print fixed z-50 w-64 bg-white border border-[#DADCE0] rounded-xl shadow-[0_8px_24px_rgba(60,64,67,0.22)] p-1"
+          style={{ left: Math.min(Math.max(8, mentionPopup.x), Math.max(8, window.innerWidth - 270)), top: mentionPopup.y + 6 }}
+          data-testid="docs-mention-popup"
+        >
+          {mentionItems.map((item, idx) => (
+            <button
+              key={`${item.kind}-${item.refId}`}
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => selectMentionItem(item)}
+              onMouseEnter={() => setMentionIndex(idx)}
+              className={`flex w-full items-center gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer ${idx === mentionIndex ? 'bg-[#E8F0FE]' : 'hover:bg-[#F1F3F4]'}`}
+            >
+              <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${item.kind === 'person' ? 'bg-[#E8F0FE] text-[#0B57D0]' : 'bg-[#FEF7E0] text-[#7A4D00]'}`}>
+                {item.kind === 'person' ? 'Person' : 'File'}
+              </span>
+              <span className="min-w-0">
+                <span className="block text-[12.5px] font-medium text-[#202124] truncate">@{item.label}</span>
+                {item.email && <span className="block text-[10.5px] text-[#80868B] truncate">{item.email}</span>}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      <EquationModal
+        open={equationEdit !== null}
+        initialLatex={equationEdit?.latex ?? ''}
+        onClose={() => setEquationEdit(null)}
+        onSave={(latex) => {
+          if (!editor || !latex) { setEquationEdit(null); return; }
+          if (equationEdit?.pos !== null && equationEdit?.pos !== undefined) {
+            const node = editor.state.doc.nodeAt(equationEdit.pos);
+            if (node) editor.view.dispatch(editor.state.tr.setNodeMarkup(equationEdit.pos, undefined, { ...node.attrs, latex }));
+          } else {
+            editor.chain().focus().insertContent({ type: 'equation', attrs: { latex } }).run();
+          }
+          setEquationEdit(null);
+        }}
+      />
+
+      <CitationModal open={citationOpen} onClose={() => setCitationOpen(false)} onInsert={handleInsertCitation} />
+
+      <BookmarkModal
+        open={bookmarkOpen}
+        bookmarks={collectBookmarks()}
+        onClose={() => setBookmarkOpen(false)}
+        onInsert={(name) => {
+          editor?.chain().focus().insertContent({ type: 'bookmarkAnchor', attrs: { name } }).run();
+          setBookmarkOpen(false);
+        }}
+        onJump={(pos) => {
+          setBookmarkOpen(false);
+          editor?.chain().focus().setTextSelection(Math.min(pos + 1, editor.state.doc.content.size - 1)).scrollIntoView().run();
+        }}
+        onDelete={(pos) => {
+          if (!editor) return;
+          const node = editor.state.doc.nodeAt(pos);
+          if (node) editor.view.dispatch(editor.state.tr.delete(pos, pos + node.nodeSize));
+        }}
+      />
+
+      <DropdownPillModal
+        open={dropdownOpen}
+        onClose={() => setDropdownOpen(false)}
+        onInsert={(options) => {
+          editor?.chain().focus().insertContent({ type: 'dropdownPill', attrs: { options: options.join(','), value: options[0] ?? '' } }).run();
+          setDropdownOpen(false);
+        }}
+      />
+
+      <TranslateModal
+        open={translateOpen}
+        endpoint={translateEndpoint}
+        onClose={() => setTranslateOpen(false)}
+        onRun={handleTranslateDocument}
+        onOpenResult={(id) => onNavigate(`/docs/${id}`)}
+      />
 
       {wordCountOpen && (
         <div
