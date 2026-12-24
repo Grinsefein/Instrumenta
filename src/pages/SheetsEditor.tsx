@@ -33,6 +33,13 @@ import {
   ArrowDown,
   Palette,
   Edit3,
+  Lock,
+  Grid,
+  Combine,
+  WrapText,
+  RotateCw,
+  CheckSquare,
+  StickyNote,
 } from 'lucide-react';
 import { useDocSession } from '../hooks/useDocSession';
 import { EditorShell, type EditorCoreActions } from '../components/EditorShell';
@@ -40,7 +47,7 @@ import { CommentsPanel } from '../components/CommentsPanel';
 import { VersionHistoryPanel } from '../components/VersionHistoryPanel';
 import { ShareDialog } from '../components/ShareDialog';
 import { ChartView } from '../components/ChartView';
-import { RemoteSheetPresenceOverlay } from '../components/sheets/RemoteSheetPresenceOverlay';
+import { SheetCanvasGrid } from '../components/sheets/SheetCanvasGrid';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
 import { useI18n } from '../lib/i18n';
@@ -60,12 +67,9 @@ import {
   FormulaEngine,
   addressFromRowCol,
   cellKey,
-  colToLetter,
   formatCellValue,
-  isError,
   parseCellAddress,
   parseRange,
-  toNumber,
 } from '../lib/sheets/formulaEngine';
 import {
   applyFunctionCompletion,
@@ -74,20 +78,42 @@ import {
 } from '../lib/sheets/formulaAssist';
 import { FormulaAutocompletePopup, FormulaHelperTooltip } from '../components/sheets/FormulaAssistPopup';
 import { extractFormulaReferences, generateAutoFillValues } from '../lib/sheets/formulaRefs';
+import {
+  buildMergeLookup,
+  createStatsAccumulator,
+  expandSelectionForMerges,
+  finalizeStatsAccumulator,
+  findAdjacentFillEndRow,
+  formatRefRange,
+  insertOrReplacePointedRef,
+  isCellInProtectedRange,
+  isFormulaPointingPosition,
+  normalizeMergeRange,
+  parseProtectedRanges,
+  pushStatValue,
+  toggleCheckboxValue,
+  type PointedRefSpan,
+  type SelectionNumericStats,
+  type StatusBarMetric,
+} from '../lib/sheets/gridLayout';
 import { parseTsv, serializeTsv } from '../lib/sheets/csv';
 import { exportSheetCsv, extractChartSeries, importSheetFile } from '../lib/export/exporters';
 import { uid } from '../lib/slides/themes';
 import type {
   AwarenessUser,
   CellData,
+  CellRotation,
   CellStyle,
+  CellWrapMode,
   ChartType,
   CommentAnchor,
   CommentThread,
   ConditionalRule,
   DocMeta,
   DocRole,
+  ProtectedRange,
   SheetChart,
+  SheetMergeRange,
   SheetMeta,
   SyncStatus,
   UserProfile,
@@ -110,11 +136,14 @@ const COMMON_TYPOS: Record<string, string> = {
   buget: 'budget',
 };
 
-const ROW_HEIGHT = 28;
-const DEFAULT_COL_WIDTH = 112;
-const HEADER_COL_W = 48;
-const HEADER_ROW_H = 26;
 const TAB_COLOR_SWATCHES = ['#137333', '#0B57D0', '#D93025', '#E37400', '#7B1FA2', '#00897B'];
+const STATUS_METRICS: { key: StatusBarMetric; label: string }[] = [
+  { key: 'sum', label: 'Sum' },
+  { key: 'avg', label: 'Avg' },
+  { key: 'min', label: 'Min' },
+  { key: 'max', label: 'Max' },
+  { key: 'count', label: 'Count' },
+];
 
 interface SheetsEditorProps {
   docId: string;
@@ -245,8 +274,8 @@ function SheetsEditorInner({
 
   const [selected, setSelected] = useState<{ row: number; col: number }>({ row: 0, col: 0 });
   const [rangeEnd, setRangeEnd] = useState<{ row: number; col: number }>({ row: 0, col: 0 });
-  const [isSelecting, setIsSelecting] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [editingSource, setEditingSource] = useState<'bar' | 'cell'>('cell');
   const [draftValue, setDraftValue] = useState('');
   const [formulaCaret, setFormulaCaret] = useState(0);
   const [acActiveIndex, setAcActiveIndex] = useState(0);
@@ -254,10 +283,11 @@ function SheetsEditorInner({
   const [helperCollapsed, setHelperCollapsed] = useState(false);
   const [helperDismissed, setHelperDismissed] = useState(false);
   const editingSourceRef = useRef<'bar' | 'cell'>('cell');
+  const pointedRefSpanRef = useRef<PointedRefSpan | null>(null);
+  const pointingNavActiveRef = useRef(false);
 
   const [nameBoxEditing, setNameBoxEditing] = useState(false);
   const [nameBoxDraft, setNameBoxDraft] = useState('A1');
-  const [autoFillDrag, setAutoFillDrag] = useState<{ targetRow: number; targetCol: number } | null>(null);
   const [allSheetsOpen, setAllSheetsOpen] = useState(false);
   const [renamingSheetId, setRenamingSheetId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -273,15 +303,20 @@ function SheetsEditorInner({
   const [companionTool, setCompanionTool] = useState<CompanionTool | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [chartModalOpen, setChartModalOpen] = useState(false);
+  const [noteModalOpen, setNoteModalOpen] = useState(false);
+  const [noteDraft, setNoteDraft] = useState('');
   const [newChartTitle, setNewChartTitle] = useState('New chart');
   const [newChartType, setNewChartType] = useState<ChartType>('bar');
   const [newChartLabels, setNewChartLabels] = useState('A2:A7');
   const [newChartValues, setNewChartValues] = useState('C2:C7');
-  const [resizingCol, setResizingCol] = useState<{ col: number; startX: number; startW: number } | null>(null);
-  const [scrollState, setScrollState] = useState({ top: 0, left: 0, h: 600, w: 1100 });
   const [activeDialog, setActiveDialog] = useState<SheetsDialogKind>(null);
   const [copiedStyle, setCopiedStyle] = useState<CellStyle | null>(null);
   const [namedRanges, setNamedRanges] = useState<SheetsNamedRange[]>([]);
+  const [wrapMenuOpen, setWrapMenuOpen] = useState(false);
+  const [rotateMenuOpen, setRotateMenuOpen] = useState(false);
+  const [statusMetric, setStatusMetric] = useState<StatusBarMetric>('sum');
+  const [statusMenuOpen, setStatusMenuOpen] = useState(false);
+  const [asyncStats, setAsyncStats] = useState<SelectionNumericStats | null>(null);
   const [viewSettings, setViewSettings] = useState<SheetsViewSettings>(() => {
     const defaults: SheetsViewSettings = {
       showFormulaBar: true,
@@ -303,10 +338,13 @@ function SheetsEditorInner({
     }
   });
   const gridContainerRef = useRef<HTMLDivElement | null>(null);
-  const editInputRef = useRef<HTMLInputElement | null>(null);
+  const scrollToCellRef = useRef<((row: number, col: number) => void) | null>(null);
   const formulaBarRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const allSheetsRef = useRef<HTMLDivElement | null>(null);
+  const statusMenuRef = useRef<HTMLDivElement | null>(null);
+  const wrapMenuRef = useRef<HTMLDivElement | null>(null);
+  const rotateMenuRef = useRef<HTMLDivElement | null>(null);
 
   const toggleRightPanel = (next: 'comments' | 'history' | 'charts') => {
     setRightPanel((prev) => {
@@ -428,54 +466,13 @@ function SheetsEditorInner({
   const activeCellData = activeSheetCells[activeCellKey];
   const activeCellStyle = activeCellData?.style ?? {};
 
-  const getColWidth = (col: number) => activeSheet.colWidths?.[col] ?? DEFAULT_COL_WIDTH;
+  const mergeLookup = useMemo(() => buildMergeLookup(activeSheet.mergedCells), [activeSheet.mergedCells]);
+  const protectedRanges = useMemo(() => parseProtectedRanges(activeSheet.protectedRanges), [activeSheet.protectedRanges]);
 
-  // Track container size for smooth virtualization
-  useEffect(() => {
-    const el = gridContainerRef.current;
-    if (!el) return;
-    const updateSize = () => {
-      setScrollState((prev) => ({ ...prev, h: el.clientHeight, w: el.clientWidth }));
-    };
-    updateSize();
-    const ro = new ResizeObserver(updateSize);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  // Column resize drag
-  useEffect(() => {
-    if (!resizingCol) return;
-    const onMove = (e: MouseEvent) => {
-      const nextW = Math.max(56, Math.min(480, resizingCol.startW + (e.clientX - resizingCol.startX)));
-      updateSheetMeta(activeSheet.id, {
-        colWidths: { ...activeSheet.colWidths, [resizingCol.col]: nextW },
-      });
-    };
-    const onUp = () => setResizingCol(null);
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-    return () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resizingCol, activeSheet]);
-
-  // Global mouseup safety for auto-fill and cell range selection
-  useEffect(() => {
-    if (!autoFillDrag && !isSelecting) return;
-    const onUp = () => {
-      if (autoFillDrag) {
-        commitAutoFill(autoFillDrag.targetRow, autoFillDrag.targetCol);
-        setAutoFillDrag(null);
-      }
-      setIsSelecting(false);
-    };
-    window.addEventListener('mouseup', onUp);
-    return () => window.removeEventListener('mouseup', onUp);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoFillDrag, isSelecting]);
+  const isPointingMode = useMemo(() => {
+    if (!editing || !draftValue.startsWith('=')) return false;
+    return isFormulaPointingPosition(draftValue, formulaCaret) || pointingNavActiveRef.current;
+  }, [editing, draftValue, formulaCaret]);
 
   const updateSheetMeta = (sheetId: string, patch: Partial<SheetMeta>) => {
     if (!canEdit) return;
@@ -491,6 +488,10 @@ function SheetsEditorInner({
 
   const setCellValue = (row: number, col: number, value: string, sheetId = activeSheet.id) => {
     if (!canEdit) return;
+    if (sheetId === activeSheet.id && isCellInProtectedRange(row, col, protectedRanges)) {
+      showSnackbar({ message: 'Cell is inside a protected range.', tone: 'info' });
+      return;
+    }
     const root = ydoc.getMap<Y.Map<unknown>>('cells');
     ydoc.transact(() => {
       let sheetMap = root.get(sheetId);
@@ -500,10 +501,30 @@ function SheetsEditorInner({
       }
       const key = cellKey(row, col);
       const existing = sheetMap.get(key) as CellData | undefined;
-      if (value === '' && !existing?.style) {
+      if (value === '' && !existing?.style && !existing?.note) {
         sheetMap.delete(key);
       } else {
-        sheetMap.set(key, { value, style: existing?.style });
+        sheetMap.set(key, { ...existing, value, style: existing?.style });
+      }
+    });
+  };
+
+  const setCellNote = (row: number, col: number, note: string) => {
+    if (!canEdit) return;
+    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    ydoc.transact(() => {
+      let sheetMap = root.get(activeSheet.id);
+      if (!(sheetMap instanceof Y.Map)) {
+        sheetMap = new Y.Map<unknown>();
+        root.set(activeSheet.id, sheetMap);
+      }
+      const key = cellKey(row, col);
+      const existing = (sheetMap.get(key) as CellData | undefined) ?? { value: '' };
+      const trimmed = note.trim();
+      if (!trimmed && !existing.value && !existing.style) {
+        sheetMap.delete(key);
+      } else {
+        sheetMap.set(key, { ...existing, note: trimmed || undefined });
       }
     });
   };
@@ -528,11 +549,15 @@ function SheetsEditorInner({
           const existing = (sheetMap.get(key) as CellData | undefined) ?? { value: '' };
           sheetMap.set(key, {
             value: existing.value ?? '',
+            note: existing.note,
             style: { ...existing.style, ...stylePatch },
           });
         }
       }
     });
+    if (!editing) {
+      requestAnimationFrame(() => gridContainerRef.current?.focus());
+    }
   };
 
   const applyImportedSheets = (imported: { name: string; rows: string[][] }[]) => {
@@ -600,24 +625,27 @@ function SheetsEditorInner({
 
   const startEditing = (initialText?: string) => {
     if (!canEdit) return;
+    const prot = isCellInProtectedRange(selected.row, selected.col, protectedRanges);
+    if (prot) {
+      showSnackbar({ message: prot.description ? `Protected: ${prot.description}` : 'Cell is in a protected range.', tone: 'info' });
+      return;
+    }
     const raw = initialText !== undefined ? initialText : (activeCellData?.value ?? '');
     editingSourceRef.current = 'cell';
+    setEditingSource('cell');
+    pointedRefSpanRef.current = null;
+    pointingNavActiveRef.current = false;
     setDraftValue(raw);
     setFormulaCaret(raw.length);
     setAcDismissed(false);
     setHelperDismissed(false);
     setAcActiveIndex(0);
     setEditing(true);
-    setTimeout(() => {
-      const el = editInputRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(raw.length, raw.length);
-      }
-    }, 0);
   };
 
   const commitEdit = (moveDir?: 'down' | 'right' | 'left' | 'up') => {
+    pointedRefSpanRef.current = null;
+    pointingNavActiveRef.current = false;
     if (editing) {
       setCellValue(selected.row, selected.col, draftValue);
       setEditing(false);
@@ -641,12 +669,39 @@ function SheetsEditorInner({
       setSelected(next);
       setRangeEnd(next);
     }
+    if (moveDir) {
+      requestAnimationFrame(() => gridContainerRef.current?.focus());
+    }
   };
 
   const syncCaret = (el: HTMLInputElement | null) => {
     if (!el) return;
     const pos = el.selectionStart ?? el.value.length;
     setFormulaCaret(pos);
+  };
+
+  const applyPointedRange = (anchorRow: number, anchorCol: number, endRow: number, endCol: number) => {
+    const refText = formatRefRange(anchorRow, anchorCol, endRow, endCol);
+    const { nextFormula, nextCaret, span } = insertOrReplacePointedRef(
+      draftValue,
+      formulaCaret,
+      refText,
+      pointedRefSpanRef.current
+    );
+    pointedRefSpanRef.current = { ...span, anchorRow, anchorCol };
+    pointingNavActiveRef.current = true;
+    setDraftValue(nextFormula);
+    setFormulaCaret(nextCaret);
+    setAcDismissed(true);
+    if (editingSourceRef.current === 'bar') {
+      requestAnimationFrame(() => {
+        const el = formulaBarRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+    }
   };
 
   const applyAutocompleteFn = (fnName: string) => {
@@ -657,22 +712,61 @@ function SheetsEditorInner({
       target.end,
       fnName
     );
+    pointedRefSpanRef.current = null;
+    pointingNavActiveRef.current = false;
     setDraftValue(nextFormula);
     setFormulaCaret(nextCaret);
     setAcActiveIndex(0);
     setAcDismissed(false);
     setHelperDismissed(false);
-    requestAnimationFrame(() => {
-      const el = editingSourceRef.current === 'bar' ? formulaBarRef.current : editInputRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextCaret, nextCaret);
+    if (editingSourceRef.current === 'bar') {
+      requestAnimationFrame(() => {
+        const el = formulaBarRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+    }
+  };
+
+  const handleFormulaArrowPointing = (e: React.KeyboardEvent): boolean => {
+    if (!editing || !draftValue.startsWith('=')) return false;
+    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return false;
+    const canPoint = isFormulaPointingPosition(draftValue, formulaCaret) || pointingNavActiveRef.current;
+    if (!canPoint) return false;
+
+    e.preventDefault();
+    const curSpan = pointedRefSpanRef.current;
+    const baseR = curSpan ? curSpan.anchorRow : selected.row;
+    const baseC = curSpan ? curSpan.anchorCol : selected.col;
+    // Track current tip of pointed ref
+    let tipR = baseR;
+    let tipC = baseC;
+    if (curSpan) {
+      const token = draftValue.slice(curSpan.start, curSpan.end);
+      if (token.includes(':')) {
+        const rng = parseRange(token);
+        if (rng) {
+          tipR = rng.r1 === baseR ? rng.r2 : rng.r1;
+          tipC = rng.c1 === baseC ? rng.c2 : rng.c1;
+        }
       }
-    });
+    }
+    const dr = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    const dc = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+    const nextR = Math.max(0, Math.min(activeSheet.rowCount - 1, tipR + dr));
+    const nextC = Math.max(0, Math.min(activeSheet.colCount - 1, tipC + dc));
+    if (e.shiftKey && curSpan) {
+      applyPointedRange(baseR, baseC, nextR, nextC);
+    } else {
+      applyPointedRange(nextR, nextC, nextR, nextC);
+    }
+    return true;
   };
 
   const handleFormulaKeyDown = (
-    e: React.KeyboardEvent<HTMLInputElement>,
+    e: React.KeyboardEvent<HTMLElement>,
     source: 'bar' | 'cell'
   ) => {
     if (acVisible && acState) {
@@ -703,6 +797,14 @@ function SheetsEditorInner({
       return;
     }
 
+    if (handleFormulaArrowPointing(e)) return;
+
+    // Any non-arrow typing ends active pointing span
+    if (e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Meta' && e.key !== 'Alt') {
+      pointedRefSpanRef.current = null;
+      pointingNavActiveRef.current = false;
+    }
+
     if (e.key === 'Enter') {
       e.preventDefault();
       commitEdit('down');
@@ -710,9 +812,13 @@ function SheetsEditorInner({
       e.preventDefault();
       commitEdit(e.shiftKey ? 'left' : 'right');
     } else if (e.key === 'Escape') {
+      e.preventDefault();
       setEditing(false);
       setAcDismissed(false);
       setHelperDismissed(false);
+      pointedRefSpanRef.current = null;
+      pointingNavActiveRef.current = false;
+      requestAnimationFrame(() => gridContainerRef.current?.focus());
     }
   };
 
@@ -754,26 +860,29 @@ function SheetsEditorInner({
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      const next = { row: Math.min(activeSheet.rowCount - 1, selected.row + 1), col: selected.col };
-      setSelected(next);
-      setRangeEnd(next);
+      const base = e.shiftKey ? rangeEnd : selected;
+      const next = { row: Math.min(activeSheet.rowCount - 1, base.row + 1), col: base.col };
+      if (e.shiftKey) setRangeEnd(next);
+      else { setSelected(next); setRangeEnd(next); }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      const next = { row: Math.max(0, selected.row - 1), col: selected.col };
-      setSelected(next);
-      setRangeEnd(next);
+      const base = e.shiftKey ? rangeEnd : selected;
+      const next = { row: Math.max(0, base.row - 1), col: base.col };
+      if (e.shiftKey) setRangeEnd(next);
+      else { setSelected(next); setRangeEnd(next); }
     } else if (e.key === 'ArrowRight' || e.key === 'Tab') {
       e.preventDefault();
-      const next = { row: selected.row, col: Math.min(activeSheet.colCount - 1, selected.col + (e.shiftKey ? -1 : 1)) };
-      if (next.col >= 0) {
-        setSelected(next);
-        setRangeEnd(next);
-      }
+      const base = e.shiftKey && e.key === 'ArrowRight' ? rangeEnd : selected;
+      const delta = e.key === 'Tab' && e.shiftKey ? -1 : 1;
+      const next = { row: base.row, col: Math.max(0, Math.min(activeSheet.colCount - 1, base.col + delta)) };
+      if (e.shiftKey && e.key === 'ArrowRight') setRangeEnd(next);
+      else { setSelected(next); setRangeEnd(next); }
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      const next = { row: selected.row, col: Math.max(0, selected.col - 1) };
-      setSelected(next);
-      setRangeEnd(next);
+      const base = e.shiftKey ? rangeEnd : selected;
+      const next = { row: base.row, col: Math.max(0, base.col - 1) };
+      if (e.shiftKey) setRangeEnd(next);
+      else { setSelected(next); setRangeEnd(next); }
     } else if (e.key === 'Enter' || e.key === 'F2') {
       e.preventDefault();
       startEditing();
@@ -938,20 +1047,75 @@ function SheetsEditorInner({
     }
   };
 
-  const autoFitColumn = (col: number) => {
+  const resizeColumnsUniform = (cols: number[], width: number) => {
+    if (!canEdit || cols.length === 0) return;
+    const nextWidths = { ...activeSheet.colWidths };
+    for (const c of cols) nextWidths[c] = width;
+    updateSheetMeta(activeSheet.id, { colWidths: nextWidths });
+  };
+
+  const resizeRowsUniform = (rows: number[], height: number) => {
+    if (!canEdit || rows.length === 0) return;
+    const nextHeights = { ...activeSheet.rowHeights };
+    for (const r of rows) nextHeights[r] = height;
+    updateSheetMeta(activeSheet.id, { rowHeights: nextHeights });
+  };
+
+  const toggleMergeSelection = () => {
     if (!canEdit) return;
-    let maxLen = 6;
-    for (const [k, cell] of Object.entries(activeSheetCells)) {
-      const [rStr, cStr] = k.split(':');
-      if (Number(cStr) !== col || !cell?.value) continue;
-      const evaluated = formulaEngine.evaluateCell(activeSheet.name, Number(rStr), col);
-      const disp = formatCellValue(evaluated, cell.style?.format);
-      if (disp.length > maxLen) maxLen = disp.length;
-    }
-    const width = Math.max(64, Math.min(360, Math.round(maxLen * 8.2 + 24)));
-    updateSheetMeta(activeSheet.id, {
-      colWidths: { ...activeSheet.colWidths, [col]: width },
+    const existing = activeSheet.mergedCells ?? [];
+    const exp = expandSelectionForMerges(selR1, selC1, selR2, selC2, mergeLookup);
+    const overlapsIdx = existing.findIndex((m) => {
+      const nm = normalizeMergeRange(m);
+      return !(nm.r2 < exp.r1 || nm.r1 > exp.r2 || nm.c2 < exp.c1 || nm.c1 > exp.c2);
     });
+    if (overlapsIdx !== -1 && (selR1 === selR2 && selC1 === selC2 || (existing[overlapsIdx].r1 === exp.r1 && existing[overlapsIdx].r2 === exp.r2 && existing[overlapsIdx].c1 === exp.c1 && existing[overlapsIdx].c2 === exp.c2))) {
+      // Unmerge
+      const next = existing.filter((m) => {
+        const nm = normalizeMergeRange(m);
+        return nm.r2 < exp.r1 || nm.r1 > exp.r2 || nm.c2 < exp.c1 || nm.c1 > exp.c2;
+      });
+      updateSheetMeta(activeSheet.id, { mergedCells: next });
+      showSnackbar({ message: 'Unmerged cells.', tone: 'info' });
+      return;
+    }
+    if (selR1 === selR2 && selC1 === selC2) return;
+    const nextMerged: SheetMergeRange = { r1: exp.r1, c1: exp.c1, r2: exp.r2, c2: exp.c2 };
+    const filtered = existing.filter((m) => {
+      const nm = normalizeMergeRange(m);
+      return nm.r2 < exp.r1 || nm.r1 > exp.r2 || nm.c2 < exp.c1 || nm.c1 > exp.c2;
+    });
+    updateSheetMeta(activeSheet.id, { mergedCells: [...filtered, nextMerged] });
+    setSelected({ row: exp.r1, col: exp.c1 });
+    setRangeEnd({ row: exp.r2, col: exp.c2 });
+    showSnackbar({ message: 'Merged selected cells.', tone: 'success' });
+    requestAnimationFrame(() => gridContainerRef.current?.focus());
+  };
+
+  const toggleProtectSelection = () => {
+    if (!canEdit) return;
+    const existing = activeSheet.protectedRanges ?? [];
+    const overlaps = existing.filter((pr) => {
+      const rng = parseRange(pr.range.includes(':') ? pr.range : `${pr.range}:${pr.range}`);
+      if (!rng) return false;
+      return !(rng.r2 < selR1 || rng.r1 > selR2 || rng.c2 < selC1 || rng.c1 > selC2);
+    });
+    if (overlaps.length > 0) {
+      const removeIds = new Set(overlaps.map((o) => o.id));
+      updateSheetMeta(activeSheet.id, {
+        protectedRanges: existing.filter((pr) => !removeIds.has(pr.id)),
+      });
+      showSnackbar({ message: 'Removed range protection.', tone: 'info' });
+      return;
+    }
+    const newPr: ProtectedRange = {
+      id: uid('prot'),
+      range: selectionAddr,
+      description: `Protected ${selectionAddr}`,
+    };
+    updateSheetMeta(activeSheet.id, { protectedRanges: [...existing, newPr] });
+    showSnackbar({ message: `Protected ${selectionAddr}.`, tone: 'success' });
+    requestAnimationFrame(() => gridContainerRef.current?.focus());
   };
 
   const insertRowAt = (targetRow: number) => {
@@ -1072,14 +1236,7 @@ function SheetsEditorInner({
       const c = Math.min(activeSheet.colCount - 1, Math.max(0, addr.col));
       setSelected({ row: r, col: c });
       setRangeEnd({ row: r, col: c });
-      const el = gridContainerRef.current;
-      if (el) {
-        el.scrollTo({
-          top: Math.max(0, r * ROW_HEIGHT - el.clientHeight / 2),
-          left: Math.max(0, (colLeftOffsets[c] ?? 0) - el.clientWidth / 2),
-          behavior: 'smooth',
-        });
-      }
+      scrollToCellRef.current?.(r, c);
     }
   };
 
@@ -1178,24 +1335,7 @@ function SheetsEditorInner({
     applyImportedSheets(imported);
   };
 
-  // Conditional formatting lookup
-  const getConditionalStyle = (r: number, c: number, evaluated: unknown): { bg?: string; color?: string } => {
-    const rules = activeSheet.conditionalRules ?? [];
-    for (const rule of rules) {
-      const rng = parseRange(rule.range);
-      if (!rng) continue;
-      if (r < rng.r1 || r > rng.r2 || c < rng.c1 || c > rng.c2) continue;
-      const num = typeof evaluated === 'number' ? evaluated : toNumber(String(evaluated ?? ''));
-      const target = Number(rule.value);
-      let matched = false;
-      if (rule.operator === 'lt' && Number.isFinite(num) && num < target) matched = true;
-      if (rule.operator === 'gt' && Number.isFinite(num) && num > target) matched = true;
-      if (rule.operator === 'eq' && String(evaluated ?? '').toLowerCase() === rule.value.toLowerCase()) matched = true;
-      if (rule.operator === 'contains' && String(evaluated ?? '').toLowerCase().includes(rule.value.toLowerCase())) matched = true;
-      if (matched) return { bg: rule.bg, color: rule.color };
-    }
-    return {};
-  };
+  // Conditional formatting is evaluated per visible cell inside SheetCanvasGrid.
 
   // Selection bounds
   const selR1 = Math.min(selected.row, rangeEnd.row);
@@ -1223,35 +1363,23 @@ function SheetsEditorInner({
     return () => window.removeEventListener('mousedown', onOutside);
   }, [allSheetsOpen]);
 
+  useEffect(() => {
+    if (!statusMenuOpen && !wrapMenuOpen && !rotateMenuOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (statusMenuRef.current && !statusMenuRef.current.contains(e.target as Node)) setStatusMenuOpen(false);
+      if (wrapMenuRef.current && !wrapMenuRef.current.contains(e.target as Node)) setWrapMenuOpen(false);
+      if (rotateMenuRef.current && !rotateMenuRef.current.contains(e.target as Node)) setRotateMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onOutside);
+    return () => window.removeEventListener('mousedown', onOutside);
+  }, [statusMenuOpen, wrapMenuOpen, rotateMenuOpen]);
+
   // Live colored formula references
   const activeFormulaText = editing ? draftValue : (activeCellData?.value ?? '');
   const formulaRefs = useMemo(
     () => (activeFormulaText.startsWith('=') ? extractFormulaReferences(activeFormulaText) : []),
     [activeFormulaText]
   );
-
-  // Compute auto-fill preview target bounds
-  const fillPreviewBounds = useMemo(() => {
-    if (!autoFillDrag) return null;
-    const { targetRow, targetCol } = autoFillDrag;
-    const rowDelta = targetRow > selR2 ? targetRow - selR2 : targetRow < selR1 ? selR1 - targetRow : 0;
-    const colDelta = targetCol > selC2 ? targetCol - selC2 : targetCol < selC1 ? selC1 - targetCol : 0;
-    if (rowDelta === 0 && colDelta === 0) return null;
-    if (rowDelta >= colDelta) {
-      return {
-        r1: targetRow > selR2 ? selR2 + 1 : targetRow,
-        r2: targetRow > selR2 ? targetRow : selR1 - 1,
-        c1: selC1,
-        c2: selC2,
-      };
-    }
-    return {
-      r1: selR1,
-      r2: selR2,
-      c1: targetCol > selC2 ? selC2 + 1 : targetCol,
-      c2: targetCol > selC2 ? targetCol : selC1 - 1,
-    };
-  }, [autoFillDrag, selR1, selR2, selC1, selC2]);
 
   const renderColoredFormula = (text: string) => {
     if (!text.startsWith('=') || formulaRefs.length === 0) return text;
@@ -1281,22 +1409,66 @@ function SheetsEditorInner({
     return parts;
   };
 
-  // Compute selection stats
-  const selectionStats = useMemo(() => {
-    if (selR1 === selR2 && selC1 === selC2) return null;
-    let sum = 0;
-    let count = 0;
-    for (let r = selR1; r <= selR2; r++) {
-      for (let c = selC1; c <= selC2; c++) {
-        const v = formulaEngine.evaluateCell(activeSheet.name, r, c);
-        if (typeof v === 'number' && Number.isFinite(v)) {
-          sum += v;
-          count++;
+  // Asynchronous chunked selection stats (Sum / Avg / Min / Max / Count) for smooth 60fps large selections
+  useEffect(() => {
+    if (selR1 === selR2 && selC1 === selC2) {
+      setAsyncStats(null);
+      return;
+    }
+    let cancelled = false;
+    const acc = createStatsAccumulator();
+    const sheetName = activeSheet.name;
+    // Collect only populated cell coordinates inside selection bounds for O(populated) speed
+    const keysToEval: [number, number][] = [];
+    const totalCells = (selR2 - selR1 + 1) * (selC2 - selC1 + 1);
+    if (totalCells <= 4000) {
+      for (let r = selR1; r <= selR2; r++) {
+        for (let c = selC1; c <= selC2; c++) {
+          if (activeSheetCells[cellKey(r, c)]?.value) keysToEval.push([r, c]);
+        }
+      }
+    } else {
+      for (const [k, cell] of Object.entries(activeSheetCells)) {
+        if (!cell?.value) continue;
+        const [rStr, cStr] = k.split(':');
+        const r = Number(rStr);
+        const c = Number(cStr);
+        if (r >= selR1 && r <= selR2 && c >= selC1 && c <= selC2) {
+          keysToEval.push([r, c]);
         }
       }
     }
-    return count > 0 ? { sum, avg: sum / count, count } : null;
-  }, [selR1, selR2, selC1, selC2, formulaEngine, activeSheet.name]);
+
+    if (keysToEval.length === 0) {
+      setAsyncStats(null);
+      return;
+    }
+
+    let cursor = 0;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const CHUNK = 500;
+
+    const processChunk = () => {
+      if (cancelled) return;
+      const limit = Math.min(keysToEval.length, cursor + CHUNK);
+      for (; cursor < limit; cursor++) {
+        const [r, c] = keysToEval[cursor];
+        const v = formulaEngine.evaluateCell(sheetName, r, c);
+        pushStatValue(acc, v);
+      }
+      if (cursor < keysToEval.length) {
+        timerId = setTimeout(processChunk, 0);
+      } else {
+        setAsyncStats(finalizeStatsAccumulator(acc));
+      }
+    };
+
+    timerId = setTimeout(processChunk, 0);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
+    };
+  }, [selR1, selR2, selC1, selC2, activeSheetCells, formulaEngine, activeSheet.name]);
 
   const jumpToSheetCell = useCallback(
     (targetSheetId: string | undefined, row: number, col: number) => {
@@ -1309,17 +1481,7 @@ function SheetsEditorInner({
       setSelected({ row: safeRow, col: safeCol });
       setRangeEnd({ row: safeRow, col: safeCol });
       requestAnimationFrame(() => {
-        const el = gridContainerRef.current;
-        if (!el) return;
-        let left = 0;
-        for (let c = 0; c < safeCol; c++) {
-          left += targetSheet.colWidths?.[c] ?? DEFAULT_COL_WIDTH;
-        }
-        el.scrollTo({
-          top: Math.max(0, safeRow * ROW_HEIGHT - el.clientHeight / 2),
-          left: Math.max(0, left - el.clientWidth / 2),
-          behavior: 'smooth',
-        });
+        scrollToCellRef.current?.(safeRow, safeCol);
       });
     },
     [activeSheet, activeSheetId, sheets]
@@ -1379,41 +1541,7 @@ function SheetsEditorInner({
     [activeSheet.id, selected.row, selected.col]
   );
 
-  // Virtual row windowing for smooth 60fps scrolling even at 50,000 rows
-  const overscan = 8;
-  const startRow = Math.max(0, Math.floor(scrollState.top / ROW_HEIGHT) - overscan);
-  const endRow = Math.min(
-    activeSheet.rowCount - 1,
-    Math.ceil((scrollState.top + scrollState.h) / ROW_HEIGHT) + overscan
-  );
-  const visibleRows: number[] = [];
-  if (activeSheet.frozenRows > 0 && startRow > 0) {
-    visibleRows.push(0);
-  }
-  for (let r = startRow; r <= endRow; r++) {
-    if (activeSheet.frozenRows > 0 && r === 0 && startRow > 0) continue;
-    visibleRows.push(r);
-  }
-
-  const totalWidth = useMemo(() => {
-    let w = HEADER_COL_W;
-    for (let c = 0; c < activeSheet.colCount; c++) w += getColWidth(c);
-    return w;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSheet.colCount, activeSheet.colWidths]);
-
-  const colLeftOffsets = useMemo(() => {
-    const offsets: number[] = [];
-    let acc = HEADER_COL_W;
-    for (let c = 0; c < activeSheet.colCount; c++) {
-      offsets.push(acc);
-      acc += getColWidth(c);
-    }
-    return offsets;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSheet.colCount, activeSheet.colWidths]);
-
-  const totalHeight = HEADER_ROW_H + activeSheet.rowCount * ROW_HEIGHT;
+  // Virtualization offsets & windowing are handled in O(log N) by FenwickAxis inside SheetCanvasGrid.
 
   useEffect(() => {
     try {
@@ -1898,13 +2026,16 @@ function SheetsEditorInner({
       { label: t('sheetsInsertRowAbove'), icon: <ArrowUp className="w-4 h-4" />, disabled: !canEdit, dividerBefore: true, onClick: () => insertRowAt(selected.row) },
       { label: t('sheetsInsertRowBelow'), icon: <ArrowDown className="w-4 h-4" />, disabled: !canEdit, onClick: () => insertRowAt(selected.row + 1) },
       { label: t('sheetsDeleteRow'), icon: <Trash2 className="w-4 h-4" />, disabled: !canEdit, danger: true, onClick: () => deleteRowAt(selected.row) },
+      { label: 'Merge / unmerge cells', icon: <Combine className="w-4 h-4" />, disabled: !canEdit, dividerBefore: true, onClick: toggleMergeSelection },
+      { label: 'Add / edit note', icon: <StickyNote className="w-4 h-4" />, disabled: !canEdit, onClick: () => { setNoteDraft(activeCellData?.note ?? ''); setNoteModalOpen(true); } },
+      { label: 'Protect / unprotect range', icon: <Lock className="w-4 h-4" />, disabled: !canEdit, onClick: toggleProtectSelection },
       { label: t('sheetsClearCells'), icon: <Eraser className="w-4 h-4" />, disabled: !canEdit, dividerBefore: true, onClick: clearSelection },
       { label: t('sheetsSortAsc'), icon: <ArrowUpDown className="w-4 h-4" />, disabled: !canEdit, onClick: () => sortActiveColumn(true) },
       { label: t('sheetsSortDesc'), icon: <ArrowUpDown className="w-4 h-4" />, disabled: !canEdit, onClick: () => sortActiveColumn(false) },
       { label: t('addComment'), icon: <MessageSquarePlus className="w-4 h-4" />, dividerBefore: true, onClick: () => toggleRightPanel('comments') },
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [t, canEdit, selected.row]
+    [t, canEdit, selected.row, selR1, selR2, selC1, selC2, activeSheet.mergedCells, activeSheet.protectedRanges, activeCellData?.note]
   );
 
   const tabContextItems = useMemo<ContextMenuItem[]>(() => {
@@ -1991,9 +2122,38 @@ function SheetsEditorInner({
       />
 
       <div className="w-px h-5 bg-[#C5D1C8] mx-1 shrink-0" />
-      <button type="button" onClick={() => applyStyleToSelection({ align: 'left' })} disabled={!canEdit} aria-label="Align left" className="p-1.5 rounded-full text-[#444746] hover:bg-[#DCE7DE] disabled:opacity-35"><AlignLeft className="w-4 h-4" /></button>
-      <button type="button" onClick={() => applyStyleToSelection({ align: 'center' })} disabled={!canEdit} aria-label="Align center" className="p-1.5 rounded-full text-[#444746] hover:bg-[#DCE7DE] disabled:opacity-35"><AlignCenter className="w-4 h-4" /></button>
-      <button type="button" onClick={() => applyStyleToSelection({ align: 'right' })} disabled={!canEdit} aria-label="Align right" className="p-1.5 rounded-full text-[#444746] hover:bg-[#DCE7DE] disabled:opacity-35"><AlignRight className="w-4 h-4" /></button>
+      <button type="button" onClick={() => applyStyleToSelection({ align: 'left' })} disabled={!canEdit} aria-label="Align left" className={`p-1.5 rounded-full disabled:opacity-35 ${activeCellStyle.align === 'left' ? 'bg-[#CEEAD6] text-[#0D5524]' : 'text-[#444746] hover:bg-[#DCE7DE]'}`}><AlignLeft className="w-4 h-4" /></button>
+      <button type="button" onClick={() => applyStyleToSelection({ align: 'center' })} disabled={!canEdit} aria-label="Align center" className={`p-1.5 rounded-full disabled:opacity-35 ${activeCellStyle.align === 'center' ? 'bg-[#CEEAD6] text-[#0D5524]' : 'text-[#444746] hover:bg-[#DCE7DE]'}`}><AlignCenter className="w-4 h-4" /></button>
+      <button type="button" onClick={() => applyStyleToSelection({ align: 'right' })} disabled={!canEdit} aria-label="Align right" className={`p-1.5 rounded-full disabled:opacity-35 ${activeCellStyle.align === 'right' ? 'bg-[#CEEAD6] text-[#0D5524]' : 'text-[#444746] hover:bg-[#DCE7DE]'}`}><AlignRight className="w-4 h-4" /></button>
+
+      {/* Borders, Merge, Wrap, Rotation, Checkbox, Protect */}
+      <button type="button" onClick={() => applyStyleToSelection({ border: !activeCellStyle.border, borders: undefined })} disabled={!canEdit} aria-label="Toggle borders" title="Borders" className={`p-1.5 rounded-full disabled:opacity-35 ${activeCellStyle.border ? 'bg-[#CEEAD6] text-[#0D5524]' : 'text-[#444746] hover:bg-[#DCE7DE]'}`}><Grid className="w-4 h-4" /></button>
+      <button type="button" onClick={toggleMergeSelection} disabled={!canEdit} aria-label="Merge or unmerge cells" title="Merge cells" className="p-1.5 rounded-full text-[#444746] hover:bg-[#DCE7DE] disabled:opacity-35"><Combine className="w-4 h-4" /></button>
+
+      <div ref={wrapMenuRef} className="relative">
+        <button type="button" onClick={() => { setWrapMenuOpen((v) => !v); setRotateMenuOpen(false); }} disabled={!canEdit} aria-label="Text wrapping" title="Text wrapping" className={`p-1.5 rounded-full disabled:opacity-35 ${activeCellStyle.wrapMode === 'wrap' || activeCellStyle.wrap ? 'bg-[#CEEAD6] text-[#0D5524]' : 'text-[#444746] hover:bg-[#DCE7DE]'}`}><WrapText className="w-4 h-4" /></button>
+        {wrapMenuOpen && (
+          <div className="absolute left-0 top-full mt-1 z-50 bg-white border border-[#DCE2EA] rounded-xl shadow-lg py-1 min-w-[130px]">
+            {([['overflow', 'Overflow'], ['wrap', 'Wrap'], ['clip', 'Clip']] as [CellWrapMode, string][]).map(([mode, label]) => (
+              <button key={mode} type="button" onClick={() => { applyStyleToSelection({ wrapMode: mode, wrap: mode === 'wrap' }); setWrapMenuOpen(false); }} className={`w-full px-3 py-1.5 text-left text-xs hover:bg-[#EDF4EE] ${(activeCellStyle.wrapMode ?? (activeCellStyle.wrap ? 'wrap' : 'overflow')) === mode ? 'font-semibold text-[#0D5524] bg-[#EDF4EE]/60' : 'text-[#1F1F1F]'}`}>{label}</button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div ref={rotateMenuRef} className="relative">
+        <button type="button" onClick={() => { setRotateMenuOpen((v) => !v); setWrapMenuOpen(false); }} disabled={!canEdit} aria-label="Text rotation" title="Text rotation" className={`p-1.5 rounded-full disabled:opacity-35 ${activeCellStyle.rotation ? 'bg-[#CEEAD6] text-[#0D5524]' : 'text-[#444746] hover:bg-[#DCE7DE]'}`}><RotateCw className="w-4 h-4" /></button>
+        {rotateMenuOpen && (
+          <div className="absolute left-0 top-full mt-1 z-50 bg-white border border-[#DCE2EA] rounded-xl shadow-lg py-1 min-w-[140px]">
+            {([[0, 'None (0°)'], [45, 'Tilt up (45°)'], [-45, 'Tilt down (-45°)'], [90, 'Rotate up (90°)'], [-90, 'Rotate down (-90°)'], ['vertical', 'Stack vertically']] as [CellRotation, string][]).map(([rot, label]) => (
+              <button key={String(rot)} type="button" onClick={() => { applyStyleToSelection({ rotation: rot }); setRotateMenuOpen(false); }} className={`w-full px-3 py-1.5 text-left text-xs hover:bg-[#EDF4EE] ${(activeCellStyle.rotation ?? 0) === rot ? 'font-semibold text-[#0D5524] bg-[#EDF4EE]/60' : 'text-[#1F1F1F]'}`}>{label}</button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <button type="button" onClick={() => applyStyleToSelection({ checkbox: !activeCellStyle.checkbox })} disabled={!canEdit} aria-label="Toggle checkbox" title="Checkbox" className={`p-1.5 rounded-full disabled:opacity-35 ${activeCellStyle.checkbox ? 'bg-[#CEEAD6] text-[#0D5524]' : 'text-[#444746] hover:bg-[#DCE7DE]'}`}><CheckSquare className="w-4 h-4" /></button>
+      <button type="button" onClick={toggleProtectSelection} disabled={!canEdit} aria-label="Protect or unprotect range" title="Protect range" className={`p-1.5 rounded-full disabled:opacity-35 ${isCellInProtectedRange(selected.row, selected.col, protectedRanges) ? 'bg-[#FEEFC3] text-[#92400E]' : 'text-[#444746] hover:bg-[#DCE7DE]'}`}><Lock className="w-4 h-4" /></button>
 
       <div className="w-px h-5 bg-[#C5D1C8] mx-1 shrink-0" />
       <button type="button" onClick={() => sortActiveColumn(true)} disabled={!canEdit} aria-label={t('sheetsSortAsc')} title={t('sheetsSortAsc')} className="p-1.5 rounded-full text-[#444746] hover:bg-[#DCE7DE] disabled:opacity-35"><ArrowUpDown className="w-4 h-4" /></button>
@@ -2094,6 +2254,7 @@ function SheetsEditorInner({
               value={activeFormulaText}
               onFocus={(e) => {
                 editingSourceRef.current = 'bar';
+                setEditingSource('bar');
                 if (!editing && canEdit) {
                   const val = activeCellData?.value ?? '';
                   setDraftValue(val);
@@ -2107,6 +2268,9 @@ function SheetsEditorInner({
               }}
               onChange={(e) => {
                 editingSourceRef.current = 'bar';
+                setEditingSource('bar');
+                pointedRefSpanRef.current = null;
+                pointingNavActiveRef.current = false;
                 if (!editing && canEdit) {
                   setEditing(true);
                   setHelperDismissed(false);
@@ -2132,8 +2296,8 @@ function SheetsEditorInner({
             />
           </div>
 
-          {/* Formula autocomplete popup & active function helper tooltip */}
-          {viewSettings.formulaAutocomplete && acVisible && acState && (
+          {/* Formula autocomplete popup & active function helper tooltip (when editing in bar) */}
+          {viewSettings.formulaAutocomplete && editingSource === 'bar' && acVisible && acState && (
             <div className="absolute left-3 sm:left-28 top-full mt-1 z-40">
               <FormulaAutocompletePopup
                 matches={acState.matches}
@@ -2144,7 +2308,7 @@ function SheetsEditorInner({
             </div>
           )}
 
-          {viewSettings.formulaAutocomplete && helperVisible && activeCall && (
+          {viewSettings.formulaAutocomplete && editingSource === 'bar' && helperVisible && activeCall && (
             <div className="absolute left-3 sm:left-28 top-full mt-1 z-40">
               <FormulaHelperTooltip
                 activeCall={activeCall}
@@ -2157,277 +2321,109 @@ function SheetsEditorInner({
         </div>
         )}
 
-        {/* Virtualized Grid Viewport */}
-        <div
-          ref={gridContainerRef}
-          tabIndex={0}
-          onKeyDown={handleGridKeyDown}
-          onScroll={(e) => {
-            const target = e.currentTarget;
-            setScrollState({
-              top: target.scrollTop,
-              left: target.scrollLeft,
-              h: target.clientHeight,
-              w: target.clientWidth,
-            });
+        {/* 60fps Virtualized <canvas> Grid Viewport */}
+        <SheetCanvasGrid
+          sheet={activeSheet}
+          cells={activeSheetCells}
+          formulaEngine={formulaEngine}
+          formulaRefs={formulaRefs}
+          selected={selected}
+          rangeEnd={rangeEnd}
+          canEdit={canEdit}
+          showGridlines={viewSettings.showGridlines}
+          showFormulas={viewSettings.showFormulas}
+          zoom={viewSettings.zoom}
+          editing={editing}
+          editingSource={editingSource}
+          draftValue={draftValue}
+          formulaCaret={formulaCaret}
+          isFormulaPointing={isPointingMode}
+          showAutocomplete={viewSettings.formulaAutocomplete}
+          acState={acState}
+          acVisible={acVisible}
+          acActiveIndex={acActiveIndex}
+          helperVisible={helperVisible}
+          activeCall={activeCall}
+          helperCollapsed={helperCollapsed}
+          threads={threads}
+          awarenessStore={session.awarenessStore}
+          currentUserId={user.id}
+          autoFillHint={t('sheetsAutoFillHint')}
+          scrollContainerRef={gridContainerRef}
+          scrollToCellRef={scrollToCellRef}
+          onSelectRange={(sel, end) => {
+            if (editing) commitEdit();
+            setSelected(sel);
+            setRangeEnd(end);
           }}
-          data-testid="sheets-grid"
-          className="flex-1 overflow-auto thin-scrollbar relative outline-none bg-white select-none"
-        >
-          <div
-            style={{
-              width: totalWidth,
-              height: totalHeight,
-              position: 'relative',
-              zoom: viewSettings.zoom !== 100 ? viewSettings.zoom / 100 : undefined,
-            }}
-          >
-            {/* Combined sticky corner + column letters header row */}
-            <div
-              style={{ top: 0, height: HEADER_ROW_H, width: totalWidth }}
-              className="sticky left-0 z-30 flex bg-[#F8FAFD] border-b border-[#D7DBE0]"
-            >
-              <div
-                style={{ width: HEADER_COL_W, left: 0 }}
-                className="sticky z-40 shrink-0 h-full bg-[#F8FAFD] border-r border-[#D7DBE0]"
-              />
-              {Array.from({ length: activeSheet.colCount }).map((_, c) => {
-                const w = getColWidth(c);
-                const isActiveCol = c >= selC1 && c <= selC2;
-                return (
-                  <div
-                    key={c}
-                    style={{ width: w }}
-                    className={`relative shrink-0 h-full border-r border-[#D7DBE0] flex items-center justify-center text-[11px] font-semibold font-mono ${
-                      isActiveCol ? 'bg-[#CEEAD6]/70 text-[#0D5524]' : 'text-[#444746]'
-                    }`}
-                  >
-                    <span>{colToLetter(c)}</span>
-                    {activeSheet.filterEnabled && <ChevronDown className="w-3 h-3 ml-1 text-[#5F6368]" />}
-                    {canEdit && (
-                      <div
-                        onMouseDown={(e) => {
-                          e.stopPropagation();
-                          setResizingCol({ col: c, startX: e.clientX, startW: w });
-                        }}
-                        onDoubleClick={(e) => {
-                          e.stopPropagation();
-                          autoFitColumn(c);
-                        }}
-                        title="Double-click to auto-fit"
-                        className="absolute right-0 top-0 bottom-0 w-2 cursor-col-resize hover:bg-[#137333]/50"
-                      />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Colored Formula Reference Highlight Overlays inside Grid */}
-            {formulaRefs.map((ref, idx) => {
-              if (ref.sheetName && ref.sheetName !== activeSheet.name) return null;
-              const left = colLeftOffsets[ref.c1];
-              const rightEnd = colLeftOffsets[ref.c2] !== undefined ? colLeftOffsets[ref.c2] + getColWidth(ref.c2) : undefined;
-              if (left === undefined || rightEnd === undefined) return null;
-              const top = HEADER_ROW_H + ref.r1 * ROW_HEIGHT;
-              const height = (ref.r2 - ref.r1 + 1) * ROW_HEIGHT;
-              return (
-                <div
-                  key={`fref-${idx}`}
-                  data-testid="formula-ref-overlay"
-                  style={{
-                    left,
-                    top,
-                    width: rightEnd - left,
-                    height,
-                    borderColor: ref.color,
-                    backgroundColor: `${ref.color}12`,
-                  }}
-                  className="pointer-events-none absolute border-2 border-dashed z-[25] rounded-[2px]"
-                />
-              );
-            })}
-
-            {/* Auto-fill Drag Preview Box */}
-            {fillPreviewBounds && colLeftOffsets[fillPreviewBounds.c1] !== undefined && (
-              <div
-                style={{
-                  left: colLeftOffsets[fillPreviewBounds.c1],
-                  top: HEADER_ROW_H + fillPreviewBounds.r1 * ROW_HEIGHT,
-                  width:
-                    (colLeftOffsets[fillPreviewBounds.c2] ?? colLeftOffsets[fillPreviewBounds.c1]) +
-                    getColWidth(fillPreviewBounds.c2) -
-                    colLeftOffsets[fillPreviewBounds.c1],
-                  height: (fillPreviewBounds.r2 - fillPreviewBounds.r1 + 1) * ROW_HEIGHT,
-                }}
-                className="pointer-events-none absolute border-2 border-dashed border-[#137333] bg-[#CEEAD6]/20 z-[26]"
-              />
-            )}
-
-            {/* Isolated awareness presence overlay — never re-renders grid cells */}
-            <RemoteSheetPresenceOverlay
-              awarenessStore={session.awarenessStore}
-              currentUserId={user.id}
-              activeSheetId={activeSheet.id}
-              colLeftOffsets={colLeftOffsets}
-              getColWidth={getColWidth}
-              headerRowHeight={HEADER_ROW_H}
-              rowHeight={ROW_HEIGHT}
-              rowCount={activeSheet.rowCount}
-              colCount={activeSheet.colCount}
-            />
-
-            {/* Virtualized rows */}
-            {visibleRows.map((r) => {
-              const isFrozen = activeSheet.frozenRows > 0 && r === 0;
-              const y = isFrozen ? HEADER_ROW_H : HEADER_ROW_H + r * ROW_HEIGHT;
-              const isActiveRow = r >= selR1 && r <= selR2;
-
-              return (
-                <div
-                  key={r}
-                  style={{
-                    position: isFrozen ? 'sticky' : 'absolute',
-                    top: y,
-                    left: 0,
-                    width: totalWidth,
-                    height: ROW_HEIGHT,
-                    zIndex: isFrozen ? 15 : 1,
-                  }}
-                  className="flex"
-                >
-                  {/* Row number header */}
-                  <div
-                    style={{ width: HEADER_COL_W }}
-                    className={`sticky left-0 z-10 shrink-0 h-full border-r border-b border-[#D7DBE0] flex items-center justify-center text-[11px] font-mono tabular-nums ${
-                      isActiveRow ? 'bg-[#CEEAD6]/70 text-[#0D5524] font-semibold' : 'bg-[#F8FAFD] text-[#5F6368]'
-                    }`}
-                  >
-                    {r + 1}
-                  </div>
-
-                  {/* Cells in row */}
-                  {Array.from({ length: activeSheet.colCount }).map((_, c) => {
-                    const w = getColWidth(c);
-                    const key = cellKey(r, c);
-                    const cell = activeSheetCells[key];
-                    const raw = cell?.value ?? '';
-                    const style = cell?.style ?? {};
-                    const isPrimary = selected.row === r && selected.col === c;
-                    const isFillCorner = canEdit && !editing && r === selR2 && c === selC2;
-                    const inSelection = r >= selR1 && r <= selR2 && c >= selC1 && c <= selC2;
-
-                    const evaluated = raw !== '' ? formulaEngine.evaluateCell(activeSheet.name, r, c) : null;
-                    const displayText = evaluated !== null ? formatCellValue(evaluated, style.format) : '';
-                    const errFlag = isError(evaluated);
-                    const condStyle = raw !== '' ? getConditionalStyle(r, c, evaluated) : {};
-                    const addr = addressFromRowCol(r, c);
-
-                    const textAlign =
-                      style.align ??
-                      (typeof evaluated === 'number' && !errFlag ? 'right' : 'left');
-
-                    return (
-                      <div
-                        key={c}
-                        style={{
-                          width: w,
-                          backgroundColor: condStyle.bg ?? style.bg ?? (inSelection && !isPrimary ? '#E8F5EB' : isFrozen ? '#F8FAFD' : '#FFFFFF'),
-                          color: errFlag ? '#D93025' : (condStyle.color ?? style.color ?? '#1F1F1F'),
-                          fontWeight: style.bold ? 600 : 400,
-                          fontStyle: style.italic ? 'italic' : 'normal',
-                          textDecoration: style.strike ? 'line-through' : style.underline ? 'underline' : 'none',
-                          fontSize: style.fontSize ? `${style.fontSize}px` : undefined,
-                          textAlign,
-                        }}
-                        onMouseDown={(e) => {
-                          if (e.button !== 0) return;
-                          if (editing && !isPrimary) commitEdit();
-                          if (e.shiftKey) {
-                            setRangeEnd({ row: r, col: c });
-                          } else {
-                            setSelected({ row: r, col: c });
-                            setRangeEnd({ row: r, col: c });
-                            setIsSelecting(true);
-                          }
-                        }}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          if (!inSelection) {
-                            setSelected({ row: r, col: c });
-                            setRangeEnd({ row: r, col: c });
-                          }
-                          setCellCtxMenu({ open: true, x: e.clientX, y: e.clientY });
-                        }}
-                        onMouseEnter={() => {
-                          if (autoFillDrag) {
-                            setAutoFillDrag({ targetRow: r, targetCol: c });
-                          } else if (isSelecting) {
-                            setRangeEnd({ row: r, col: c });
-                          }
-                        }}
-                        onDoubleClick={() => startEditing()}
-                        data-cell={addr}
-                        className={`relative shrink-0 h-full ${viewSettings.showGridlines ? 'border-r border-b border-[#E1E3E1]' : 'border-r border-b border-transparent'} px-2 flex items-center text-[13px] tabular-nums cursor-cell ${
-                          isPrimary ? 'z-20 ring-2 ring-inset ring-[#137333]' : ''
-                        }`}
-                      >
-                        {isPrimary && editing ? (
-                          <input
-                            ref={editInputRef}
-                            aria-label={`Edit cell ${addr}`}
-                            value={draftValue}
-                            onFocus={(e) => {
-                              editingSourceRef.current = 'cell';
-                              syncCaret(e.currentTarget);
-                            }}
-                            onChange={(e) => {
-                              editingSourceRef.current = 'cell';
-                              setDraftValue(e.target.value);
-                              setFormulaCaret(e.target.selectionStart ?? e.target.value.length);
-                              setAcDismissed(false);
-                            }}
-                            onClick={(e) => syncCaret(e.currentTarget)}
-                            onKeyUp={(e) => {
-                              if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
-                                syncCaret(e.currentTarget);
-                              }
-                            }}
-                            onSelect={(e) => syncCaret(e.currentTarget)}
-                            onKeyDown={(e) => handleFormulaKeyDown(e, 'cell')}
-                            onBlur={() => commitEdit()}
-                            className="w-full h-full bg-white text-[#1F1F1F] font-mono text-[13px] outline-none"
-                          />
-                        ) : (
-                          <span
-                            className={`w-full ${style.wrap ? 'whitespace-normal leading-tight' : 'truncate'} ${textAlign === 'right' ? 'text-right' : textAlign === 'center' ? 'text-center' : 'text-left'}`}
-                          >
-                            {viewSettings.showFormulas && raw.startsWith('=') ? raw : displayText}
-                          </span>
-                        )}
-
-                        {/* Auto-Fill Handle */}
-                        {isFillCorner && (
-                          <div
-                            data-testid="sheets-autofill-handle"
-                            title={t('sheetsAutoFillHint')}
-                            onMouseDown={(e) => {
-                              e.stopPropagation();
-                              e.preventDefault();
-                              setAutoFillDrag({ targetRow: r, targetCol: c });
-                            }}
-                            className="absolute -right-[4px] -bottom-[4px] w-[8px] h-[8px] bg-[#137333] border border-white cursor-crosshair z-30 hover:scale-125 transition-transform"
-                          />
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              );
-            })}
-            <span className="sr-only" data-offset-debug={colLeftOffsets.length} />
-          </div>
-        </div>
+          onStartEditing={startEditing}
+          onDraftChange={(nextVal, nextCaret) => {
+            editingSourceRef.current = 'cell';
+            setEditingSource('cell');
+            pointedRefSpanRef.current = null;
+            pointingNavActiveRef.current = false;
+            setDraftValue(nextVal);
+            setFormulaCaret(nextCaret);
+            setAcDismissed(false);
+          }}
+          onCaretChange={(nextCaret) => setFormulaCaret(nextCaret)}
+          onEditorFocusSource={() => {
+            editingSourceRef.current = 'cell';
+            setEditingSource('cell');
+          }}
+          onEditorKeyDown={(e) => handleFormulaKeyDown(e, 'cell')}
+          onEditorBlur={(e) => {
+            // Keep editing alive if user focused the formula bar or clicked inside formula popups
+            const next = e.relatedTarget as Node | null;
+            if (next && formulaBarRef.current && formulaBarRef.current.contains(next)) return;
+            if (isPointingMode) return;
+            commitEdit();
+          }}
+          onSelectAc={applyAutocompleteFn}
+          onHoverAc={setAcActiveIndex}
+          onToggleHelperCollapse={() => setHelperCollapsed((v) => !v)}
+          onCloseHelper={() => setHelperDismissed(true)}
+          onGridKeyDown={handleGridKeyDown}
+          onContextMenuCell={(clientX, clientY, r, c) => {
+            const inSel = r >= selR1 && r <= selR2 && c >= selC1 && c <= selC2;
+            if (!inSel) {
+              setSelected({ row: r, col: c });
+              setRangeEnd({ row: r, col: c });
+            }
+            setCellCtxMenu({ open: true, x: clientX, y: clientY });
+          }}
+          onFormulaPointStart={(r, c) => {
+            applyPointedRange(r, c, r, c);
+          }}
+          onFormulaPointDrag={(r, c) => {
+            const span = pointedRefSpanRef.current;
+            if (span) applyPointedRange(span.anchorRow, span.anchorCol, r, c);
+            else applyPointedRange(r, c, r, c);
+          }}
+          onFormulaPointEnd={() => {
+            // Keep span active so Shift+Arrow can still adjust until user types
+          }}
+          onAutoFillCommit={commitAutoFill}
+          onAutoFillDoubleClick={() => {
+            const endRow = findAdjacentFillEndRow(activeSheetCells, selR1, selR2, selC1, selC2, activeSheet.rowCount);
+            if (endRow !== null && endRow > selR2) {
+              commitAutoFill(endRow, selC2);
+            } else {
+              showSnackbar({ message: 'No adjacent populated column to fill down.', tone: 'info' });
+            }
+          }}
+          onResizeCols={resizeColumnsUniform}
+          onResizeRows={resizeRowsUniform}
+          onFreezeChange={(fr, fc) => updateSheetMeta(activeSheet.id, { frozenRows: fr, frozenCols: fc })}
+          onToggleCheckbox={(r, c) => {
+            const cur = activeSheetCells[cellKey(r, c)];
+            setCellValue(r, c, toggleCheckboxValue(cur));
+          }}
+          onSelectDropdownValue={(r, c, val) => setCellValue(r, c, val)}
+          onBlockedProtectedEdit={(desc) =>
+            showSnackbar({ message: desc ? `Protected: ${desc}` : 'Cell is in a protected range.', tone: 'info' })
+          }
+        />
 
         {/* Material 3 Bottom Sheet Tabs Bar */}
         <footer className="no-print h-10 bg-[#EDF4EE]/60 border-t border-[#D7DBE0] px-2 flex items-center justify-between gap-3 shrink-0 relative">
@@ -2541,16 +2537,54 @@ function SheetsEditorInner({
 
           {viewSettings.showStatusBar && (
           <div className="hidden sm:flex items-center gap-3 text-[11px] font-mono tabular-nums text-[#444746] shrink-0">
-            {selectionStats && (
-              <span>
-                Sum: <strong className="text-[#1F1F1F]">{selectionStats.sum.toLocaleString(undefined, { maximumFractionDigits: 2 })}</strong>
-                {' · '}
-                Avg: <strong className="text-[#1F1F1F]">{selectionStats.avg.toLocaleString(undefined, { maximumFractionDigits: 2 })}</strong>
-                {' · '}
-                Count: <strong className="text-[#1F1F1F]">{selectionStats.count}</strong>
-              </span>
+            {asyncStats && (
+              <div ref={statusMenuRef} className="relative">
+                <button
+                  type="button"
+                  data-testid="sheets-status-switcher"
+                  onClick={() => setStatusMenuOpen((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white border border-[#D7DBE0] hover:bg-[#EDF4EE] text-[#1F1F1F] transition-colors cursor-pointer"
+                >
+                  <span className="text-[#5F6368] font-medium">
+                    {STATUS_METRICS.find((m) => m.key === statusMetric)?.label}:
+                  </span>
+                  <strong className="font-semibold">
+                    {asyncStats[statusMetric].toLocaleString(undefined, { maximumFractionDigits: statusMetric === 'count' ? 0 : 2 })}
+                  </strong>
+                  <ChevronDown className="w-3 h-3 text-[#5F6368]" />
+                </button>
+                {statusMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Selection statistics"
+                    data-testid="sheets-status-menu"
+                    className="absolute right-0 bottom-full mb-1.5 min-w-[165px] bg-white border border-[#DCE2EA] rounded-xl shadow-[0_8px_24px_rgba(15,23,42,0.14)] py-1 z-50"
+                  >
+                    {STATUS_METRICS.map((m) => (
+                      <button
+                        key={m.key}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={statusMetric === m.key}
+                        onClick={() => {
+                          setStatusMetric(m.key);
+                          setStatusMenuOpen(false);
+                        }}
+                        className={`w-full px-3 py-1.5 flex items-center justify-between gap-4 text-xs hover:bg-[#EDF4EE] ${
+                          statusMetric === m.key ? 'bg-[#E8F0FE] text-[#174EA6] font-semibold' : 'text-[#1F1F1F]'
+                        }`}
+                      >
+                        <span>{m.label}</span>
+                        <span className="tabular-nums font-mono">
+                          {asyncStats[m.key].toLocaleString(undefined, { maximumFractionDigits: m.key === 'count' ? 0 : 2 })}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
-            <span>{activeSheet.rowCount.toLocaleString()}</span>
+            <span className="text-[#5F6368]">{activeSheet.rowCount.toLocaleString()} rows</span>
           </div>
           )}
         </footer>
@@ -2715,6 +2749,61 @@ function SheetsEditorInner({
             <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
               <button type="button" onClick={() => setChartModalOpen(false)} className="px-4 py-2 text-sm text-[#444746] rounded-full hover:bg-slate-200/60">Cancel</button>
               <button type="submit" className="px-5 py-2 text-sm font-medium bg-[#137333] text-white rounded-full hover:bg-[#0F5C29]">Insert chart</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {noteModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+          onClick={() => setNoteModalOpen(false)}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setCellNote(selected.row, selected.col, noteDraft);
+              setNoteModalOpen(false);
+              gridContainerRef.current?.focus();
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden"
+          >
+            <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
+              <h2 className="font-display text-sm font-semibold text-slate-900">
+                Note for {addressFromRowCol(selected.row, selected.col)}
+              </h2>
+              <button type="button" onClick={() => setNoteModalOpen(false)} aria-label="Close note modal" className="p-1 text-slate-400 hover:text-slate-700">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4">
+              <textarea
+                autoFocus
+                rows={4}
+                value={noteDraft}
+                onChange={(e) => setNoteDraft(e.target.value)}
+                placeholder="Write a note attached to this cell..."
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg outline-none focus:border-[#137333] resize-none"
+              />
+            </div>
+            <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex justify-between">
+              <button
+                type="button"
+                onClick={() => {
+                  setCellNote(selected.row, selected.col, '');
+                  setNoteModalOpen(false);
+                }}
+                className="px-3 py-1.5 text-xs text-red-600 hover:bg-red-50 rounded-full"
+              >
+                Clear note
+              </button>
+              <div className="flex gap-2">
+                <button type="button" onClick={() => setNoteModalOpen(false)} className="px-3.5 py-1.5 text-xs text-[#444746] rounded-full hover:bg-slate-200/60">Cancel</button>
+                <button type="submit" className="px-4 py-1.5 text-xs font-medium bg-[#137333] text-white rounded-full hover:bg-[#0F5C29]">Save note</button>
+              </div>
             </div>
           </form>
         </div>

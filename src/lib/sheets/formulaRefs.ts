@@ -122,12 +122,77 @@ function applyCase(template: string, ref: { isUpper: boolean; isLower: boolean }
   return template;
 }
 
+type DateFormatKind = 'iso' | 'de' | 'us';
+
+interface ParsedDate {
+  date: Date; // UTC midnight
+  format: DateFormatKind;
+  pad: boolean;
+}
+
+function parseAutoFillDate(raw: string): ParsedDate | null {
+  const s = raw.trim();
+  // ISO: YYYY-MM-DD
+  let m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]) - 1;
+    const d = Number(m[3]);
+    const dt = new Date(Date.UTC(y, mo, d));
+    if (dt.getUTCFullYear() === y && dt.getUTCMonth() === mo && dt.getUTCDate() === d) {
+      return { date: dt, format: 'iso', pad: true };
+    }
+  }
+  // German: DD.MM.YYYY or D.M.YYYY
+  m = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec(s);
+  if (m) {
+    const d = Number(m[1]);
+    const mo = Number(m[2]) - 1;
+    const y = Number(m[3]);
+    const dt = new Date(Date.UTC(y, mo, d));
+    if (dt.getUTCFullYear() === y && dt.getUTCMonth() === mo && dt.getUTCDate() === d) {
+      return { date: dt, format: 'de', pad: m[1].length === 2 && m[2].length === 2 };
+    }
+  }
+  // US: M/D/YYYY or MM/DD/YYYY
+  m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s);
+  if (m) {
+    const mo = Number(m[1]) - 1;
+    const d = Number(m[2]);
+    const y = Number(m[3]);
+    const dt = new Date(Date.UTC(y, mo, d));
+    if (dt.getUTCFullYear() === y && dt.getUTCMonth() === mo && dt.getUTCDate() === d) {
+      return { date: dt, format: 'us', pad: m[1].length === 2 && m[2].length === 2 };
+    }
+  }
+  return null;
+}
+
+function formatAutoFillDate(dt: Date, format: DateFormatKind, pad: boolean): string {
+  const y = dt.getUTCFullYear();
+  const mo = dt.getUTCMonth() + 1;
+  const d = dt.getUTCDate();
+  const p = (n: number) => (pad ? String(n).padStart(2, '0') : String(n));
+  if (format === 'iso') return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  if (format === 'de') return `${p(d)}.${p(mo)}.${y}`;
+  return `${p(mo)}/${p(d)}/${y}`;
+}
+
+function addMonthsUTC(base: Date, months: number): Date {
+  const targetDay = base.getUTCDate();
+  const dt = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth() + months, 1));
+  const maxDay = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 0)).getUTCDate();
+  dt.setUTCDate(Math.min(targetDay, maxDay));
+  return dt;
+}
+
 /**
  * Generates an auto-filled sequence of cell raw strings given a source series
  * (1 or more cells along the fill direction) and the target step offset.
  * - Formulas shift relative references while preserving `$` anchors.
  * - Multi-cell numeric progressions extrapolate linear step (e.g. 10, 20 -> 30, 40).
- * - Single numbers repeat unless `stepSeries` is requested (or increment labels like "Q1" -> "Q2").
+ * - Dates (ISO YYYY-MM-DD, DE DD.MM.YYYY, US M/D/YYYY) extrapolate day/week/month steps.
+ * - Single labels like "Q1" -> "Q2" increment cleanly.
  * - Months and weekdays cycle in English or German.
  */
 export function generateAutoFillValues(
@@ -160,6 +225,55 @@ export function generateAutoFillValues(
         out.push(String(Math.round(next * 1e10) / 1e10));
       }
       return out;
+    }
+  }
+
+  // Date series extrapolation (single date -> +1 day; multi-cell -> detected day or month step)
+  const parsedDates = sourceValues.map((v) => (v.startsWith('=') ? null : parseAutoFillDate(v)));
+  if (parsedDates.every((d): d is ParsedDate => d !== null)) {
+    const fmt = parsedDates[0].format;
+    const pad = parsedDates[0].pad;
+    if (parsedDates.every((d) => d.format === fmt)) {
+      if (len === 1) {
+        const base = parsedDates[0].date.getTime();
+        for (let k = 1; k <= targetCount; k++) {
+          out.push(formatAutoFillDate(new Date(base + sign * k * 86_400_000), fmt, pad));
+        }
+        return out;
+      }
+      // Check monthly step (same day-of-month across source dates)
+      const monthDiff =
+        (parsedDates[1].date.getUTCFullYear() - parsedDates[0].date.getUTCFullYear()) * 12 +
+        (parsedDates[1].date.getUTCMonth() - parsedDates[0].date.getUTCMonth());
+      const sameDay = parsedDates.every((d) => d.date.getUTCDate() === parsedDates[0].date.getUTCDate());
+      const consistentMonth =
+        monthDiff !== 0 &&
+        sameDay &&
+        parsedDates.every((d, i) => {
+          if (i === 0) return true;
+          const prev = parsedDates[i - 1].date;
+          return (d.date.getUTCFullYear() - prev.getUTCFullYear()) * 12 + (d.date.getUTCMonth() - prev.getUTCMonth()) === monthDiff;
+        });
+      if (consistentMonth) {
+        const anchor = sign > 0 ? parsedDates[len - 1].date : parsedDates[0].date;
+        for (let k = 1; k <= targetCount; k++) {
+          out.push(formatAutoFillDate(addMonthsUTC(anchor, sign * monthDiff * k), fmt, pad));
+        }
+        return out;
+      }
+      // Fixed day step
+      const dayStep = Math.round((parsedDates[1].date.getTime() - parsedDates[0].date.getTime()) / 86_400_000);
+      const consistentDay = parsedDates.every((d, i) => {
+        if (i === 0) return true;
+        return Math.round((d.date.getTime() - parsedDates[i - 1].date.getTime()) / 86_400_000) === dayStep;
+      });
+      if (consistentDay) {
+        const anchor = (sign > 0 ? parsedDates[len - 1].date : parsedDates[0].date).getTime();
+        for (let k = 1; k <= targetCount; k++) {
+          out.push(formatAutoFillDate(new Date(anchor + sign * dayStep * k * 86_400_000), fmt, pad));
+        }
+        return out;
+      }
     }
   }
 

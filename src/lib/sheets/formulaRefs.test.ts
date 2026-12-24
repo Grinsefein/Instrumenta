@@ -43,3 +43,11 @@ test('generateAutoFillValues shifts relative formula references while preserving
   const filled = generateAutoFillValues(['=B2*$D$1'], 3, 'down', 'row');
   assert.deepEqual(filled, ['=B3*$D$1', '=B4*$D$1', '=B5*$D$1']);
 });
+
+test('generateAutoFillValues extrapolates ISO, German, and US date patterns', () => {
+  assert.deepEqual(generateAutoFillValues(['2026-01-10'], 2, 'down', 'row'), ['2026-01-11', '2026-01-12']);
+  assert.deepEqual(generateAutoFillValues(['2026-01-01', '2026-01-08'], 2, 'down', 'row'), ['2026-01-15', '2026-01-22']);
+  assert.deepEqual(generateAutoFillValues(['2026-01-15', '2026-02-15'], 2, 'down', 'row'), ['2026-03-15', '2026-04-15']);
+  assert.deepEqual(generateAutoFillValues(['15.01.2026'], 2, 'down', 'row'), ['16.01.2026', '17.01.2026']);
+  assert.deepEqual(generateAutoFillValues(['1/5/2026', '1/7/2026'], 2, 'down', 'row'), ['1/9/2026', '1/11/2026']);
+});

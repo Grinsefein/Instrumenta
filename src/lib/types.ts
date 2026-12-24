@@ -212,7 +212,24 @@ export interface AwarenessUser {
 
 // --- Sheets Model ---
 export type CellAlign = 'left' | 'center' | 'right';
+export type CellWrapMode = 'overflow' | 'wrap' | 'clip';
+export type CellRotation = 0 | 45 | -45 | 90 | -90 | 'vertical';
 export type NumberFormatKind = 'general' | 'number' | 'currency' | 'percent' | 'integer' | 'date';
+
+export interface CellBorderSpec {
+  color?: string;
+  width?: number;
+  style?: 'solid' | 'dashed' | 'dotted';
+}
+
+export type CellBorderSide = boolean | CellBorderSpec;
+
+export interface CellBorders {
+  top?: CellBorderSide;
+  right?: CellBorderSide;
+  bottom?: CellBorderSide;
+  left?: CellBorderSide;
+}
 
 export interface CellStyle {
   bold?: boolean;
@@ -225,13 +242,33 @@ export interface CellStyle {
   format?: NumberFormatKind;
   fontSize?: number;
   border?: boolean;
+  borders?: CellBorders;
   wrap?: boolean;
+  wrapMode?: CellWrapMode;
+  rotation?: CellRotation;
+  checkbox?: boolean;
   validation?: string[]; // dropdown options
+  chipColors?: Record<string, { bg: string; fg: string }>;
 }
 
 export interface CellData {
   value: string; // raw literal or formula string starting with "="
   style?: CellStyle;
+  note?: string;
+}
+
+export interface SheetMergeRange {
+  r1: number;
+  c1: number;
+  r2: number;
+  c2: number;
+}
+
+export interface ProtectedRange {
+  id: string;
+  range: string; // e.g. "A1:C5"
+  description?: string;
+  allowedEmails?: string[];
 }
 
 export interface ConditionalRule {
@@ -265,6 +302,8 @@ export interface SheetMeta {
   frozenCols: number;
   colWidths: Record<number, number>;
   rowHeights: Record<number, number>;
+  mergedCells?: SheetMergeRange[];
+  protectedRanges?: ProtectedRange[];
   filterEnabled?: boolean;
   conditionalRules?: ConditionalRule[];
   hidden?: boolean;
