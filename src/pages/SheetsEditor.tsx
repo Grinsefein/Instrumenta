@@ -35,11 +35,10 @@ import {
   Edit3,
 } from 'lucide-react';
 import { useDocSession } from '../hooks/useDocSession';
-import { EditorShell, type MenuDefinition } from '../components/EditorShell';
+import { EditorShell, type EditorCoreActions } from '../components/EditorShell';
 import { CommentsPanel } from '../components/CommentsPanel';
 import { VersionHistoryPanel } from '../components/VersionHistoryPanel';
 import { ShareDialog } from '../components/ShareDialog';
-import { DetailsActivityModal } from '../components/DetailsActivityModal';
 import { ChartView } from '../components/ChartView';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
@@ -55,7 +54,7 @@ import {
   type SheetsNamedRange,
   type SheetsViewSettings,
 } from '../components/sheets/SheetsMenuDialogs';
-import { buildSheetsMenus } from '../lib/sheets/buildSheetsMenus';
+import { buildSheetsActions, SHEETS_SUBMENUS } from '../lib/sheets/sheetsActions';
 import {
   FormulaEngine,
   addressFromRowCol,
@@ -1687,22 +1686,6 @@ function SheetsEditorInner({
     }
   }, [user.name, user.email, onNavigate, showSnackbar]);
 
-  const handleMakeSheetCopy = useCallback(async () => {
-    try {
-      const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}/duplicate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ actorName: user.name, actorEmail: user.email }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { doc: DocMeta };
-        onNavigate(`/sheets/${data.doc.id}`);
-      }
-    } catch {
-      showSnackbar({ message: 'Could not duplicate spreadsheet.', tone: 'error' });
-    }
-  }, [meta.id, user.name, user.email, onNavigate, showSnackbar]);
-
   const handleConfirmSheetDelete = useCallback(async () => {
     try {
       const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}`, {
@@ -1746,13 +1729,7 @@ function SheetsEditorInner({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
-      if (e.altKey && e.key === '/') {
-        e.preventDefault();
-        setActiveDialog('menuSearch');
-      } else if (mod && e.key === '/') {
-        e.preventDefault();
-        setActiveDialog('shortcuts');
-      } else if (mod && !e.shiftKey && !e.altKey && (e.key === 'h' || e.key === 'H')) {
+      if (mod && !e.shiftKey && !e.altKey && (e.key === 'h' || e.key === 'H')) {
         e.preventDefault();
         setActiveDialog('findReplace');
       } else if (mod && e.key === '\\') {
@@ -1771,9 +1748,25 @@ function SheetsEditorInner({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canEdit, selR1, selR2, selC1, selC2, activeSheet.id]);
 
-  const menus = useMemo<MenuDefinition[]>(
+  const coreActions = useMemo<EditorCoreActions>(
+    () => ({
+      onNewFile: () => void handleCreateNewSheetFile(),
+      onOpenImport: () => fileInputRef.current?.click(),
+      onUndo: () => undoManagerRef.current?.undo(),
+      onRedo: () => undoManagerRef.current?.redo(),
+      onCut: cutSelection,
+      onCopy: copySelectionWithStyle,
+      onPaste: pasteSelection,
+      onPastePlain: pasteValuesOnly,
+      onFindReplace: () => setActiveDialog('findReplace'),
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [handleCreateNewSheetFile, selR1, selR2, selC1, selC2, activeSheet.id, canEdit]
+  );
+
+  const actions = useMemo(
     () =>
-      buildSheetsMenus({
+      buildSheetsActions({
         meta,
         sheets,
         activeSheet,
@@ -1781,29 +1774,15 @@ function SheetsEditorInner({
         selectedRow: selected.row,
         selectedCol: selected.col,
         settings: viewSettings,
-        canEdit,
         userName: user.name,
         t,
         onNavigate,
         onUpdateSettings: updateViewSettings,
         onUpdateSheetMeta: updateSheetMeta,
         onOpenDialog: setActiveDialog,
-        onCreateNewSheetFile: () => void handleCreateNewSheetFile(),
-        onMakeCopy: () => void handleMakeSheetCopy(),
-        onOpenImport: () => fileInputRef.current?.click(),
-        onOpenShare: () => setShareOpen(true),
-        onOpenMove: () => setMoveOpen(true),
-        onOpenHistory: () => toggleRightPanel('history'),
         onOpenComments: () => toggleRightPanel('comments'),
         onOpenCharts: () => toggleRightPanel('charts'),
         onOpenChartModal: () => setChartModalOpen(true),
-        onJumpRename: () => document.querySelector<HTMLButtonElement>('[data-testid="editor-title-btn"]')?.click(),
-        onUndo: () => undoManagerRef.current?.undo(),
-        onRedo: () => undoManagerRef.current?.redo(),
-        onCut: cutSelection,
-        onCopy: copySelectionWithStyle,
-        onPaste: pasteSelection,
-        onPasteValues: pasteValuesOnly,
         onPasteFormat: pasteFormatOnly,
         onPasteTranspose: pasteTranspose,
         onClearValues: clearSelection,
@@ -1830,11 +1809,6 @@ function SheetsEditorInner({
         onTrimWhitespace: trimWhitespaceInSheet,
         onToggleAlternatingColors: toggleAlternatingColors,
         onRunMacro: handleRunMacro,
-        onToggleFullscreen: () => {
-          if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
-          else document.exitFullscreen?.().catch(() => {});
-        },
-        onNotify: (msg) => showSnackbar({ message: msg, tone: 'info' }),
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [t, meta, sheets, activeSheet, rawBySheetName, canEdit, selected.row, selected.col, viewSettings, user.name]
@@ -1975,23 +1949,27 @@ function SheetsEditorInner({
       syncStatus={syncStatus}
       awarenessUsers={awarenessUsers}
       openCommentsCount={openCommentsCount}
-      menus={menus}
+      actions={actions}
+      submenus={SHEETS_SUBMENUS}
+      coreActions={coreActions}
       toolbar={toolbar}
       currentUser={user}
       companionTool={companionTool}
       onCompanionChange={handleCompanionChange}
       onBack={() => onNavigate('/sheets')}
+      onNavigateDoc={onNavigate}
       onRename={onRename}
       onToggleStar={onToggleStar}
       onOpenComments={() => toggleRightPanel('comments')}
       onOpenHistory={() => toggleRightPanel('history')}
       onOpenShare={() => setShareOpen(true)}
+      onSaveNamedVersion={onSaveNamedVersion}
+      onTrashConfirmed={handleConfirmSheetDelete}
       onToggleOffline={onToggleOffline}
       onUpdateMeta={onUpdateMeta}
       moveOpen={moveOpen}
       onOpenMove={() => setMoveOpen(true)}
       onCloseMove={() => setMoveOpen(false)}
-      onOpenDetails={() => setActiveDialog('details')}
       onRestoreEditorFocus={() => gridContainerRef.current?.focus()}
     >
       <input ref={fileInputRef} type="file" accept=".csv,.xlsx" onChange={handleImportFile} className="hidden" />
@@ -2667,22 +2645,12 @@ function SheetsEditorInner({
         </div>
       )}
 
-      <DetailsActivityModal
-        open={activeDialog === 'details'}
-        meta={meta}
-        onClose={() => setActiveDialog(null)}
-      />
-
       <SheetsMenuDialogs
-        active={activeDialog === 'details' ? null : activeDialog}
+        active={activeDialog}
         onClose={() => setActiveDialog(null)}
-        meta={meta}
-        role={role}
-        syncStatus={syncStatus}
+        onRestoreFocus={() => gridContainerRef.current?.focus()}
         activeSheetName={activeSheet.name}
         selectionAddr={selectionAddr}
-        sheetCount={sheets.length}
-        chartCount={charts.length}
         settings={viewSettings}
         onUpdateSettings={updateViewSettings}
         conditionalRules={activeSheet.conditionalRules ?? []}
@@ -2698,8 +2666,6 @@ function SheetsEditorInner({
         }}
         onSplitText={splitSelectedColumn}
         onFindReplace={handleFindReplace}
-        onConfirmDelete={handleConfirmSheetDelete}
-        menus={menus}
         canEdit={canEdit}
         spellIssues={spellIssues}
         onApplySpellFix={handleApplySpellFix}

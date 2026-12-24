@@ -244,3 +244,38 @@ test('Enterprise sharing: structured linkAccess, pending invites auto-claim, own
     assert.ok(actRes.json.activity.some((a: any) => a.action === 'ownership_transferred'));
   });
 });
+
+test('Duplicate document honors custom title and optional copyComments flag', async () => {
+  await withServer(async ({ baseUrl }) => {
+    const owner = await registerUser(baseUrl, 'copy@share.test', 'Copy Owner');
+    const doc = (await api(baseUrl, 'POST', '/api/docs', owner, { kind: 'doc', title: 'Original Spec' })).json.doc;
+
+    const commentRes = await api(baseUrl, 'POST', `/api/docs/${doc.id}/comments`, owner, {
+      body: 'Keep this review note',
+      anchorText: 'Original',
+      authorName: 'Copy Owner',
+      authorEmail: 'copy@share.test',
+    });
+    assert.equal(commentRes.status, 201);
+
+    const copyWithout = await api(baseUrl, 'POST', `/api/docs/${doc.id}/duplicate`, owner, {
+      title: 'Clean Copy',
+      copyComments: false,
+    });
+    assert.equal(copyWithout.status, 201);
+    assert.equal(copyWithout.json.doc.title, 'Clean Copy');
+    const commentsWithout = await api(baseUrl, 'GET', `/api/docs/${copyWithout.json.doc.id}/comments`, owner);
+    assert.equal(commentsWithout.json.threads.length, 0);
+
+    const copyWith = await api(baseUrl, 'POST', `/api/docs/${doc.id}/duplicate`, owner, {
+      title: 'Annotated Copy',
+      copyComments: true,
+    });
+    assert.equal(copyWith.status, 201);
+    assert.equal(copyWith.json.doc.title, 'Annotated Copy');
+    const commentsWith = await api(baseUrl, 'GET', `/api/docs/${copyWith.json.doc.id}/comments`, owner);
+    assert.equal(commentsWith.json.threads.length, 1);
+    assert.equal(commentsWith.json.threads[0].comments[0].body, 'Keep this review note');
+  });
+});
+

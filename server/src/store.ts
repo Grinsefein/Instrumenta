@@ -1001,21 +1001,33 @@ export class WorkspaceStore {
     return true;
   }
 
-  duplicateDoc(id: string, actorName: string, actorEmail: string): DocMeta | null {
+  duplicateDoc(
+    id: string,
+    actorName: string,
+    actorEmail: string,
+    options?: { title?: string; copyComments?: boolean },
+  ): DocMeta | null {
     const sourceMeta = this.getDocMeta(id);
     if (!sourceMeta) return null;
     const sourceDoc = this.getYDoc(id);
     const newId = `${sourceMeta.kind}-${crypto.randomBytes(5).toString('hex')}`;
     const now = Date.now();
+    const customTitle = options?.title?.trim();
     const copyMeta: DocMeta = {
       ...sourceMeta,
       id: newId,
-      title: `Copy of ${sourceMeta.title}`,
+      title: customTitle || `Copy of ${sourceMeta.title}`,
       ownerName: actorName,
       ownerEmail: actorEmail,
       starred: false,
+      starredBy: [],
       trashed: false,
+      trashedAt: null,
       sharedWith: [],
+      linkAccess: 'restricted',
+      linkRole: 'viewer',
+      linkExpiresAt: null,
+      linkAccessConfig: { scope: 'restricted', role: 'viewer' },
       createdAt: now,
       updatedAt: now,
       latestSnapshotId: null,
@@ -1039,6 +1051,22 @@ export class WorkspaceStore {
     }
     this.db.doc_meta[newId] = copyMeta;
     this.liveDocs.set(newId, copyDoc);
+    if (options?.copyComments) {
+      const srcComments = Object.values(this.db.comment_thread).filter((c) => c.docId === id);
+      for (const thread of srcComments) {
+        const newThreadId = `cmt-${crypto.randomBytes(6).toString('hex')}`;
+        this.db.comment_thread[newThreadId] = {
+          ...structuredClone(thread),
+          id: newThreadId,
+          docId: newId,
+          comments: (thread.comments ?? []).map((r) => ({
+            ...structuredClone(r),
+            id: `c_${crypto.randomBytes(5).toString('hex')}`,
+            threadId: newThreadId,
+          })),
+        };
+      }
+    }
     this.saveSnapshot(newId, 'Duplicated version', actorName);
     this.schedulePersist();
     return copyMeta;

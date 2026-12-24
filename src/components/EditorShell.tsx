@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, type ReactNode } from 'react';
+import { useState, useEffect, useMemo, useCallback, type ReactNode } from 'react';
 import {
   ChevronLeft,
   Star,
@@ -12,8 +12,6 @@ import {
   Lock,
   Folder,
   Search,
-  ChevronRight,
-  Check,
   Loader2,
   Trash2,
   RotateCcw,
@@ -26,24 +24,24 @@ import { CompanionRail, type CompanionTool } from './CompanionRail';
 import { OfflineCacheSheet } from './expressive/OfflineCacheSheet';
 import { MoveToFolderModal } from './MoveToFolderModal';
 import { DetailsActivityModal } from './DetailsActivityModal';
-import { CommandPalette, type CommandEntry } from './CommandPalette';
+import { CommandPalette } from './CommandPalette';
+import { MenuBar } from './MenuBar';
+import {
+  EditorSharedDialogs,
+  copyTextSafely,
+  getCanonicalDocUrl,
+} from './shared/EditorSharedDialogs';
+import {
+  ActionRegistry,
+  formatShortcut,
+  isExportBlocked,
+  registerSharedActions,
+  type ActionContext,
+  type ActionDefinition,
+  type SharedDialogKind,
+} from '../lib/actions/actionRegistry';
 import { apiFetch } from '../lib/auth';
-
-export interface MenuItem {
-  label: string;
-  shortcut?: string;
-  onClick?: () => void;
-  disabled?: boolean;
-  dividerBefore?: boolean;
-  checked?: boolean;
-  sublabel?: string;
-  children?: MenuItem[];
-}
-
-export interface MenuDefinition {
-  label: string;
-  items: MenuItem[];
-}
+import { useSnackbar } from './expressive/SnackbarProvider';
 
 export function getAppAccent(kind: DocKind): {
   primary: string;
@@ -79,24 +77,45 @@ export function getAppAccent(kind: DocKind): {
   };
 }
 
+export interface EditorCoreActions {
+  onNewFile?: () => void;
+  onOpenImport?: () => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  onCut?: () => void;
+  onCopy?: () => void;
+  onPaste?: () => void;
+  onPastePlain?: () => void;
+  onFindReplace?: () => void;
+  hasSelection?: boolean;
+}
+
 interface EditorShellProps {
   meta: DocMeta;
   role: DocRole;
   syncStatus: SyncStatus;
   awarenessUsers: AwarenessUser[];
   openCommentsCount: number;
-  menus: MenuDefinition[];
+  /** App-specific actions merged into EditorShell's single ActionRegistry. */
+  actions?: ActionDefinition[];
+  /** Optional submenu labels/ordering for app-specific menu paths. */
+  submenus?: Record<string, { label: string; order: number; dividerBefore?: boolean }>;
+  /** Editor hooks wired into the shared File/Edit actions registered once in EditorShell. */
+  coreActions?: EditorCoreActions;
   toolbar?: ReactNode;
   rightActions?: ReactNode;
   currentUser?: UserProfile;
   companionTool?: CompanionTool | null;
   onCompanionChange?: (tool: CompanionTool | null) => void;
   onBack: () => void;
+  onNavigateDoc?: (path: string) => void;
   onRename: (title: string) => void;
   onToggleStar: () => void;
   onOpenComments: () => void;
   onOpenHistory: () => void;
   onOpenShare: () => void;
+  onSaveNamedVersion?: (name: string) => Promise<void>;
+  onTrashConfirmed?: () => Promise<void>;
   onToggleOffline: () => void;
   onUpdateMeta?: (updated: DocMeta) => void;
   moveOpen?: boolean;
@@ -115,18 +134,23 @@ export function EditorShell({
   syncStatus,
   awarenessUsers,
   openCommentsCount,
-  menus,
+  actions = [],
+  submenus,
+  coreActions,
   toolbar,
   rightActions,
   currentUser,
   companionTool,
   onCompanionChange,
   onBack,
+  onNavigateDoc,
   onRename,
   onToggleStar,
   onOpenComments,
   onOpenHistory,
   onOpenShare,
+  onSaveNamedVersion,
+  onTrashConfirmed,
   onToggleOffline,
   onUpdateMeta,
   moveOpen,
@@ -138,46 +162,73 @@ export function EditorShell({
   onRestoreEditorFocus,
   children,
 }: EditorShellProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const { showSnackbar } = useSnackbar();
   const accent = getAppAccent(meta.kind);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(meta.title);
-  const [openMenuIdx, setOpenMenuIdx] = useState<number | null>(null);
-  const [openSubPath, setOpenSubPath] = useState<string | null>(null);
   const [localCompanion, setLocalCompanion] = useState<CompanionTool | null>(null);
   const [offlineSheetOpen, setOfflineSheetOpen] = useState(false);
   const [localMoveOpen, setLocalMoveOpen] = useState(false);
   const [localDetailsOpen, setLocalDetailsOpen] = useState(false);
+  const [sharedDialog, setSharedDialog] = useState<SharedDialogKind>(null);
   const [restoringDoc, setRestoringDoc] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [activeMenuItemIdx, setActiveMenuItemIdx] = useState<number>(-1);
-  const [activeSubItemIdx, setActiveSubItemIdx] = useState<number>(-1);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const subHoverTimerRef = useRef<number | null>(null);
 
   const isMoveOpen = moveOpen !== undefined ? moveOpen : localMoveOpen;
-  const openMoveDialog = () => {
+  const openMoveDialog = useCallback(() => {
     if (onOpenMove) onOpenMove();
     else setLocalMoveOpen(true);
-  };
-  const closeMoveDialog = () => {
+  }, [onOpenMove]);
+  const closeMoveDialog = useCallback(() => {
     if (onCloseMove) onCloseMove();
     else setLocalMoveOpen(false);
-  };
+  }, [onCloseMove]);
   const isDetailsOpen = detailsOpen !== undefined ? detailsOpen : localDetailsOpen;
-  const openDetailsDialog = () => {
+  const openDetailsDialog = useCallback(() => {
     if (onOpenDetails) onOpenDetails();
     else setLocalDetailsOpen(true);
-  };
-  const closeDetailsDialog = () => {
+  }, [onOpenDetails]);
+  const closeDetailsDialog = useCallback(() => {
     if (onCloseDetails) onCloseDetails();
     else setLocalDetailsOpen(false);
+  }, [onCloseDetails]);
+
+  const activeCompanion = companionTool !== undefined ? companionTool : localCompanion;
+  const setCompanion = (next: CompanionTool | null) => {
+    if (onCompanionChange) onCompanionChange(next);
+    else setLocalCompanion(next);
   };
+
+  useEffect(() => {
+    setTitleDraft(meta.title);
+  }, [meta.title]);
+
+  const canEdit = (role === 'owner' || role === 'editor') && !meta.trashed;
+  const blockExport = isExportBlocked(meta, role);
+
+  const toggleFullscreen = useCallback(() => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }, []);
+
+  const copyShareLink = useCallback(() => {
+    const url = getCanonicalDocUrl(meta.kind, meta.id);
+    void copyTextSafely(url).then((ok) => {
+      showSnackbar({
+        message: ok ? 'Share link copied to clipboard' : url,
+        tone: ok ? 'success' : 'info',
+      });
+    });
+  }, [meta.kind, meta.id, showSnackbar]);
 
   const handleRestoreFromTrash = async () => {
     setRestoringDoc(true);
     try {
-      const res = await apiFetch(`/api/docs/${meta.id}`, {
+      const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ trashed: false }),
@@ -191,181 +242,96 @@ export function EditorShell({
     }
   };
 
-  const activeCompanion = companionTool !== undefined ? companionTool : localCompanion;
-  const setCompanion = (next: CompanionTool | null) => {
-    if (onCompanionChange) onCompanionChange(next);
-    else setLocalCompanion(next);
-  };
-
-  const clearSubHoverTimer = () => {
-    if (subHoverTimerRef.current !== null) {
-      window.clearTimeout(subHoverTimerRef.current);
-      subHoverTimerRef.current = null;
-    }
-  };
-
-  const closeMenus = () => {
-    clearSubHoverTimer();
-    setOpenMenuIdx(null);
-    setOpenSubPath(null);
-    setActiveMenuItemIdx(-1);
-    setActiveSubItemIdx(-1);
-  };
-
+  // Universal Ctrl+K / Cmd+K / Alt+/ command palette + Ctrl+/ shortcuts dialog
   useEffect(() => {
-    setTitleDraft(meta.title);
-  }, [meta.title]);
-
-  useEffect(() => {
-    return () => clearSubHoverTimer();
-  }, []);
-
-  useEffect(() => {
-    const onOutside = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        closeMenus();
-      }
-    };
     const onGlobalKey = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
-      // Universal Command Palette (Ctrl+K / Alt+/)
       if ((e.altKey && e.key === '/') || (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k')) {
         e.preventDefault();
         e.stopPropagation();
-        closeMenus();
         setPaletteOpen((v) => !v);
         return;
       }
-      if (e.key === 'Escape' && openMenuIdx !== null) {
+      if (mod && !e.shiftKey && !e.altKey && e.key === '/') {
         e.preventDefault();
-        closeMenus();
+        e.stopPropagation();
+        setSharedDialog('shortcuts');
       }
     };
-    window.addEventListener('mousedown', onOutside);
     window.addEventListener('keydown', onGlobalKey, true);
-    return () => {
-      window.removeEventListener('mousedown', onOutside);
-      window.removeEventListener('keydown', onGlobalKey, true);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openMenuIdx]);
+    return () => window.removeEventListener('keydown', onGlobalKey, true);
+  }, []);
 
-  const handleMenuBarKeyDown = (e: React.KeyboardEvent, idx: number) => {
-    const menu = menus[idx];
-    if (!menu) return;
-    const isOpen = openMenuIdx === idx;
-
-    if (!isOpen) {
-      if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        setOpenMenuIdx(idx);
-        setOpenSubPath(null);
-        setActiveMenuItemIdx(0);
-        setActiveSubItemIdx(-1);
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        const nextIdx = (idx + 1) % menus.length;
-        const btn = menuRef.current?.querySelectorAll<HTMLButtonElement>('[data-menubar-btn="true"]')[nextIdx];
-        btn?.focus();
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        const prevIdx = (idx - 1 + menus.length) % menus.length;
-        const btn = menuRef.current?.querySelectorAll<HTMLButtonElement>('[data-menubar-btn="true"]')[prevIdx];
-        btn?.focus();
-      }
-      return;
-    }
-
-    const items = menu.items;
-    const openSubItem = openSubPath?.startsWith(`${idx}:`)
-      ? items[Number(openSubPath.split(':')[1])]
-      : undefined;
-    const subChildren = openSubItem?.children ?? [];
-
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      if (openSubPath) {
-        setOpenSubPath(null);
-        setActiveSubItemIdx(-1);
-      } else {
-        closeMenus();
-      }
-    } else if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      if (openSubPath && subChildren.length > 0) {
-        setActiveSubItemIdx((prev) => (prev + 1) % subChildren.length);
-      } else {
-        setActiveMenuItemIdx((prev) => (prev + 1) % items.length);
-      }
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (openSubPath && subChildren.length > 0) {
-        setActiveSubItemIdx((prev) => (prev - 1 + subChildren.length) % subChildren.length);
-      } else {
-        setActiveMenuItemIdx((prev) => (prev - 1 + items.length) % items.length);
-      }
-    } else if (e.key === 'ArrowRight') {
-      e.preventDefault();
-      const active = items[activeMenuItemIdx];
-      if (!openSubPath && active?.children && active.children.length > 0) {
-        setOpenSubPath(`${idx}:${activeMenuItemIdx}`);
-        setActiveSubItemIdx(0);
-      } else {
-        const nextIdx = (idx + 1) % menus.length;
-        setOpenMenuIdx(nextIdx);
-        setOpenSubPath(null);
-        setActiveMenuItemIdx(0);
-        setActiveSubItemIdx(-1);
-        const btn = menuRef.current?.querySelectorAll<HTMLButtonElement>('[data-menubar-btn="true"]')[nextIdx];
-        btn?.focus();
-      }
-    } else if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      if (openSubPath) {
-        setOpenSubPath(null);
-        setActiveSubItemIdx(-1);
-      } else {
-        const prevIdx = (idx - 1 + menus.length) % menus.length;
-        setOpenMenuIdx(prevIdx);
-        setOpenSubPath(null);
-        setActiveMenuItemIdx(0);
-        setActiveSubItemIdx(-1);
-        const btn = menuRef.current?.querySelectorAll<HTMLButtonElement>('[data-menubar-btn="true"]')[prevIdx];
-        btn?.focus();
-      }
-    } else if (e.key === 'Enter' || e.key === ' ') {
-      if (openSubPath && activeSubItemIdx >= 0) {
-        const sub = subChildren[activeSubItemIdx];
-        if (sub && !sub.disabled) {
-          e.preventDefault();
-          closeMenus();
-          sub.onClick?.();
-        }
-      } else if (activeMenuItemIdx >= 0) {
-        const item = items[activeMenuItemIdx];
-        if (item && !item.disabled) {
-          e.preventDefault();
-          if (item.children && item.children.length > 0) {
-            setOpenSubPath(`${idx}:${activeMenuItemIdx}`);
-            setActiveSubItemIdx(0);
-          } else {
-            closeMenus();
-            item.onClick?.();
-          }
-        }
+  // Build single unified ActionRegistry merging shared + editor-specific actions
+  const registry = useMemo(() => {
+    const reg = new ActionRegistry();
+    registerSharedActions(reg);
+    if (submenus) {
+      for (const [key, metaDef] of Object.entries(submenus)) {
+        reg.defineSubmenu(key, metaDef);
       }
     }
-  };
+    if (actions.length > 0) {
+      reg.registerMany(actions);
+    }
+    return reg;
+  }, [actions, submenus]);
 
-  const sharedPaletteActions: CommandEntry[] = [
-    { id: 'shared:share', group: 'Workspace', label: t('share'), run: onOpenShare },
-    { id: 'shared:move', group: 'Workspace', label: t('moveFolder'), run: openMoveDialog },
-    { id: 'shared:details', group: 'Workspace', label: t('detailsTitle'), run: openDetailsDialog },
-    { id: 'shared:comments', group: 'Workspace', label: t('comments'), shortcut: 'Ctrl+Alt+M', run: onOpenComments },
-    { id: 'shared:history', group: 'Workspace', label: t('versionHistory'), shortcut: 'Ctrl+Alt+Shift+H', run: onOpenHistory },
-    { id: 'shared:offline', group: 'Workspace', label: 'Offline & sync status', run: () => setOfflineSheetOpen(true) },
-    { id: 'shared:home', group: 'Workspace', label: t('backHome'), run: onBack },
-  ];
+  const actionContext = useMemo<ActionContext>(
+    () => ({
+      kind: meta.kind,
+      meta,
+      role,
+      canEdit,
+      blockExport,
+      syncStatus,
+      locale,
+      t,
+      openShare: onOpenShare,
+      openMove: openMoveDialog,
+      openDetails: openDetailsDialog,
+      openComments: onOpenComments,
+      openHistory: onOpenHistory,
+      openCommandPalette: () => setPaletteOpen(true),
+      openSharedDialog: (dlg) => setSharedDialog(dlg),
+      toggleOffline: onToggleOffline,
+      toggleFullscreen,
+      copyShareLink,
+      printDocument: () => window.print(),
+      onNewFile: coreActions?.onNewFile,
+      onOpenImport: coreActions?.onOpenImport,
+      onRename: canEdit ? () => setEditingTitle(true) : undefined,
+      onUndo: coreActions?.onUndo,
+      onRedo: coreActions?.onRedo,
+      onCut: coreActions?.onCut,
+      onCopy: coreActions?.onCopy,
+      onPaste: coreActions?.onPaste,
+      onPastePlain: coreActions?.onPastePlain,
+      onFindReplace: coreActions?.onFindReplace,
+      hasSelection: coreActions?.hasSelection,
+    }),
+    [
+      meta,
+      role,
+      canEdit,
+      blockExport,
+      syncStatus,
+      locale,
+      t,
+      onOpenShare,
+      openMoveDialog,
+      openDetailsDialog,
+      onOpenComments,
+      onOpenHistory,
+      onToggleOffline,
+      toggleFullscreen,
+      copyShareLink,
+      coreActions,
+    ],
+  );
+
+  const resolvedMenus = useMemo(() => registry.resolveMenus(actionContext), [registry, actionContext]);
+  const resolvedCommands = useMemo(() => registry.resolveCommands(actionContext), [registry, actionContext]);
 
   const commitTitle = () => {
     setEditingTitle(false);
@@ -378,10 +344,9 @@ export function EditorShell({
   };
 
   const uniqueUsers = Array.from(
-    new Map(awarenessUsers.map((u) => [u.user.id || u.user.email || u.user.name, u.user])).values()
+    new Map(awarenessUsers.map((u) => [u.user.id || u.user.email || u.user.name, u.user])).values(),
   );
 
-  const canEdit = (role === 'owner' || role === 'editor') && !meta.trashed;
   const fallbackUser: UserProfile = currentUser ?? {
     id: 'local',
     name: meta.ownerName,
@@ -401,7 +366,7 @@ export function EditorShell({
               onClick={onBack}
               aria-label={t('backHome')}
               title={t('backHome')}
-              className="p-1.5 rounded-full text-[#444746] hover:bg-[#E1E7F0] hover:text-[#1F1F1F] transition-colors shrink-0"
+              className="p-1.5 rounded-full text-[#444746] hover:bg-[#E1E7F0] hover:text-[#1F1F1F] transition-colors shrink-0 cursor-pointer"
             >
               <ChevronLeft className="w-5 h-5" />
             </button>
@@ -420,6 +385,7 @@ export function EditorShell({
                       if (e.key === 'Escape') {
                         setTitleDraft(meta.title);
                         setEditingTitle(false);
+                        window.requestAnimationFrame(() => onRestoreEditorFocus?.());
                       }
                     }}
                     style={{ borderColor: accent.primary }}
@@ -431,7 +397,7 @@ export function EditorShell({
                     data-testid="editor-title-btn"
                     onClick={() => canEdit && setEditingTitle(true)}
                     title={canEdit ? t('renameFile') : t('readOnlyTitle')}
-                    className="font-display text-[17px] font-medium text-[#1F1F1F] hover:bg-[#E8EDF5] px-2 py-0.5 rounded-md truncate max-w-[220px] sm:max-w-[360px] text-left leading-tight transition-colors"
+                    className="font-display text-[17px] font-medium text-[#1F1F1F] hover:bg-[#E8EDF5] px-2 py-0.5 rounded-md truncate max-w-[220px] sm:max-w-[360px] text-left leading-tight transition-colors cursor-pointer"
                   >
                     {meta.title}
                   </button>
@@ -442,7 +408,7 @@ export function EditorShell({
                   onClick={onToggleStar}
                   aria-label={meta.starred ? t('unstarFile') : t('starFile')}
                   title={meta.starred ? t('unstarFile') : t('starFile')}
-                  className="p-1.5 rounded-full hover:bg-[#E8EDF5] text-[#444746] hover:text-amber-600 transition-colors shrink-0"
+                  className="p-1.5 rounded-full hover:bg-[#E8EDF5] text-[#444746] hover:text-amber-600 transition-colors shrink-0 cursor-pointer"
                 >
                   <Star className={`w-4 h-4 ${meta.starred ? 'fill-amber-400 text-amber-500' : ''}`} />
                 </button>
@@ -450,10 +416,11 @@ export function EditorShell({
                 <button
                   type="button"
                   data-testid="editor-move-folder-btn"
+                  disabled={meta.trashed || role !== 'owner'}
                   onClick={openMoveDialog}
                   title={t('moveFolder')}
                   aria-label={t('moveFolder')}
-                  className="hidden sm:inline-flex p-1.5 rounded-full hover:bg-[#E8EDF5] text-[#444746] transition-colors shrink-0"
+                  className="hidden sm:inline-flex p-1.5 rounded-full hover:bg-[#E8EDF5] text-[#444746] transition-colors shrink-0 disabled:opacity-40 cursor-pointer"
                 >
                   <Folder className="w-4 h-4" />
                 </button>
@@ -481,7 +448,7 @@ export function EditorShell({
                           ? `${t('saved')} ${formatRelativeTime(syncStatus.lastSavedAt)}`
                           : 'Saving…'
                   }
-                  className="hidden sm:inline-flex items-center gap-1 text-xs text-[#444746] hover:text-[#1F1F1F] px-2 py-1 rounded-full hover:bg-[#E8EDF5] transition-colors whitespace-nowrap shrink-0"
+                  className="hidden sm:inline-flex items-center gap-1 text-xs text-[#444746] hover:text-[#1F1F1F] px-2 py-1 rounded-full hover:bg-[#E8EDF5] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {syncStatus.offlineMode ? (
                     <>
@@ -516,159 +483,14 @@ export function EditorShell({
             </div>
           </div>
 
-          {/* Compact Material 3 Menu Bar with Nested Submenus, 150ms hover-intent & keyboard nav */}
-          <div
-            ref={menuRef}
-            role="menubar"
-            className="hidden md:flex items-center gap-0.5 mt-0.5 h-[24px] col-span-2 lg:col-span-1 col-start-1 row-start-2 lg:pl-[76px]"
-          >
-            {menus.map((menu, idx) => (
-                  <div key={`${menu.label}-${idx}`} className="relative">
-                    <button
-                      type="button"
-                      role="menuitem"
-                      aria-haspopup="menu"
-                      aria-expanded={openMenuIdx === idx}
-                      data-menubar-btn="true"
-                      data-testid={`menubar-${menu.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
-                      onClick={() => {
-                        clearSubHoverTimer();
-                        const next = openMenuIdx === idx ? null : idx;
-                        setOpenMenuIdx(next);
-                        setOpenSubPath(null);
-                        setActiveMenuItemIdx(next !== null ? 0 : -1);
-                        setActiveSubItemIdx(-1);
-                      }}
-                      onKeyDown={(e) => handleMenuBarKeyDown(e, idx)}
-                      onMouseEnter={() => {
-                        if (openMenuIdx !== null && openMenuIdx !== idx) {
-                          clearSubHoverTimer();
-                          setOpenMenuIdx(idx);
-                          setOpenSubPath(null);
-                          setActiveMenuItemIdx(-1);
-                          setActiveSubItemIdx(-1);
-                        }
-                      }}
-                      className={`px-1 lg:px-2 py-0.5 text-[11px] lg:text-[13px] rounded-md transition-colors whitespace-nowrap leading-5 ${
-                        openMenuIdx === idx
-                          ? 'bg-[#E1E7F0] text-[#1F1F1F] font-medium'
-                          : 'text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F]'
-                      }`}
-                    >
-                      {menu.label}
-                    </button>
-                    {openMenuIdx === idx && (
-                      <div
-                        role="menu"
-                        className="absolute left-0 top-full mt-1 min-w-[252px] bg-white border border-[#E1E3E1] rounded-xl shadow-[0_8px_24px_rgba(31,31,31,0.14)] py-1.5 z-50 overflow-visible"
-                      >
-                        {menu.items.map((item, i) => {
-                          const hasChildren = Boolean(item.children && item.children.length > 0);
-                          const pathKey = `${idx}:${i}`;
-                          const isSubOpen = hasChildren && openSubPath === pathKey;
-                          const isActiveRow = activeMenuItemIdx === i && !openSubPath;
-                          return (
-                            <div
-                              key={i}
-                              className="relative"
-                              onMouseEnter={() => {
-                                setActiveMenuItemIdx(i);
-                                clearSubHoverTimer();
-                                subHoverTimerRef.current = window.setTimeout(() => {
-                                  setOpenSubPath(hasChildren ? pathKey : null);
-                                  setActiveSubItemIdx(-1);
-                                }, 150);
-                              }}
-                            >
-                              {item.dividerBefore && <div className="my-1 border-t border-[#E8EAED]" />}
-                              <button
-                                type="button"
-                                role="menuitem"
-                                aria-haspopup={hasChildren ? 'menu' : undefined}
-                                aria-expanded={hasChildren ? isSubOpen : undefined}
-                                disabled={item.disabled}
-                                onClick={() => {
-                                  clearSubHoverTimer();
-                                  if (hasChildren) {
-                                    setOpenSubPath(isSubOpen ? null : pathKey);
-                                    setActiveSubItemIdx(0);
-                                    return;
-                                  }
-                                  closeMenus();
-                                  item.onClick?.();
-                                }}
-                                className={`w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left text-[13px] text-[#1F1F1F] disabled:opacity-40 disabled:cursor-not-allowed ${
-                                  isSubOpen || isActiveRow ? 'bg-[#EDF2FA]' : 'hover:bg-[#EDF2FA]'
-                                }`}
-                              >
-                                <span className="flex items-center gap-2 min-w-0">
-                                  <span className="w-3.5 h-3.5 shrink-0 flex items-center justify-center text-[#0B57D0]">
-                                    {item.checked ? <Check className="w-3.5 h-3.5" /> : null}
-                                  </span>
-                                  <span className="truncate">{item.label}</span>
-                                </span>
-                                <span className="flex items-center gap-1.5 shrink-0">
-                                  {item.shortcut && (
-                                    <span className="text-[11px] text-[#5F6368] font-mono">
-                                      {item.shortcut}
-                                    </span>
-                                  )}
-                                  {hasChildren && <ChevronRight className="w-3.5 h-3.5 text-[#5F6368]" />}
-                                </span>
-                              </button>
+          {/* Unified ActionRegistry MenuBar */}
+          <MenuBar
+            menus={resolvedMenus}
+            accentColor={accent.primary}
+            onRestoreEditorFocus={onRestoreEditorFocus}
+          />
 
-                              {isSubOpen && item.children && (
-                                <div
-                                  role="menu"
-                                  className="absolute left-full top-[-6px] ml-0.5 min-w-[236px] max-h-[380px] overflow-y-auto thin-scrollbar bg-white border border-[#E1E3E1] rounded-xl shadow-[0_8px_24px_rgba(31,31,31,0.14)] py-1.5 z-[60]"
-                                >
-                                  {item.children.map((sub, j) => (
-                                    <div key={j}>
-                                      {sub.dividerBefore && <div className="my-1 border-t border-[#E8EAED]" />}
-                                      <button
-                                        type="button"
-                                        role="menuitem"
-                                        disabled={sub.disabled}
-                                        onMouseEnter={() => setActiveSubItemIdx(j)}
-                                        onClick={() => {
-                                          closeMenus();
-                                          sub.onClick?.();
-                                        }}
-                                        className={`w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left text-[13px] text-[#1F1F1F] disabled:opacity-40 disabled:cursor-not-allowed ${
-                                          activeSubItemIdx === j ? 'bg-[#EDF2FA]' : 'hover:bg-[#EDF2FA]'
-                                        }`}
-                                      >
-                                        <span className="flex items-center gap-2 min-w-0">
-                                          <span className="w-3.5 h-3.5 shrink-0 flex items-center justify-center text-[#0B57D0]">
-                                            {sub.checked ? <Check className="w-3.5 h-3.5" /> : null}
-                                          </span>
-                                          <span className="truncate">
-                                            {sub.label}
-                                            {sub.sublabel ? (
-                                              <span className="ml-1.5 text-[11px] text-[#5F6368]">{sub.sublabel}</span>
-                                            ) : null}
-                                          </span>
-                                        </span>
-                                        {sub.shortcut && (
-                                          <span className="text-[11px] text-[#5F6368] font-mono shrink-0">
-                                            {sub.shortcut}
-                                          </span>
-                                        )}
-                                      </button>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                ))}
-          </div>
-
-          {/* Right: Language + Collaborator Avatars + History + Comments + Custom + Share */}
+          {/* Right: Language + Collaborator Avatars + Search + History + Comments + Custom + Share */}
           <div className="flex items-center gap-1.5 shrink-0 col-start-2 row-start-1 lg:row-span-2 self-center">
             <div className="hidden sm:flex">
               <LanguageSwitcher compact />
@@ -707,7 +529,7 @@ export function EditorShell({
                     ? t('synced')
                     : t('syncing')
               }
-              className="sm:hidden p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5]"
+              className="sm:hidden p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] cursor-pointer"
             >
               {syncStatus.offlineMode ? (
                 <WifiOff className="w-4 h-4 text-amber-700" />
@@ -721,13 +543,10 @@ export function EditorShell({
             <button
               type="button"
               data-testid="open-command-palette"
-              onClick={() => {
-                closeMenus();
-                setPaletteOpen(true);
-              }}
-              aria-label="Search menus (Ctrl+K)"
-              title="Search menus (Ctrl+K / Alt+/)"
-              className="hidden sm:inline-flex p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F] transition-colors"
+              onClick={() => setPaletteOpen(true)}
+              aria-label={`${t('actionSearchMenus')} (${formatShortcut('Mod+K')})`}
+              title={`${t('actionSearchMenus')} (${formatShortcut('Mod+K')} / ${formatShortcut('Alt+/')})`}
+              className="hidden sm:inline-flex p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F] transition-colors cursor-pointer"
             >
               <Search className="w-[18px] h-[18px]" />
             </button>
@@ -737,7 +556,7 @@ export function EditorShell({
               onClick={onOpenHistory}
               aria-label={t('versionHistory')}
               title={t('versionHistory')}
-              className="p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F] transition-colors"
+              className="p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F] transition-colors cursor-pointer"
             >
               <History className="w-[18px] h-[18px]" />
             </button>
@@ -747,7 +566,7 @@ export function EditorShell({
               onClick={onOpenComments}
               aria-label={`${t('comments')} (${openCommentsCount})`}
               title={t('comments')}
-              className="relative p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F] transition-colors"
+              className="relative p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F] transition-colors cursor-pointer"
             >
               <MessageSquare className="w-[18px] h-[18px]" />
               {openCommentsCount > 0 && (
@@ -768,7 +587,7 @@ export function EditorShell({
               aria-label={t('share')}
               title={t('share')}
               style={{ backgroundColor: accent.primary }}
-              className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-4 py-2 rounded-full hover:opacity-95 active:opacity-90 text-white text-[13px] font-medium transition-opacity whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
+              className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-4 py-2 rounded-full hover:opacity-95 active:opacity-90 text-white text-[13px] font-medium transition-opacity whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 cursor-pointer"
             >
               <Share2 className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">{t('share')}</span>
@@ -797,7 +616,7 @@ export function EditorShell({
           <button
             type="button"
             onClick={onToggleOffline}
-            className="font-semibold text-[#6B4E00] underline underline-offset-2 whitespace-nowrap ml-3 shrink-0"
+            className="font-semibold text-[#6B4E00] underline underline-offset-2 whitespace-nowrap ml-3 shrink-0 cursor-pointer"
           >
             {t('reconnectNow')}
           </button>
@@ -843,6 +662,20 @@ export function EditorShell({
         onClose={closeDetailsDialog}
       />
 
+      <EditorSharedDialogs
+        active={sharedDialog}
+        meta={meta}
+        role={role}
+        accent={accent.primary}
+        onClose={() => setSharedDialog(null)}
+        onRestoreFocus={onRestoreEditorFocus}
+        onNavigateDoc={onNavigateDoc}
+        onUpdateMeta={onUpdateMeta}
+        onSaveNamedVersion={onSaveNamedVersion}
+        onTrashConfirmed={onTrashConfirmed}
+        onNotify={(msg) => showSnackbar({ message: msg, tone: 'info' })}
+      />
+
       {meta.trashed && (
         <div
           data-testid="editor-trashed-banner"
@@ -864,8 +697,7 @@ export function EditorShell({
 
       <CommandPalette
         open={paletteOpen}
-        menus={menus}
-        sharedActions={sharedPaletteActions}
+        commands={resolvedCommands}
         onClose={() => setPaletteOpen(false)}
         onRestoreFocus={onRestoreEditorFocus}
       />

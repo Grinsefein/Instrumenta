@@ -579,16 +579,19 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       return;
     }
     const { identity } = access;
+    const rawTitle = typeof req.body?.title === 'string' ? req.body.title.slice(0, 200) : undefined;
+    const copyComments = req.body?.copyComments === true;
     const copy = store.duplicateDoc(
       id,
       identity.name || 'Anonymous',
       identity.email || 'anonymous@workdesk.local',
+      { title: rawTitle, copyComments },
     );
     if (!copy) {
       res.status(404).json({ error: 'Document not found' });
       return;
     }
-    res.status(201).json({ doc: copy });
+    res.status(201).json({ doc: store.projectDocForUser(copy, identity.email) });
   });
 
   app.get('/api/docs/:id/export', (req, res) => {

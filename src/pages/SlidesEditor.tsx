@@ -31,11 +31,10 @@ import {
   LayoutGrid,
 } from 'lucide-react';
 import { useDocSession } from '../hooks/useDocSession';
-import { EditorShell, type MenuDefinition } from '../components/EditorShell';
+import { EditorShell, type EditorCoreActions } from '../components/EditorShell';
 import { CommentsPanel } from '../components/CommentsPanel';
 import { VersionHistoryPanel } from '../components/VersionHistoryPanel';
 import { ShareDialog } from '../components/ShareDialog';
-import { DetailsActivityModal } from '../components/DetailsActivityModal';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
 import { useI18n } from '../lib/i18n';
@@ -53,7 +52,7 @@ import {
   uid,
 } from '../lib/slides/themes';
 import { apiFetch } from '../lib/auth';
-import { buildSlidesMenus } from '../lib/slides/buildSlidesMenus';
+import { buildSlidesActions, SLIDES_SUBMENUS } from '../lib/slides/slidesActions';
 import {
   SlidesMenuDialogs,
   type SlidesDialogKind,
@@ -975,22 +974,6 @@ function SlidesEditorInner({
     }
   }, [user.name, user.email, onNavigate, showSnackbar]);
 
-  const handleMakeDeckCopy = useCallback(async () => {
-    try {
-      const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}/duplicate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ actorName: user.name, actorEmail: user.email }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { doc: DocMeta };
-        onNavigate(`/slides/${data.doc.id}`);
-      }
-    } catch {
-      showSnackbar({ message: 'Could not duplicate presentation.', tone: 'error' });
-    }
-  }, [meta.id, user.name, user.email, onNavigate, showSnackbar]);
-
   const handleConfirmDeckDelete = useCallback(async () => {
     try {
       const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}`, {
@@ -1088,14 +1071,6 @@ function SlidesEditorInner({
         el.type === 'text' && el.text ? { ...el, text: el.text.replace(re, toWord) } : el
       ),
     }));
-  };
-
-  const handleToggleFullscreen = () => {
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen?.().catch(() => {});
-    } else {
-      document.exitFullscreen?.().catch(() => {});
-    }
   };
 
   const toggleSkipSlide = (idx: number) => {
@@ -1263,16 +1238,6 @@ function SlidesEditorInner({
       const mod = e.ctrlKey || e.metaKey;
       const inInput = document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA';
 
-      if (e.altKey && e.key === '/') {
-        e.preventDefault();
-        setActiveDialog('menuSearch');
-        return;
-      }
-      if (mod && e.key === '/') {
-        e.preventDefault();
-        setActiveDialog('shortcuts');
-        return;
-      }
       if (mod && e.key.toLowerCase() === 'h') {
         e.preventDefault();
         setActiveDialog('findReplace');
@@ -1337,9 +1302,24 @@ function SlidesEditorInner({
 
   const effectiveScale = viewSettings.zoom === 'fit' ? canvasScale : viewSettings.zoom / 100;
 
-  const menus = useMemo<MenuDefinition[]>(
+  const coreActions = useMemo<EditorCoreActions>(
+    () => ({
+      onNewFile: () => void handleCreateNewDeck(),
+      onUndo: () => undoManagerRef.current?.undo(),
+      onRedo: () => undoManagerRef.current?.redo(),
+      onCut: handleCutElement,
+      onCopy: handleCopyElement,
+      onPaste: handlePasteElement,
+      onFindReplace: () => setActiveDialog('findReplace'),
+      hasSelection: Boolean(selectedEl),
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [handleCreateNewDeck, selectedEl, copiedEl, activeSlideIdx, canEdit]
+  );
+
+  const actions = useMemo(
     () =>
-      buildSlidesMenus({
+      buildSlidesActions({
         docId,
         meta,
         slides,
@@ -1349,25 +1329,13 @@ function SlidesEditorInner({
         theme,
         themeId,
         settings: viewSettings,
-        canEdit,
         t,
         onNavigate,
         onUpdateSettings: updateViewSettings,
         onOpenDialog: setActiveDialog,
-        onCreateNewDeck: () => void handleCreateNewDeck(),
-        onMakeCopy: () => void handleMakeDeckCopy(),
-        onOpenShare: () => setShareOpen(true),
-        onOpenMove: () => setMoveOpen(true),
-        onOpenHistory: () => toggleRightPanel('history'),
         onOpenComments: () => toggleRightPanel('comments'),
         onOpenDesignTab: openDesignTab,
         onOpenImageUpload: () => imageInputRef.current?.click(),
-        onJumpRename: () => document.querySelector<HTMLButtonElement>('[data-testid="editor-title-btn"]')?.click(),
-        onUndo: () => undoManagerRef.current?.undo(),
-        onRedo: () => undoManagerRef.current?.redo(),
-        onCutElement: handleCutElement,
-        onCopyElement: handleCopyElement,
-        onPasteElement: handlePasteElement,
         onDuplicate: () => (selectedEl ? duplicateSelectedElement() : duplicateSlide(activeSlideIdx)),
         onDeleteSelected: deleteSelectedElement,
         onAddSlide: addSlide,
@@ -1387,8 +1355,6 @@ function SlidesEditorInner({
         onShiftZ: shiftZOrder,
         onAlignElement: handleAlignElement,
         onRotateElement: handleRotateElement,
-        onToggleFullscreen: handleToggleFullscreen,
-        onNotify: (msg) => showSnackbar({ message: msg, tone: 'info' }),
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
@@ -1404,8 +1370,6 @@ function SlidesEditorInner({
       canEdit,
       t,
       copiedEl,
-      handleCreateNewDeck,
-      handleMakeDeckCopy,
     ]
   );
 
@@ -1671,16 +1635,21 @@ function SlidesEditorInner({
       syncStatus={syncStatus}
       awarenessUsers={awarenessUsers}
       openCommentsCount={openCommentsCount}
-      menus={menus}
+      actions={actions}
+      submenus={SLIDES_SUBMENUS}
+      coreActions={coreActions}
       toolbar={toolbar}
       currentUser={user}
       companionTool={companionTool}
       onCompanionChange={handleCompanionChange}
       onUpdateMeta={onUpdateMeta}
+      onNavigateDoc={onNavigate}
+      onSaveNamedVersion={onSaveNamedVersion}
+      onTrashConfirmed={handleConfirmDeckDelete}
       moveOpen={moveOpen}
       onOpenMove={() => setMoveOpen(true)}
       onCloseMove={() => setMoveOpen(false)}
-      onOpenDetails={() => setActiveDialog('details')}
+      onRestoreEditorFocus={() => stageRef.current?.focus()}
       rightActions={
         <div ref={presentMenuRef} className="relative flex items-center shrink-0">
           <div className="inline-flex items-center rounded-full border border-[#DDD4C7] bg-white overflow-hidden">
@@ -2467,27 +2436,16 @@ function SlidesEditorInner({
           onClick: () => onNavigate(`/present/${encodeURIComponent(docId)}`),
         }}
       />
-      <DetailsActivityModal
-        open={activeDialog === 'details'}
-        meta={meta}
-        onClose={() => setActiveDialog(null)}
-      />
-
       <SlidesMenuDialogs
-        active={activeDialog === 'details' ? null : activeDialog}
+        active={activeDialog}
         onClose={() => setActiveDialog(null)}
-        meta={meta}
-        role={role}
-        syncStatus={syncStatus}
+        onRestoreFocus={() => stageRef.current?.focus()}
         slides={slides}
-        activeSlideIdx={activeSlideIdx}
         settings={viewSettings}
         onUpdateSettings={updateViewSettings}
         onInsertTable={handleInsertTable}
         onFindReplace={handleFindReplace}
         onJumpToSlide={(idx) => setActiveSlideIdx(idx)}
-        onConfirmDelete={handleConfirmDeckDelete}
-        menus={menus}
         canEdit={canEdit}
         spellIssues={spellIssues}
         onApplySpellFix={handleApplySpellFix}

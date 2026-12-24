@@ -52,11 +52,10 @@ import {
   Clock,
 } from 'lucide-react';
 import { useDocSession } from '../hooks/useDocSession';
-import { EditorShell, type MenuDefinition } from '../components/EditorShell';
+import { EditorShell, type EditorCoreActions } from '../components/EditorShell';
 import { CommentsPanel } from '../components/CommentsPanel';
 import { VersionHistoryPanel } from '../components/VersionHistoryPanel';
 import { ShareDialog } from '../components/ShareDialog';
-import { DetailsActivityModal } from '../components/DetailsActivityModal';
 import { DocsRuler, type DocsRulerState } from '../components/DocsRuler';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
@@ -83,7 +82,7 @@ import { PageBreakExtension } from '../components/docs/PageBreakExtension';
 import { PageLineSpacerExtension } from '../components/docs/PageLineSpacerExtension';
 import { computeDocStats, WORDS_PER_MINUTE, type DocStats } from '../lib/docs/docStats';
 import { applyDomPagination, clearDomPagination } from '../lib/docs/applyDomPagination';
-import { buildDocsMenus } from '../lib/docs/buildDocsMenus';
+import { buildDocsActions, DOCS_SUBMENUS } from '../lib/docs/docsActions';
 import {
   MARGIN_PRESETS,
   type DocColumns,
@@ -944,25 +943,6 @@ function DocsEditorInner({
     }
   }, [user.name, user.email, onNavigate, showSnackbar]);
 
-  const handleMakeCopy = useCallback(async () => {
-    try {
-      const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}/duplicate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ actorName: user.name, actorEmail: user.email }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { doc: DocMeta };
-        showSnackbar({ message: `Created copy “${data.doc.title}”.`, tone: 'success' });
-        onNavigate(`/docs/${data.doc.id}`);
-      } else {
-        showSnackbar({ message: 'Could not duplicate this document.', tone: 'error' });
-      }
-    } catch {
-      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
-    }
-  }, [meta.id, user.name, user.email, onNavigate, showSnackbar]);
-
   const handleConfirmDelete = useCallback(async () => {
     try {
       const res = await apiFetch(`/api/docs/${encodeURIComponent(meta.id)}`, {
@@ -993,19 +973,6 @@ function DocsEditorInner({
     }
   }, [editor, canEdit, showSnackbar]);
 
-  const handleToggleFullscreen = useCallback(() => {
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen?.().catch(() => {});
-    } else {
-      document.exitFullscreen?.().catch(() => {});
-    }
-  }, []);
-
-  const handleJumpRename = useCallback(() => {
-    const btn = document.querySelector<HTMLButtonElement>('[data-testid="editor-title-btn"]');
-    btn?.click();
-  }, []);
-
   const handleNotify = useCallback(
     (message: string) => {
       showSnackbar({ message, tone: 'info' });
@@ -1017,13 +984,7 @@ function DocsEditorInner({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
-      if (e.altKey && e.key === '/') {
-        e.preventDefault();
-        setActiveDialog('menuSearch');
-      } else if (mod && e.key === '/') {
-        e.preventDefault();
-        setActiveDialog('shortcuts');
-      } else if (mod && e.shiftKey && (e.key === 'P' || e.key === 'p')) {
+      if (mod && e.shiftKey && (e.key === 'P' || e.key === 'p')) {
         e.preventDefault();
         handleUpdateSettings({ showNonPrinting: !showNonPrinting });
       } else if (mod && e.shiftKey && (e.key === 'C' || e.key === 'c')) {
@@ -1048,9 +1009,38 @@ function DocsEditorInner({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor, canEdit, showNonPrinting, handleUpdateSettings]);
 
-  const menus = useMemo<MenuDefinition[]>(
+  const coreActions = useMemo<EditorCoreActions>(
+    () => ({
+      onNewFile: () => {
+        void handleCreateNewDoc();
+      },
+      onOpenImport: () => fileInputRef.current?.click(),
+      onUndo: () => editor?.chain().focus().undo().run(),
+      onRedo: () => editor?.chain().focus().redo().run(),
+      onCut: () => document.execCommand('cut'),
+      onCopy: () => document.execCommand('copy'),
+      onPaste: () => {
+        void (async () => {
+          if (!editor || !canEdit) return;
+          try {
+            const text = await navigator.clipboard.readText();
+            if (text) editor.chain().focus().insertContent(text).run();
+          } catch {
+            handleNotify('Clipboard access blocked by browser. Use Ctrl+V directly.');
+          }
+        })();
+      },
+      onPastePlain: () => {
+        void handlePastePlain();
+      },
+      onFindReplace: () => setFindOpen(true),
+    }),
+    [editor, canEdit, handleCreateNewDoc, handlePastePlain, handleNotify]
+  );
+
+  const actions = useMemo(
     () =>
-      buildDocsMenus({
+      buildDocsActions({
         editor,
         meta,
         settings,
@@ -1063,19 +1053,11 @@ function DocsEditorInner({
         onUpdateSettings: handleUpdateSettings,
         onToggleSuggestionMode: () => setSuggestionMode((v) => !v),
         onOpenDialog: setActiveDialog,
-        onOpenImport: () => fileInputRef.current?.click(),
         onOpenImageUpload: () => imageInputRef.current?.click(),
         onOpenLink: handleInsertLink,
         onOpenChart: handleOpenInsertChart,
-        onOpenFind: () => setFindOpen(true),
         onOpenWordCount: () => setWordCountOpen(true),
         onOpenComments: handleOpenComments,
-        onOpenHistory: () => {
-          setCompanionTool(null);
-          setRightPanel('history');
-        },
-        onOpenShare: () => setShareOpen(true),
-        onOpenMove: () => setMoveOpen(true),
         viewingPreview,
         onSetMode: (mode) => {
           if (mode === 'viewing') {
@@ -1095,17 +1077,6 @@ function DocsEditorInner({
             handleNotify('Switched to editing mode');
           }
         },
-        onMakeCopy: () => {
-          void handleMakeCopy();
-        },
-        onCreateNewDoc: () => {
-          void handleCreateNewDoc();
-        },
-        onPastePlain: () => {
-          void handlePastePlain();
-        },
-        onToggleFullscreen: handleToggleFullscreen,
-        onJumpRename: handleJumpRename,
         onNotify: handleNotify,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1121,11 +1092,6 @@ function DocsEditorInner({
       t,
       onNavigate,
       handleUpdateSettings,
-      handleMakeCopy,
-      handleCreateNewDoc,
-      handlePastePlain,
-      handleToggleFullscreen,
-      handleJumpRename,
       handleNotify,
     ]
   );
@@ -1154,7 +1120,6 @@ function DocsEditorInner({
       },
       {
         label: t('insertLink'),
-        shortcut: 'Ctrl+K',
         icon: <Link2 className="w-3.5 h-3.5" />,
         disabled: !canEdit,
         onClick: handleInsertLink,
@@ -1373,7 +1338,9 @@ function DocsEditorInner({
       syncStatus={syncStatus}
       awarenessUsers={awarenessUsers}
       openCommentsCount={openCommentsCount}
-      menus={menus}
+      actions={actions}
+      submenus={DOCS_SUBMENUS}
+      coreActions={coreActions}
       toolbar={toolbar}
       currentUser={user}
       companionTool={companionTool}
@@ -1382,6 +1349,7 @@ function DocsEditorInner({
         setCompanionTool(tool);
       }}
       onBack={() => onNavigate('/docs')}
+      onNavigateDoc={onNavigate}
       onRename={onRename}
       onToggleStar={onToggleStar}
       onOpenComments={handleOpenComments}
@@ -1390,12 +1358,13 @@ function DocsEditorInner({
         setRightPanel((p) => (p === 'history' ? 'none' : 'history'));
       }}
       onOpenShare={() => setShareOpen(true)}
+      onSaveNamedVersion={onSaveNamedVersion}
+      onTrashConfirmed={handleConfirmDelete}
       onToggleOffline={onToggleOffline}
       onUpdateMeta={onUpdateMeta}
       moveOpen={moveOpen}
       onOpenMove={() => setMoveOpen(true)}
       onCloseMove={() => setMoveOpen(false)}
-      onOpenDetails={() => setActiveDialog('details')}
       onRestoreEditorFocus={() => editor?.commands.focus()}
     >
       <input ref={fileInputRef} type="file" accept=".docx,.md,.markdown,.html,.htm,.txt" onChange={handleImportDoc} className="hidden" />
@@ -1886,28 +1855,14 @@ function DocsEditorInner({
         accent="#0B57D0"
       />
 
-      <DetailsActivityModal
-        open={activeDialog === 'details'}
-        meta={meta}
-        onClose={() => setActiveDialog(null)}
-      />
-
       <DocsMenuDialogs
-        active={activeDialog === 'details' ? null : activeDialog}
+        active={activeDialog}
         onClose={() => setActiveDialog(null)}
+        onRestoreFocus={() => editor?.commands.focus()}
         editor={editor}
         meta={meta}
-        role={role}
-        syncStatus={syncStatus}
-        pageCount={pagedMode ? pageCount : 1}
-        words={stats.words}
-        chars={stats.chars}
-        headingsCount={stats.headings}
-        chartsCount={stats.charts}
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
-        onConfirmDelete={handleConfirmDelete}
-        menus={menus}
         canEdit={canEdit}
       />
 
