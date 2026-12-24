@@ -29,6 +29,7 @@ import {
   ChevronDown,
   MessageSquarePlus,
   LayoutGrid,
+  MessageSquare,
 } from 'lucide-react';
 import { useDocSession } from '../hooks/useDocSession';
 import { EditorShell, type EditorCoreActions } from '../components/EditorShell';
@@ -52,6 +53,35 @@ import {
   getThemeById,
   uid,
 } from '../lib/slides/themes';
+import {
+  buildArrowPoints,
+  buildCalloutPath,
+  computeMarqueeSelection,
+  computeOBBResize,
+  computeShapeParamFromLocalPoint,
+  computeVectorRotation,
+  constrainDragAxis,
+  DEG_TO_RAD,
+  getArrowHeadRatio,
+  getCalloutTailPoint,
+  getElementAABB,
+  getShapeParamHandle,
+  getShapeRadius,
+  normalizeRect,
+  worldToLocal,
+  type ResizeHandle,
+  type ShapeParamKind,
+} from '../lib/slides/geometry';
+import { computeSnap, type SnapGuideLine } from '../lib/slides/snapping';
+import {
+  computeNextDuplicateOffset,
+  reconcileSmartDuplicateSelection,
+  recordDuplicateCreated,
+  recordPostDuplicateMove,
+  type SmartDuplicateState,
+} from '../lib/slides/powerDuplicate';
+import { useSlideThumbnails } from '../lib/slides/useSlideThumbnails';
+import { RULER_SIZE_PX, SlideRulerGuides } from '../components/slides/SlideRulerGuides';
 import { apiFetch } from '../lib/auth';
 import { buildSlidesActions, SLIDES_SUBMENUS } from '../lib/slides/slidesActions';
 import {
@@ -65,6 +95,7 @@ import type {
   DocRole,
   ShapeVariant,
   SlideElement,
+  SlideGuides,
   SlideLayoutKind,
   SlidePage,
   SlideTransitionKind,
@@ -195,11 +226,128 @@ export default function SlidesEditor({ docId, onNavigate }: SlidesEditorProps) {
   );
 }
 
+function renderSnapOverlay(container: HTMLDivElement | null, guides: SnapGuideLine[]) {
+  if (!container) return;
+  while (container.firstChild) container.removeChild(container.firstChild);
+  for (const g of guides) {
+    const line = document.createElement('div');
+    line.style.position = 'absolute';
+    line.style.pointerEvents = 'none';
+    if (g.kind === 'spacing') {
+      line.style.backgroundColor = '#EF4444';
+      if (g.axis === 'x') {
+        line.style.left = `${g.pos}px`;
+        line.style.top = `${g.from ?? 0}px`;
+        line.style.width = '1.5px';
+        line.style.height = `${Math.max(12, (g.to ?? SLIDE_HEIGHT) - (g.from ?? 0))}px`;
+      } else {
+        line.style.top = `${g.pos}px`;
+        line.style.left = `${g.from ?? 0}px`;
+        line.style.height = '1.5px';
+        line.style.width = `${Math.max(12, (g.to ?? SLIDE_WIDTH) - (g.from ?? 0))}px`;
+      }
+      if (typeof g.gap === 'number' && g.gap > 0) {
+        const badge = document.createElement('div');
+        badge.textContent = `${g.gap}`;
+        badge.style.position = 'absolute';
+        badge.style.background = '#EF4444';
+        badge.style.color = '#FFFFFF';
+        badge.style.fontSize = '10px';
+        badge.style.fontFamily = 'JetBrains Mono, monospace';
+        badge.style.padding = '1px 4px';
+        badge.style.borderRadius = '4px';
+        badge.style.lineHeight = '1.2';
+        badge.style.whiteSpace = 'nowrap';
+        if (g.axis === 'x') {
+          badge.style.left = `${g.pos + 4}px`;
+          badge.style.top = `${((g.from ?? 0) + (g.to ?? 0)) / 2 - 8}px`;
+        } else {
+          badge.style.left = `${((g.from ?? 0) + (g.to ?? 0)) / 2 - 10}px`;
+          badge.style.top = `${g.pos + 4}px`;
+        }
+        container.appendChild(badge);
+      }
+    } else {
+      line.style.backgroundColor = g.kind === 'ruler' ? '#0D9488' : '#EF4444';
+      line.style.opacity = '0.9';
+      if (g.axis === 'x') {
+        line.style.left = `${g.pos}px`;
+        line.style.top = '0';
+        line.style.bottom = '0';
+        line.style.width = '1px';
+      } else {
+        line.style.top = `${g.pos}px`;
+        line.style.left = '0';
+        line.style.right = '0';
+        line.style.height = '1px';
+      }
+    }
+    line.dataset.snapGuide = g.axis;
+    line.dataset.snapKind = g.kind;
+    container.appendChild(line);
+  }
+}
+
+function applyShapeSvgGeometry(node: HTMLElement | null, el: SlideElement, w: number, h: number, styleOverride?: Partial<SlideElement['style']>) {
+  if (!node || el.type !== 'shape') return;
+  const svg = node.querySelector('svg[data-shape-svg]') as SVGSVGElement | null;
+  if (!svg) return;
+  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  const mergedStyle = styleOverride ? { ...el.style, ...styleOverride } : el.style;
+  const sw = mergedStyle.strokeWidth ?? 0;
+
+  if (el.shape === 'ellipse') {
+    const ell = svg.querySelector('ellipse');
+    if (ell) {
+      ell.setAttribute('cx', String(w / 2));
+      ell.setAttribute('cy', String(h / 2));
+      ell.setAttribute('rx', String(Math.max(1, w / 2 - sw)));
+      ell.setAttribute('ry', String(Math.max(1, h / 2 - sw)));
+    }
+  } else if (el.shape === 'triangle') {
+    const poly = svg.querySelector('polygon');
+    if (poly) poly.setAttribute('points', `${w / 2},0 ${w},${h} 0,${h}`);
+  } else if (el.shape === 'diamond') {
+    const poly = svg.querySelector('polygon');
+    if (poly) poly.setAttribute('points', `${w / 2},0 ${w},${h / 2} ${w / 2},${h} 0,${h / 2}`);
+  } else if (el.shape === 'arrow') {
+    const poly = svg.querySelector('polygon');
+    if (poly) poly.setAttribute('points', buildArrowPoints(w, h, getArrowHeadRatio({ style: mergedStyle })));
+  } else if (el.shape === 'callout') {
+    const path = svg.querySelector('path');
+    if (path) {
+      const tail = getCalloutTailPoint({ w, h, style: mergedStyle });
+      path.setAttribute(
+        'd',
+        buildCalloutPath(w, h, mergedStyle.radius ?? 12, w > 0 ? tail.x / w : 0.25, h > 0 ? tail.y / h : 1.28),
+      );
+    }
+  } else {
+    const rect = svg.querySelector('rect');
+    if (rect) {
+      rect.setAttribute('width', String(w));
+      rect.setAttribute('height', String(h));
+      rect.setAttribute('rx', String(getShapeRadius({ w, h, shape: el.shape, style: mergedStyle })));
+    }
+  }
+
+  // Keep yellow diamond handle positioned correctly
+  const diamond = node.querySelector('[data-shape-diamond]') as HTMLElement | null;
+  if (diamond) {
+    const nextHandle = getShapeParamHandle({ ...el, w, h, style: mergedStyle });
+    if (nextHandle) {
+      diamond.style.left = `${nextHandle.x}px`;
+      diamond.style.top = `${nextHandle.y}px`;
+    }
+  }
+}
+
 export function SlideSurface({
   slide,
   themeBackground,
   interactive = false,
   selectedId,
+  selectedIds,
   editingId,
   onSelect,
   onStartEdit,
@@ -208,7 +356,13 @@ export function SlideSurface({
   onPointerDownEl,
   onResizeStart,
   onRotateStart,
+  onShapeParamStart,
   onContextMenuEl,
+  onCanvasPointerDown,
+  elNodeRefs,
+  snapOverlayRef,
+  marqueeRef,
+  rulerGuides,
   snapGuides,
   showGuides = false,
   slideNumber,
@@ -218,15 +372,22 @@ export function SlideSurface({
   themeBackground: string;
   interactive?: boolean;
   selectedId?: string | null;
+  selectedIds?: string[];
   editingId?: string | null;
-  onSelect?: (id: string) => void;
+  onSelect?: (id: string, additive?: boolean) => void;
   onStartEdit?: (id: string) => void;
   onTextChange?: (id: string, text: string) => void;
   onTableCellChange?: (id: string, row: number, col: number, value: string) => void;
   onPointerDownEl?: (e: React.PointerEvent, el: SlideElement) => void;
-  onResizeStart?: (e: React.PointerEvent, el: SlideElement, handle: string) => void;
+  onResizeStart?: (e: React.PointerEvent, el: SlideElement, handle: ResizeHandle) => void;
   onRotateStart?: (e: React.PointerEvent, el: SlideElement) => void;
+  onShapeParamStart?: (e: React.PointerEvent, el: SlideElement, kind: ShapeParamKind) => void;
   onContextMenuEl?: (e: React.MouseEvent, el: SlideElement) => void;
+  onCanvasPointerDown?: (e: React.PointerEvent<HTMLDivElement>) => void;
+  elNodeRefs?: React.MutableRefObject<Map<string, HTMLDivElement>>;
+  snapOverlayRef?: React.RefObject<HTMLDivElement | null>;
+  marqueeRef?: React.RefObject<HTMLDivElement | null>;
+  rulerGuides?: SlideGuides;
   snapGuides?: { x?: number; y?: number };
   showGuides?: boolean;
   slideNumber?: number;
@@ -234,14 +395,21 @@ export function SlideSurface({
 }) {
   const sorted = [...slide.elements].sort((a, b) => a.z - b.z);
   const bg = slide.background ?? themeBackground;
+  const selSet = new Set(selectedIds ?? (selectedId ? [selectedId] : []));
+  const primaryId = selectedId ?? (selectedIds && selectedIds.length > 0 ? selectedIds[selectedIds.length - 1] : null);
 
   return (
     <div
       style={{ width: SLIDE_WIDTH, height: SLIDE_HEIGHT, backgroundColor: bg }}
       className="relative overflow-hidden select-none"
+      onPointerDown={(e) => {
+        if (!interactive) return;
+        onCanvasPointerDown?.(e);
+      }}
     >
       {sorted.map((el) => {
-        const isSel = interactive && selectedId === el.id;
+        const isSel = interactive && selSet.has(el.id);
+        const isPrimarySel = interactive && primaryId === el.id;
         const isEditing = interactive && editingId === el.id;
         const style: React.CSSProperties = {
           position: 'absolute',
@@ -255,15 +423,22 @@ export function SlideSurface({
           zIndex: el.z,
           cursor: interactive ? (isEditing ? 'text' : 'move') : 'default',
         };
+        const paramHandle = isPrimarySel && !isEditing ? getShapeParamHandle(el) : null;
 
         return (
           <div
             key={el.id}
+            data-el-id={el.id}
+            ref={(node) => {
+              if (!elNodeRefs) return;
+              if (node) elNodeRefs.current.set(el.id, node);
+              else elNodeRefs.current.delete(el.id);
+            }}
             style={style}
             onPointerDown={(e) => {
               if (!interactive) return;
               e.stopPropagation();
-              onSelect?.(el.id);
+              onSelect?.(el.id, e.shiftKey);
               if (!isEditing) onPointerDownEl?.(e, el);
             }}
             onDoubleClick={(e) => {
@@ -275,13 +450,13 @@ export function SlideSurface({
               if (!interactive) return;
               e.preventDefault();
               e.stopPropagation();
-              onSelect?.(el.id);
+              if (!selSet.has(el.id)) onSelect?.(el.id, false);
               onContextMenuEl?.(e, el);
             }}
-            className={isSel ? 'ring-2 ring-[#C2591A] ring-offset-0' : ''}
+            className={isSel ? (isPrimarySel ? 'ring-2 ring-[#C2591A] ring-offset-0' : 'ring-2 ring-[#C2591A]/75 ring-offset-0') : ''}
           >
             {el.type === 'shape' && (
-              <svg viewBox={`0 0 ${el.w} ${el.h}`} className="w-full h-full overflow-visible">
+              <svg data-shape-svg="1" viewBox={`0 0 ${el.w} ${el.h}`} className="w-full h-full overflow-visible">
                 {el.shape === 'ellipse' ? (
                   <ellipse
                     cx={el.w / 2}
@@ -308,18 +483,36 @@ export function SlideSurface({
                   />
                 ) : el.shape === 'arrow' ? (
                   <polygon
-                    points={`0,${el.h * 0.25} ${el.w * 0.65},${el.h * 0.25} ${el.w * 0.65},0 ${el.w},${el.h / 2} ${el.w * 0.65},${el.h} ${el.w * 0.65},${el.h * 0.75} 0,${el.h * 0.75}`}
+                    points={buildArrowPoints(el.w, el.h, getArrowHeadRatio(el))}
                     fill={el.style.fill ?? '#E2E8F0'}
                     stroke={el.style.stroke}
                     strokeWidth={el.style.strokeWidth ?? 0}
                   />
+                ) : el.shape === 'callout' ? (
+                  (() => {
+                    const tail = getCalloutTailPoint(el);
+                    return (
+                      <path
+                        d={buildCalloutPath(
+                          el.w,
+                          el.h,
+                          el.style.radius ?? 12,
+                          el.w > 0 ? tail.x / el.w : 0.25,
+                          el.h > 0 ? tail.y / el.h : 1.28,
+                        )}
+                        fill={el.style.fill ?? '#E2E8F0'}
+                        stroke={el.style.stroke}
+                        strokeWidth={el.style.strokeWidth ?? 0}
+                      />
+                    );
+                  })()
                 ) : (
                   <rect
                     x={0}
                     y={0}
                     width={el.w}
                     height={el.h}
-                    rx={el.shape === 'rounded' ? (el.style.radius ?? 10) : (el.style.radius ?? 0)}
+                    rx={getShapeRadius(el)}
                     fill={el.style.fill ?? '#E2E8F0'}
                     stroke={el.style.stroke}
                     strokeWidth={el.style.strokeWidth ?? 0}
@@ -367,7 +560,7 @@ export function SlideSurface({
                           }}
                           className="p-0 align-middle overflow-hidden"
                         >
-                          {interactive && isSel ? (
+                          {interactive && isPrimarySel ? (
                             <input
                               type="text"
                               value={cellVal}
@@ -428,11 +621,11 @@ export function SlideSurface({
               )
             )}
 
-            {/* Selection resize + rotate handles */}
-            {isSel && !isEditing && (
+            {/* Selection resize + rotate + yellow diamond shape-parameter handles */}
+            {isPrimarySel && !isEditing && (
               <>
-                {['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'].map((h) => {
-                  const pos: Record<string, string> = {
+                {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as ResizeHandle[]).map((h) => {
+                  const pos: Record<ResizeHandle, string> = {
                     nw: '-top-1.5 -left-1.5 cursor-nwse-resize',
                     n: '-top-1.5 left-1/2 -translate-x-1/2 cursor-ns-resize',
                     ne: '-top-1.5 -right-1.5 cursor-nesw-resize',
@@ -445,6 +638,7 @@ export function SlideSurface({
                   return (
                     <div
                       key={h}
+                      data-resize-handle={h}
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         onResizeStart?.(e, el, h);
@@ -454,7 +648,8 @@ export function SlideSurface({
                   );
                 })}
                 <div
-                  title="Rotate"
+                  title="Rotate (hold Shift for 15° snap)"
+                  data-rotate-handle="1"
                   onPointerDown={(e) => {
                     e.stopPropagation();
                     onRotateStart?.(e, el);
@@ -463,33 +658,73 @@ export function SlideSurface({
                 >
                   <RotateCw className="w-3 h-3" />
                 </div>
+                {paramHandle && (
+                  <div
+                    title={paramHandle.label}
+                    data-shape-diamond={paramHandle.kind}
+                    data-testid="shape-param-diamond"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      onShapeParamStart?.(e, el, paramHandle.kind);
+                    }}
+                    style={{
+                      left: paramHandle.x,
+                      top: paramHandle.y,
+                      transform: 'translate(-50%, -50%) rotate(45deg)',
+                    }}
+                    className="absolute w-3 h-3 bg-[#FACC15] border-2 border-[#A16207] cursor-pointer z-40 shadow-xs hover:scale-110 transition-transform"
+                  />
+                )}
               </>
             )}
           </div>
         );
       })}
 
-      {/* Optional persistent center guides */}
+      {/* Optional persistent center guides & user ruler guides */}
       {showGuides && (
         <>
           <div className="absolute top-0 bottom-0 left-1/2 -translate-x-px w-px border-l border-dashed border-[#C2591A]/45 pointer-events-none z-30" />
           <div className="absolute left-0 right-0 top-1/2 -translate-y-px h-px border-t border-dashed border-[#C2591A]/45 pointer-events-none z-30" />
+          {rulerGuides?.x.map((gx, i) => (
+            <div
+              key={`rgx-${i}`}
+              style={{ left: gx }}
+              className="absolute top-0 bottom-0 w-px border-l border-dashed border-teal-600/80 pointer-events-none z-30"
+            />
+          ))}
+          {rulerGuides?.y.map((gy, i) => (
+            <div
+              key={`rgy-${i}`}
+              style={{ top: gy }}
+              className="absolute left-0 right-0 h-px border-t border-dashed border-teal-600/80 pointer-events-none z-30"
+            />
+          ))}
         </>
       )}
 
-      {/* Snapping guide lines */}
+      {/* Legacy prop snap guide lines */}
       {snapGuides?.x !== undefined && (
         <div
           style={{ left: snapGuides.x }}
-          className="absolute top-0 bottom-0 w-px bg-blue-500/80 pointer-events-none z-40"
+          className="absolute top-0 bottom-0 w-px bg-red-500/85 pointer-events-none z-40"
         />
       )}
       {snapGuides?.y !== undefined && (
         <div
           style={{ top: snapGuides.y }}
-          className="absolute left-0 right-0 h-px bg-blue-500/80 pointer-events-none z-40"
+          className="absolute left-0 right-0 h-px bg-red-500/85 pointer-events-none z-40"
         />
       )}
+
+      {/* Imperative 60fps red snap guides & equal-spacing overlay */}
+      <div ref={snapOverlayRef} className="pointer-events-none absolute inset-0 z-50" />
+
+      {/* Imperative marquee multi-select box */}
+      <div
+        ref={marqueeRef}
+        className="hidden pointer-events-none absolute border border-[#C2591A] bg-[#C2591A]/12 z-50"
+      />
 
       {/* Optional slide number badge */}
       {showSlideNumber && typeof slideNumber === 'number' && (
@@ -561,7 +796,11 @@ function SlidesEditorInner({
   const [slides, setSlides] = useState<SlidePage[]>([]);
   const [themeId, setThemeId] = useState<string>(SLIDE_THEMES[0].id);
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
-  const [selectedElId, setSelectedElId] = useState<string | null>(null);
+  const [selectedElIds, setSelectedElIds] = useState<string[]>([]);
+  const selectedElId = selectedElIds.length > 0 ? selectedElIds[selectedElIds.length - 1] : null;
+  const setSelectedElId = useCallback((id: string | null) => {
+    setSelectedElIds(id ? [id] : []);
+  }, []);
   const [editingElId, setEditingElId] = useState<string | null>(null);
   const [rightPanel, setRightPanel] = useState<'design' | 'comments' | 'history' | 'none'>('design');
   const [designTab, setDesignTab] = useState<'theme' | 'background' | 'transition' | 'format'>('theme');
@@ -574,7 +813,7 @@ function SlidesEditorInner({
   const [dropSlideIdx, setDropSlideIdx] = useState<number | null>(null);
   const [transitionPreviewKey, setTransitionPreviewKey] = useState(0);
   const [canvasScale, setCanvasScale] = useState(0.8);
-  const [snapGuides, setSnapGuides] = useState<{ x?: number; y?: number }>({});
+  const [rulerGuides, setRulerGuides] = useState<SlideGuides>({ x: [], y: [] });
   const [filmCtxMenu, setFilmCtxMenu] = useState<{ open: boolean; x: number; y: number; slideIdx: number }>({
     open: false,
     x: 0,
@@ -589,6 +828,12 @@ function SlidesEditorInner({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const presentMenuRef = useRef<HTMLDivElement | null>(null);
+  const elNodeRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const snapOverlayRef = useRef<HTMLDivElement | null>(null);
+  const marqueeRef = useRef<HTMLDivElement | null>(null);
+  const smartDupRef = useRef<SmartDuplicateState | null>(null);
+  const lastAwarenessEmitRef = useRef<number>(0);
+  const marqueeSkipClearRef = useRef<boolean>(false);
 
   useEffect(() => {
     try {
@@ -634,9 +879,17 @@ function SlidesEditorInner({
 
   const syncFromYDoc = useCallback(() => {
     const arr = ydoc.getArray<SlidePage>('slides').toArray();
-    const tid = ydoc.getMap<unknown>('meta').get('themeId');
+    const metaMap = ydoc.getMap<unknown>('meta');
+    const tid = metaMap.get('themeId');
+    const rawGuides = metaMap.get('guides') as Partial<SlideGuides> | undefined;
     setSlides(arr);
     if (typeof tid === 'string') setThemeId(tid);
+    if (rawGuides && Array.isArray(rawGuides.x) && Array.isArray(rawGuides.y)) {
+      setRulerGuides({
+        x: rawGuides.x.filter((n): n is number => typeof n === 'number' && Number.isFinite(n)),
+        y: rawGuides.y.filter((n): n is number => typeof n === 'number' && Number.isFinite(n)),
+      });
+    }
     if (arr.length > 0 && activeSlideIdx >= arr.length) {
       setActiveSlideIdx(arr.length - 1);
     }
@@ -676,6 +929,53 @@ function SlidesEditorInner({
   const theme = getThemeById(themeId);
   const activeSlide = slides[activeSlideIdx] ?? slides[0];
   const selectedEl = activeSlide?.elements.find((el) => el.id === selectedElId) ?? null;
+  const thumbUrls = useSlideThumbnails(slides, theme.background, viewSettings.showSlideNumbers);
+
+  const emitThrottledPointer = useCallback(
+    (x: number, y: number, activeElId?: string) => {
+      const now = performance.now();
+      if (now - lastAwarenessEmitRef.current < 33) return; // 30fps cap
+      lastAwarenessEmitRef.current = now;
+      session.provider.awareness.setLocalStateField('cursor', {
+        slideId: activeSlide?.id,
+        x: Math.round(x),
+        y: Math.round(y),
+        elId: activeElId,
+      });
+    },
+    [session, activeSlide?.id],
+  );
+
+  const handleAddRulerGuide = useCallback(
+    (axis: 'x' | 'y', pos: number) => {
+      if (!canEdit) return;
+      const metaMap = ydoc.getMap<unknown>('meta');
+      const cur = (metaMap.get('guides') as SlideGuides | undefined) ?? { x: [], y: [] };
+      const next: SlideGuides = {
+        x: axis === 'x' ? [...(cur.x ?? []), pos] : [...(cur.x ?? [])],
+        y: axis === 'y' ? [...(cur.y ?? []), pos] : [...(cur.y ?? [])],
+      };
+      metaMap.set('guides', next);
+      setRulerGuides(next);
+    },
+    [canEdit, ydoc],
+  );
+
+  const handleMoveRulerGuide = useCallback(
+    (axis: 'x' | 'y', index: number, pos: number | null) => {
+      if (!canEdit) return;
+      const metaMap = ydoc.getMap<unknown>('meta');
+      const cur = (metaMap.get('guides') as SlideGuides | undefined) ?? { x: [], y: [] };
+      const list = [...(cur[axis] ?? [])];
+      if (index < 0 || index >= list.length) return;
+      if (pos === null) list.splice(index, 1);
+      else list[index] = pos;
+      const next: SlideGuides = { ...cur, [axis]: list };
+      metaMap.set('guides', next);
+      setRulerGuides(next);
+    },
+    [canEdit, ydoc],
+  );
 
   useEffect(() => {
     if (activeSlide) {
@@ -819,12 +1119,14 @@ function SlidesEditorInner({
   };
 
   const deleteSelectedElement = () => {
-    if (!canEdit || !selectedElId) return;
+    if (!canEdit || selectedElIds.length === 0) return;
+    const toRemove = new Set(selectedElIds);
     updateSlideAt(activeSlideIdx, (s) => ({
       ...s,
-      elements: s.elements.filter((el) => el.id !== selectedElId),
+      elements: s.elements.filter((el) => !toRemove.has(el.id)),
     }));
-    setSelectedElId(null);
+    smartDupRef.current = null;
+    setSelectedElIds([]);
   };
 
   const shiftZOrder = (dir: 'front' | 'back' | 'forward' | 'backward') => {
@@ -905,13 +1207,17 @@ function SlidesEditorInner({
       shape: variant,
       x: isCircle ? 320 : 240,
       y: 160,
-      w: isCircle ? 140 : variant === 'arrow' ? 220 : 200,
-      h: isCircle ? 140 : variant === 'arrow' ? 84 : 120,
+      w: isCircle ? 140 : variant === 'arrow' ? 220 : variant === 'callout' ? 220 : 200,
+      h: isCircle ? 140 : variant === 'arrow' ? 84 : variant === 'callout' ? 110 : 120,
       rotation: 0,
       z: 10,
       style: isCircle
         ? { fill: theme.surface, stroke: theme.accent, strokeWidth: 2 }
-        : { fill: theme.accent, radius: variant === 'rounded' ? 10 : 0 },
+        : variant === 'arrow'
+          ? { fill: theme.accent, arrowHeadRatio: 0.35 }
+          : variant === 'callout'
+            ? { fill: '#FEEFC3', stroke: theme.accent, strokeWidth: 2, radius: 12, calloutTailX: 0.25, calloutTailY: 1.28 }
+            : { fill: theme.accent, radius: variant === 'rounded' ? 10 : 0 },
     });
   };
 
@@ -1167,12 +1473,38 @@ function SlidesEditorInner({
 
   const duplicateSelectedElement = () => {
     if (!canEdit || !selectedEl || !activeSlide) return;
-    addElement({
+    const offset = computeNextDuplicateOffset(smartDupRef.current, selectedEl.id);
+    if (selectedElIds.length > 1) {
+      const clones = activeSlide.elements
+        .filter((el) => selectedElIds.includes(el.id))
+        .map((el, i) => ({
+          ...el,
+          id: uid('el'),
+          x: el.x + offset.x,
+          y: el.y + offset.y,
+          z: activeSlide.elements.reduce((m, e) => Math.max(m, e.z), 0) + 1 + i,
+          style: { ...el.style },
+        }));
+      updateSlideAt(activeSlideIdx, (s) => ({ ...s, elements: [...s.elements, ...clones] }));
+      setSelectedElIds(clones.map((c) => c.id));
+      return;
+    }
+    const cloneId = uid('el');
+    const clone: SlideElement = {
       ...selectedEl,
-      id: uid('el'),
-      x: selectedEl.x + 24,
-      y: selectedEl.y + 24,
-    });
+      id: cloneId,
+      x: selectedEl.x + offset.x,
+      y: selectedEl.y + offset.y,
+      style: { ...selectedEl.style },
+    };
+    smartDupRef.current = recordDuplicateCreated(
+      smartDupRef.current,
+      selectedEl.id,
+      { x: selectedEl.x, y: selectedEl.y },
+      cloneId,
+      offset,
+    );
+    addElement(clone);
   };
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1203,86 +1535,310 @@ function SlidesEditorInner({
     reader.readAsDataURL(file);
   };
 
-  // Drag / Resize / Rotate handlers
+  // Zero-lag imperative 60fps Drag / OBB Resize / Vector Rotate / Shape-Param / Marquee handlers
+  const handleSelectElement = useCallback(
+    (id: string, additive = false) => {
+      setEditingElId((cur) => (cur && cur !== id ? null : cur));
+      if (additive) {
+        setSelectedElIds((prev) =>
+          prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+        );
+        smartDupRef.current = null;
+      } else {
+        setSelectedElIds((prev) => (prev.length > 1 && prev.includes(id) ? prev : [id]));
+        smartDupRef.current = reconcileSmartDuplicateSelection(smartDupRef.current, id);
+      }
+    },
+    [],
+  );
+
   const handleDragEl = (e: React.PointerEvent, el: SlideElement) => {
-    if (!canEdit) return;
+    if (!canEdit || !activeSlide) return;
     const scale = viewSettings.zoom === 'fit' ? canvasScale : viewSettings.zoom / 100;
     const startX = e.clientX;
     const startY = e.clientY;
-    const origX = el.x;
-    const origY = el.y;
+
+    const movingIds = selectedElIds.includes(el.id) ? selectedElIds : [el.id];
+    const movingSet = new Set(movingIds);
+    const movingEls = activeSlide.elements.filter((item) => movingSet.has(item.id));
+    const siblings = activeSlide.elements.filter((item) => !movingSet.has(item.id));
+    const origins = new Map<string, { x: number; y: number }>();
+    for (const item of movingEls) origins.set(item.id, { x: item.x, y: item.y });
+
+    let lastDx = 0;
+    let lastDy = 0;
+    let moved = false;
 
     const onMove = (ev: PointerEvent) => {
-      let nx = origX + (ev.clientX - startX) / scale;
-      let ny = origY + (ev.clientY - startY) / scale;
-      const guides: { x?: number; y?: number } = {};
+      const rawDx = (ev.clientX - startX) / scale;
+      const rawDy = (ev.clientY - startY) / scale;
+      const constrained = constrainDragAxis(rawDx, rawDy, ev.shiftKey);
+      let dx = constrained.x;
+      let dy = constrained.y;
 
-      // Snap to canvas center lines when enabled
-      if (viewSettings.snapToGrid) {
-        if (Math.abs(nx + el.w / 2 - SLIDE_WIDTH / 2) < 8) {
-          nx = SLIDE_WIDTH / 2 - el.w / 2;
-          guides.x = SLIDE_WIDTH / 2;
-        }
-        if (Math.abs(ny + el.h / 2 - SLIDE_HEIGHT / 2) < 8) {
-          ny = SLIDE_HEIGHT / 2 - el.h / 2;
-          guides.y = SLIDE_HEIGHT / 2;
+      const primaryBox = getElementAABB({
+        ...el,
+        x: el.x + dx,
+        y: el.y + dy,
+      });
+
+      const snap = computeSnap({
+        movingBox: primaryBox,
+        siblings,
+        slideWidth: SLIDE_WIDTH,
+        slideHeight: SLIDE_HEIGHT,
+        scale,
+        rulerGuides: viewSettings.showGuides ? rulerGuides : undefined,
+        enabled: viewSettings.snapToGrid,
+      });
+
+      dx += snap.dx;
+      dy += snap.dy;
+      lastDx = dx;
+      lastDy = dy;
+      if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) moved = true;
+
+      for (const item of movingEls) {
+        const node = elNodeRefs.current.get(item.id);
+        const orig = origins.get(item.id);
+        if (node && orig) {
+          node.style.left = `${orig.x + dx}px`;
+          node.style.top = `${orig.y + dy}px`;
         }
       }
-      setSnapGuides(guides);
-      updateElement(el.id, { x: Math.round(nx), y: Math.round(ny) });
+
+      renderSnapOverlay(snapOverlayRef.current, snap.guides);
+      emitThrottledPointer(el.x + dx + el.w / 2, el.y + dy + el.h / 2, el.id);
     };
+
     const onUp = () => {
-      setSnapGuides({});
+      renderSnapOverlay(snapOverlayRef.current, []);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+
+      if (!moved) return;
+
+      const roundedDx = Math.round(lastDx);
+      const roundedDy = Math.round(lastDy);
+      updateSlideAt(activeSlideIdx, (s) => ({
+        ...s,
+        elements: s.elements.map((item) => {
+          const orig = origins.get(item.id);
+          if (!orig) return item;
+          return { ...item, x: orig.x + roundedDx, y: orig.y + roundedDy };
+        }),
+      }));
+
+      if (movingEls.length === 1) {
+        smartDupRef.current = recordPostDuplicateMove(smartDupRef.current, el.id, {
+          x: el.x + roundedDx,
+          y: el.y + roundedDy,
+        });
+      }
     };
+
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
   };
 
-  const handleResizeEl = (e: React.PointerEvent, el: SlideElement, handle: string) => {
-    if (!canEdit) return;
+  const handleResizeEl = (e: React.PointerEvent, el: SlideElement, handle: ResizeHandle) => {
+    if (!canEdit || !activeSlide) return;
     const scale = viewSettings.zoom === 'fit' ? canvasScale : viewSettings.zoom / 100;
     const startX = e.clientX;
     const startY = e.clientY;
     const orig = { x: el.x, y: el.y, w: el.w, h: el.h };
+    const node = elNodeRefs.current.get(el.id) ?? null;
+    const siblings = activeSlide.elements.filter((item) => item.id !== el.id);
+    let latestRect = orig;
 
     const onMove = (ev: PointerEvent) => {
-      const dx = (ev.clientX - startX) / scale;
-      const dy = (ev.clientY - startY) / scale;
-      let { x, y, w, h } = orig;
-      if (handle.includes('e')) w = Math.max(24, orig.w + dx);
-      if (handle.includes('s')) h = Math.max(16, orig.h + dy);
-      if (handle.includes('w')) {
-        w = Math.max(24, orig.w - dx);
-        x = orig.x + (orig.w - w);
+      const worldDx = (ev.clientX - startX) / scale;
+      const worldDy = (ev.clientY - startY) / scale;
+      let next = computeOBBResize({
+        orig,
+        rotationDeg: el.rotation || 0,
+        handle,
+        worldDx,
+        worldDy,
+        lockAspect: ev.shiftKey,
+        minW: 24,
+        minH: el.type === 'line' ? 4 : 16,
+      });
+
+      // Apply 5px screen-space edge snapping on unrotated elements
+      if (!el.rotation && viewSettings.snapToGrid && !ev.shiftKey) {
+        const snap = computeSnap({
+          movingBox: next,
+          siblings,
+          slideWidth: SLIDE_WIDTH,
+          slideHeight: SLIDE_HEIGHT,
+          scale,
+          rulerGuides: viewSettings.showGuides ? rulerGuides : undefined,
+          enabled: true,
+        });
+        renderSnapOverlay(snapOverlayRef.current, snap.guides);
+        if (snap.dx !== 0) {
+          if (handle.includes('e')) next = { ...next, w: Math.max(24, next.w + snap.dx) };
+          else if (handle.includes('w')) next = { ...next, x: next.x + snap.dx, w: Math.max(24, next.w - snap.dx) };
+        }
+        if (snap.dy !== 0) {
+          if (handle.includes('s')) next = { ...next, h: Math.max(16, next.h + snap.dy) };
+          else if (handle.includes('n')) next = { ...next, y: next.y + snap.dy, h: Math.max(16, next.h - snap.dy) };
+        }
+      } else {
+        renderSnapOverlay(snapOverlayRef.current, []);
       }
-      if (handle.includes('n')) {
-        h = Math.max(16, orig.h - dy);
-        y = orig.y + (orig.h - h);
+
+      latestRect = next;
+      if (node) {
+        node.style.left = `${next.x}px`;
+        node.style.top = `${next.y}px`;
+        node.style.width = `${next.w}px`;
+        node.style.height = `${next.h}px`;
+        applyShapeSvgGeometry(node, el, next.w, next.h);
       }
-      updateElement(el.id, { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) });
+      emitThrottledPointer(next.x + next.w, next.y + next.h, el.id);
     };
+
     const onUp = () => {
+      renderSnapOverlay(snapOverlayRef.current, []);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      if (
+        Math.abs(latestRect.x - orig.x) > 0.1 ||
+        Math.abs(latestRect.y - orig.y) > 0.1 ||
+        Math.abs(latestRect.w - orig.w) > 0.1 ||
+        Math.abs(latestRect.h - orig.h) > 0.1
+      ) {
+        updateElement(el.id, {
+          x: Math.round(latestRect.x * 10) / 10,
+          y: Math.round(latestRect.y * 10) / 10,
+          w: Math.round(latestRect.w * 10) / 10,
+          h: Math.round(latestRect.h * 10) / 10,
+        });
+      }
     };
+
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
   };
 
   const handleRotateEl = (e: React.PointerEvent, el: SlideElement) => {
     if (!canEdit) return;
-    const startX = e.clientX;
+    const node = elNodeRefs.current.get(el.id) ?? null;
+    if (!node) return;
+    const rect = node.getBoundingClientRect();
+    const centerClientX = rect.left + rect.width / 2;
+    const centerClientY = rect.top + rect.height / 2;
+    const startPointerAngleRad = Math.atan2(e.clientY - centerClientY, e.clientX - centerClientX);
     const origRot = el.rotation || 0;
+    let latestRot = origRot;
+
     const onMove = (ev: PointerEvent) => {
-      const angle = Math.round(origRot + (ev.clientX - startX) * 0.8);
-      updateElement(el.id, { rotation: angle });
+      latestRot = computeVectorRotation({
+        origRotationDeg: origRot,
+        startPointerAngleRad,
+        centerClientX,
+        centerClientY,
+        pointerClientX: ev.clientX,
+        pointerClientY: ev.clientY,
+        snap15: ev.shiftKey,
+      });
+      node.style.transform = `rotate(${latestRot}deg)`;
+      emitThrottledPointer(el.x + el.w / 2, el.y + el.h / 2, el.id);
     };
+
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      if (Math.abs(latestRot - origRot) > 0.05) {
+        updateElement(el.id, { rotation: latestRot });
+      }
     };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const handleShapeParamStart = (e: React.PointerEvent, el: SlideElement, kind: ShapeParamKind) => {
+    if (!canEdit) return;
+    const node = elNodeRefs.current.get(el.id) ?? null;
+    const handle = getShapeParamHandle(el);
+    if (!node || !handle) return;
+    const scale = viewSettings.zoom === 'fit' ? canvasScale : viewSettings.zoom / 100;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const rad = (el.rotation || 0) * DEG_TO_RAD;
+    let latestPatch: Partial<SlideElement['style']> | null = null;
+
+    const onMove = (ev: PointerEvent) => {
+      const worldDx = (ev.clientX - startX) / scale;
+      const worldDy = (ev.clientY - startY) / scale;
+      const localDelta = worldToLocal(worldDx, worldDy, rad);
+      const localX = handle.x + localDelta.x;
+      const localY = handle.y + localDelta.y;
+      latestPatch = computeShapeParamFromLocalPoint(el, kind, localX, localY);
+      applyShapeSvgGeometry(node, el, el.w, el.h, latestPatch);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      if (latestPatch) {
+        updateElementStyle(el.id, latestPatch);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const handleCanvasMarqueeStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!canEdit || !activeSlide || e.button !== 0) return;
+    const scale = viewSettings.zoom === 'fit' ? canvasScale : viewSettings.zoom / 100;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const startPt = {
+      x: (e.clientX - rect.left) / scale,
+      y: (e.clientY - rect.top) / scale,
+    };
+    const marqueeEl = marqueeRef.current;
+    let didDrag = false;
+
+    const onMove = (ev: PointerEvent) => {
+      const curPt = {
+        x: Math.max(0, Math.min(SLIDE_WIDTH, (ev.clientX - rect.left) / scale)),
+        y: Math.max(0, Math.min(SLIDE_HEIGHT, (ev.clientY - rect.top) / scale)),
+      };
+      const box = normalizeRect(startPt, curPt);
+      if (box.w > 4 || box.h > 4) {
+        didDrag = true;
+        if (marqueeEl) {
+          marqueeEl.classList.remove('hidden');
+          marqueeEl.style.left = `${box.x}px`;
+          marqueeEl.style.top = `${box.y}px`;
+          marqueeEl.style.width = `${box.w}px`;
+          marqueeEl.style.height = `${box.h}px`;
+        }
+      }
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      if (marqueeEl) marqueeEl.classList.add('hidden');
+      if (!didDrag) return;
+      marqueeSkipClearRef.current = true;
+      const endPt = {
+        x: Math.max(0, Math.min(SLIDE_WIDTH, (ev.clientX - rect.left) / scale)),
+        y: Math.max(0, Math.min(SLIDE_HEIGHT, (ev.clientY - rect.top) / scale)),
+      };
+      const box = normalizeRect(startPt, endPt);
+      const hits = computeMarqueeSelection(activeSlide.elements, box);
+      setSelectedElIds(hits);
+      setEditingElId(null);
+      smartDupRef.current = null;
+    };
+
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
   };
@@ -1342,18 +1898,27 @@ function SlidesEditorInner({
         }
       }
 
-      if (editingElId || !selectedEl || !canEdit || inInput) return;
+      if (editingElId || selectedElIds.length === 0 || !canEdit || inInput) return;
       const step = e.shiftKey ? 10 : 2;
-      if (e.key === 'ArrowRight') { e.preventDefault(); updateElement(selectedEl.id, { x: selectedEl.x + step }); }
-      else if (e.key === 'ArrowLeft') { e.preventDefault(); updateElement(selectedEl.id, { x: selectedEl.x - step }); }
-      else if (e.key === 'ArrowDown') { e.preventDefault(); updateElement(selectedEl.id, { y: selectedEl.y + step }); }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); updateElement(selectedEl.id, { y: selectedEl.y - step }); }
+      const nudge = (dx: number, dy: number) => {
+        const moveSet = new Set(selectedElIds);
+        updateSlideAt(activeSlideIdx, (s) => ({
+          ...s,
+          elements: s.elements.map((item) =>
+            moveSet.has(item.id) ? { ...item, x: item.x + dx, y: item.y + dy } : item,
+          ),
+        }));
+      };
+      if (e.key === 'ArrowRight') { e.preventDefault(); nudge(step, 0); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); nudge(-step, 0); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); nudge(0, step); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); nudge(0, -step); }
       else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelectedElement(); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editingElId, selectedEl, canEdit, activeSlideIdx, docId, viewSettings.gridView]);
+  }, [editingElId, selectedEl, selectedElIds, canEdit, activeSlideIdx, docId, viewSettings.gridView]);
 
   const effectiveScale = viewSettings.zoom === 'fit' ? canvasScale : viewSettings.zoom / 100;
 
@@ -1603,6 +2168,16 @@ function SlidesEditorInner({
       <button
         type="button"
         disabled={!canEdit}
+        onClick={() => handleAddShape('callout')}
+        aria-label="Add callout"
+        title="Callout"
+        className="p-1.5 rounded-full text-[#444746] hover:bg-[#EAE1D4] disabled:opacity-35"
+      >
+        <MessageSquare className="w-4 h-4" />
+      </button>
+      <button
+        type="button"
+        disabled={!canEdit}
         onClick={() =>
           addElement({
             id: uid('el'),
@@ -1828,9 +2403,19 @@ function SlidesEditorInner({
                 } ${s.skipped ? 'opacity-55 grayscale-[40%]' : ''}`}
                 style={{ width: 150, height: 84 }}
               >
-                <div style={{ transform: 'scale(0.15625)', transformOrigin: 'top left', width: SLIDE_WIDTH, height: SLIDE_HEIGHT, pointerEvents: 'none' }}>
-                  <SlideSurface slide={s} themeBackground={theme.background} />
-                </div>
+                {thumbUrls[s.id] ? (
+                  <img
+                    src={thumbUrls[s.id]}
+                    alt={`Slide ${idx + 1} preview`}
+                    draggable={false}
+                    className="w-full h-full object-cover pointer-events-none select-none"
+                  />
+                ) : (
+                  <div
+                    style={{ backgroundColor: s.background ?? theme.background }}
+                    className="w-full h-full pointer-events-none"
+                  />
+                )}
                 {s.skipped && (
                   <div className="absolute inset-0 flex items-center justify-center bg-black/25 pointer-events-none">
                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900/80 text-white text-[10px] font-medium">
@@ -1877,8 +2462,13 @@ function SlidesEditorInner({
         <div
           ref={stageRef}
           onPointerDown={() => {
-            setSelectedElId(null);
+            if (marqueeSkipClearRef.current) {
+              marqueeSkipClearRef.current = false;
+              return;
+            }
+            setSelectedElIds([]);
             setEditingElId(null);
+            smartDupRef.current = null;
           }}
           data-testid="slides-canvas"
           className={`flex-1 min-h-0 overflow-auto p-5 ${viewSettings.gridView ? '' : 'flex items-center justify-center'}`}
@@ -1891,6 +2481,7 @@ function SlidesEditorInner({
                   <button
                     key={s.id}
                     type="button"
+                    data-testid={`grid-slide-${idx}`}
                     onClick={() => {
                       setActiveSlideIdx(idx);
                       updateViewSettings({ gridView: false });
@@ -1900,22 +2491,19 @@ function SlidesEditorInner({
                     } ${s.skipped ? 'opacity-60 grayscale-[30%]' : ''}`}
                   >
                     <div className="relative w-full aspect-video rounded-md overflow-hidden border border-black/10 bg-white">
-                      <div
-                        style={{
-                          transform: 'scale(0.28)',
-                          transformOrigin: 'top left',
-                          width: SLIDE_WIDTH,
-                          height: SLIDE_HEIGHT,
-                          pointerEvents: 'none',
-                        }}
-                      >
-                        <SlideSurface
-                          slide={s}
-                          themeBackground={theme.background}
-                          slideNumber={idx + 1}
-                          showSlideNumber={viewSettings.showSlideNumbers}
+                      {thumbUrls[s.id] ? (
+                        <img
+                          src={thumbUrls[s.id]}
+                          alt={`Slide ${idx + 1}`}
+                          draggable={false}
+                          className="w-full h-full object-cover pointer-events-none select-none"
                         />
-                      </div>
+                      ) : (
+                        <div
+                          style={{ backgroundColor: s.background ?? theme.background }}
+                          className="w-full h-full pointer-events-none"
+                        />
+                      )}
                       {s.skipped && (
                         <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-slate-900/80 text-white text-[10px] font-medium">
                           {t('slidesSkippedLabel')}
@@ -1934,38 +2522,57 @@ function SlidesEditorInner({
             </div>
           ) : (
             activeSlide && (
-              <div
-                key={`${activeSlide.id}-${transitionPreviewKey}`}
-                style={{
-                  width: SLIDE_WIDTH * effectiveScale,
-                  height: SLIDE_HEIGHT * effectiveScale,
-                  ['--wd-tr-dur' as string]: `${activeTransition.durationMs}ms`,
-                }}
-                className={`relative shadow-[0_2px_14px_rgba(31,31,31,0.12)] rounded-md overflow-hidden bg-white shrink-0 ${transitionClass}`}
-              >
-                <div style={{ transform: `scale(${effectiveScale})`, transformOrigin: 'top left' }}>
-                  <SlideSurface
-                    slide={activeSlide}
-                    themeBackground={theme.background}
-                    interactive={canEdit}
-                    selectedId={selectedElId}
-                    editingId={editingElId}
-                    onSelect={(id) => {
-                      setSelectedElId(id);
-                      if (id !== editingElId) setEditingElId(null);
-                    }}
-                    onStartEdit={(id) => setEditingElId(id)}
-                    onTextChange={(id, text) => updateElement(id, { text })}
-                    onTableCellChange={handleTableCellChange}
-                    onPointerDownEl={handleDragEl}
-                    onResizeStart={handleResizeEl}
-                    onRotateStart={handleRotateEl}
-                    onContextMenuEl={(e) => setElCtxMenu({ open: true, x: e.clientX, y: e.clientY })}
-                    snapGuides={snapGuides}
-                    showGuides={viewSettings.showGuides}
-                    slideNumber={activeSlideIdx + 1}
-                    showSlideNumber={viewSettings.showSlideNumbers}
+              <div className="relative shrink-0">
+                {viewSettings.showGuides && (
+                  <SlideRulerGuides
+                    slideWidth={SLIDE_WIDTH}
+                    slideHeight={SLIDE_HEIGHT}
+                    scale={effectiveScale}
+                    guides={rulerGuides}
+                    canEdit={canEdit}
+                    onAddGuide={handleAddRulerGuide}
+                    onMoveGuide={handleMoveRulerGuide}
                   />
+                )}
+                <div
+                  key={`${activeSlide.id}-${transitionPreviewKey}`}
+                  style={{
+                    width: SLIDE_WIDTH * effectiveScale,
+                    height: SLIDE_HEIGHT * effectiveScale,
+                    ['--wd-tr-dur' as string]: `${activeTransition.durationMs}ms`,
+                    ...(viewSettings.showGuides
+                      ? { position: 'absolute', left: RULER_SIZE_PX, top: RULER_SIZE_PX }
+                      : {}),
+                  }}
+                  className={`relative shadow-[0_2px_14px_rgba(31,31,31,0.12)] rounded-md overflow-hidden bg-white shrink-0 ${transitionClass}`}
+                >
+                  <div style={{ transform: `scale(${effectiveScale})`, transformOrigin: 'top left' }}>
+                    <SlideSurface
+                      slide={activeSlide}
+                      themeBackground={theme.background}
+                      interactive={canEdit}
+                      selectedId={selectedElId}
+                      selectedIds={selectedElIds}
+                      editingId={editingElId}
+                      onSelect={handleSelectElement}
+                      onStartEdit={(id) => setEditingElId(id)}
+                      onTextChange={(id, text) => updateElement(id, { text })}
+                      onTableCellChange={handleTableCellChange}
+                      onPointerDownEl={handleDragEl}
+                      onResizeStart={handleResizeEl}
+                      onRotateStart={handleRotateEl}
+                      onShapeParamStart={handleShapeParamStart}
+                      onCanvasPointerDown={handleCanvasMarqueeStart}
+                      onContextMenuEl={(e) => setElCtxMenu({ open: true, x: e.clientX, y: e.clientY })}
+                      elNodeRefs={elNodeRefs}
+                      snapOverlayRef={snapOverlayRef}
+                      marqueeRef={marqueeRef}
+                      rulerGuides={rulerGuides}
+                      showGuides={viewSettings.showGuides}
+                      slideNumber={activeSlideIdx + 1}
+                      showSlideNumber={viewSettings.showSlideNumbers}
+                    />
+                  </div>
                 </div>
               </div>
             )
@@ -1996,9 +2603,17 @@ function SlidesEditorInner({
 
       {/* Hidden print-only full deck view for PDF export */}
       <div className="hidden print:block fixed inset-0 bg-white z-50">
-        {slides.map((s) => (
+        {slides.map((s, idx) => (
           <div key={s.id} className="print-slide-page">
-            <SlideSurface slide={s} themeBackground={theme.background} />
+            {thumbUrls[s.id] ? (
+              <img
+                src={thumbUrls[s.id]}
+                alt={`Slide ${idx + 1}`}
+                style={{ width: SLIDE_WIDTH, height: SLIDE_HEIGHT }}
+              />
+            ) : (
+              <SlideSurface slide={s} themeBackground={theme.background} />
+            )}
           </div>
         ))}
       </div>
@@ -2200,6 +2815,7 @@ function SlidesEditorInner({
                             { value: 'triangle', label: 'Triangle' },
                             { value: 'diamond', label: 'Diamond' },
                             { value: 'arrow', label: 'Arrow' },
+                            { value: 'callout', label: 'Callout' },
                           ]}
                         />
                       </div>

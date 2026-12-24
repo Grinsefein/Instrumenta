@@ -191,7 +191,7 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
     // Insert
     { id: 'slides.ins.img.upload', menuPath: ['insert', 'image', 'upload'], label: 'Upload from computer', order: 10, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: ctx.onOpenImageUpload },
     { id: 'slides.ins.text', menuPath: ['insert', 'text'], label: 'Text box', order: 20, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onAddTextBox('body') },
-    ...(([['rect', 'Rectangle'], ['rounded', 'Rounded rectangle'], ['ellipse', 'Circle / Oval'], ['triangle', 'Triangle'], ['diamond', 'Diamond'], ['arrow', 'Arrow']] as [ShapeVariant, string][]).map(([variant, label], i): ActionDefinition => ({
+    ...(([['rect', 'Rectangle'], ['rounded', 'Rounded rectangle'], ['ellipse', 'Circle / Oval'], ['triangle', 'Triangle'], ['diamond', 'Diamond'], ['arrow', 'Arrow'], ['callout', 'Callout']] as [ShapeVariant, string][]).map(([variant, label], i): ActionDefinition => ({
       id: `slides.ins.shape.${variant}`,
       menuPath: ['insert', 'shape', variant],
       label,

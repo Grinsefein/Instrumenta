@@ -407,7 +407,7 @@ export interface SheetMeta {
 
 // --- Slides Model ---
 export type SlideElementType = 'text' | 'shape' | 'image' | 'line' | 'table';
-export type ShapeVariant = 'rect' | 'rounded' | 'ellipse' | 'triangle' | 'arrow' | 'diamond';
+export type ShapeVariant = 'rect' | 'rounded' | 'ellipse' | 'triangle' | 'arrow' | 'diamond' | 'callout';
 export type SlideLayoutKind = 'title' | 'title-body' | 'two-col' | 'section' | 'blank';
 export type SlideTransitionKind = 'none' | 'fade' | 'slide' | 'flip' | 'zoom' | 'dissolve';
 
@@ -416,12 +416,20 @@ export interface SlideTransition {
   durationMs: number;
 }
 
+export interface SlideGuides {
+  x: number[];
+  y: number[];
+}
+
 export interface SlideElementStyle {
   fill?: string;
   stroke?: string;
   strokeWidth?: number;
   opacity?: number;
   radius?: number;
+  arrowHeadRatio?: number; // 0.15..0.85, fraction of width used by arrowhead
+  calloutTailX?: number; // 0..1 normalized X of tail tip
+  calloutTailY?: number; // 0.8..1.8 normalized Y of tail tip relative to height
   shadow?: boolean;
   color?: string;
   fontFamily?: string;
