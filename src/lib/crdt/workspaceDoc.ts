@@ -20,8 +20,9 @@ export function createWorkspaceSession(options: {
   token?: string;
   onStatus: (status: SyncStatus) => void;
   onAwareness: (users: AwarenessUser[]) => void;
+  onAuthError?: () => void;
 }): WorkspaceSession {
-  const { docId, user, role, token, onStatus, onAwareness } = options;
+  const { docId, user, role, token, onStatus, onAwareness, onAuthError } = options;
   const doc = new Y.Doc();
 
   let offlineMode = !navigator.onLine;
@@ -29,6 +30,8 @@ export function createWorkspaceSession(options: {
   let synced = false;
   let lastSavedAt: number | null = null;
   let lastError: string | null = null;
+  let connectionErrors = 0;
+  let authCheckInFlight = false;
 
   const emitStatus = () => {
     const snapshot: SyncStatus = {
@@ -42,10 +45,11 @@ export function createWorkspaceSession(options: {
     queueMicrotask(() => onStatus(snapshot));
   };
 
-  // Offline persistence in IndexedDB
+  // Offline persistence in IndexedDB scoped by authenticated account vs demo
+  const scopeKey = token && user.id ? user.id.replace(/[^a-zA-Z0-9_-]/g, '_') : 'demo';
   let persistence: IndexeddbPersistence | null = null;
   try {
-    persistence = new IndexeddbPersistence(`workdesk_doc_${docId}`, doc);
+    persistence = new IndexeddbPersistence(`workdesk_doc_${scopeKey}_${docId}`, doc);
     persistence.once('synced', () => {
       synced = true;
       emitStatus();
@@ -89,9 +93,33 @@ export function createWorkspaceSession(options: {
     connected = event.status === 'connected';
     if (connected) {
       lastError = null;
+      connectionErrors = 0;
       lastSavedAt = Date.now();
     }
     emitStatus();
+  };
+
+  const handleConnectionError = () => {
+    connectionErrors += 1;
+    lastError = 'Connection interrupted';
+    emitStatus();
+    if (token && !authCheckInFlight && connectionErrors >= 2) {
+      authCheckInFlight = true;
+      void fetch('/api/v1/auth/me', {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+        .then((res) => {
+          if (res.status === 401) {
+            onAuthError?.();
+          }
+        })
+        .catch(() => {
+          // Offline / network issue — keep retrying
+        })
+        .finally(() => {
+          authCheckInFlight = false;
+        });
+    }
   };
 
   const handleSync = (isSynced: boolean) => {
@@ -120,6 +148,7 @@ export function createWorkspaceSession(options: {
 
   provider.awareness.on('change', handleAwarenessChange);
   provider.on('status', handleStatus);
+  provider.on('connection-error', handleConnectionError);
   provider.on('sync', handleSync);
   doc.on('update', handleDocUpdate);
   window.addEventListener('online', handleOnline);
@@ -150,6 +179,7 @@ export function createWorkspaceSession(options: {
       window.removeEventListener('offline', handleOffline);
       provider.awareness.off('change', handleAwarenessChange);
       provider.off('status', handleStatus);
+      provider.off('connection-error', handleConnectionError);
       provider.off('sync', handleSync);
       doc.off('update', handleDocUpdate);
       provider.destroy();

@@ -3,7 +3,13 @@ import type { DocKind, DocRole, PermissionEntry } from '../../../src/lib/types.t
 import { isRoleAtLeast, isValidDocId } from '../../../src/lib/security/sanitize.ts';
 import type { UserRepository } from '../shared/index.ts';
 import type { WorkspaceStore } from '../store.ts';
-import { resolveDocRole, resolveIdentity, type Identity } from '../middleware/identity.ts';
+import {
+  canViewDocInList,
+  isRegisteredEmail,
+  resolveDocRole,
+  resolveIdentity,
+  type Identity,
+} from '../middleware/identity.ts';
 
 export interface DocsControllerDeps {
   store: WorkspaceStore;
@@ -53,7 +59,8 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     const search = typeof req.query.q === 'string' ? req.query.q.toLowerCase().trim() : '';
     const includeTrashed = req.query.trashed === '1';
 
-    let docs = store.listDocs();
+    const identity = resolveIdentity(req, users);
+    let docs = store.listDocs().filter((d) => canViewDocInList(store, users, d.id, identity));
     if (!includeTrashed) docs = docs.filter((d) => !d.trashed);
     if (kind && ['doc', 'sheet', 'slide', 'form'].includes(kind)) {
       docs = docs.filter((d) => d.kind === kind);
@@ -97,7 +104,11 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     }
     const identity = resolveIdentity(req, users);
     const role = resolveDocRole(store, users, id, identity);
-    res.json({ doc, role });
+    const sanitizedDoc =
+      isRegisteredEmail(doc.ownerEmail, users) && !isRoleAtLeast(role, 'editor')
+        ? { ...doc, sharedWith: [] }
+        : doc;
+    res.json({ doc: sanitizedDoc, role });
   });
 
   app.patch('/api/docs/:id', (req, res) => {
@@ -118,7 +129,10 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
 
   app.delete('/api/docs/:id', (req, res) => {
     const { id } = req.params;
-    if (!requireRole(req, res, id, 'editor')) return;
+    const meta = isValidDocId(id) ? store.getDocMeta(id) : null;
+    const requiredRole: DocRole =
+      meta && isRegisteredEmail(meta.ownerEmail, users) ? 'owner' : 'editor';
+    if (!requireRole(req, res, id, requiredRole)) return;
     const ok = store.deleteDocPermanent(id);
     if (!ok) {
       res.status(404).json({ error: 'Document not found' });
@@ -146,14 +160,17 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
 
   app.put('/api/docs/:id/permissions', (req, res) => {
     const { id } = req.params;
-    if (!requireRole(req, res, id, 'editor')) return;
+    const meta = isValidDocId(id) ? store.getDocMeta(id) : null;
+    const requiredRole: DocRole =
+      meta && isRegisteredEmail(meta.ownerEmail, users) ? 'owner' : 'editor';
+    if (!requireRole(req, res, id, requiredRole)) return;
     const { sharedWith } = req.body ?? {};
     if (!Array.isArray(sharedWith)) {
       res.status(400).json({ error: 'sharedWith must be an array' });
       return;
     }
     const sanitized: PermissionEntry[] = sharedWith
-      .filter((p) => p && typeof p.email === 'string' && ['owner', 'editor', 'commenter', 'viewer'].includes(p.role))
+      .filter((p) => p && typeof p.email === 'string' && ['editor', 'commenter', 'viewer'].includes(p.role))
       .map((p) => ({
         email: p.email.trim().slice(0, 120),
         name: typeof p.name === 'string' ? p.name.trim().slice(0, 80) : p.email.split('@')[0],
@@ -165,6 +182,7 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       res.status(404).json({ error: 'Document not found' });
       return;
     }
+    closeRoom(id);
     res.json({ doc: updated });
   });
 
@@ -174,6 +192,14 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     if (!isValidDocId(id)) {
       res.status(400).json({ error: 'Invalid document id' });
       return;
+    }
+    const meta = store.getDocMeta(id);
+    if (meta && isRegisteredEmail(meta.ownerEmail, users)) {
+      const identity = resolveIdentity(req, users);
+      if (!canViewDocInList(store, users, id, identity)) {
+        res.status(403).json({ error: 'Insufficient permissions for this document' });
+        return;
+      }
     }
     res.json({ versions: store.listSnapshots(id) });
   });
@@ -201,6 +227,14 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       res.status(400).json({ error: 'Invalid document id' });
       return;
     }
+    const meta = store.getDocMeta(id);
+    if (meta && isRegisteredEmail(meta.ownerEmail, users)) {
+      const identity = resolveIdentity(req, users);
+      if (!canViewDocInList(store, users, id, identity)) {
+        res.status(403).json({ error: 'Insufficient permissions for this document' });
+        return;
+      }
+    }
     const preview = store.getSnapshotContent(id, Number(snapshotId));
     if (!preview) {
       res.status(404).json({ error: 'Snapshot not found' });
@@ -227,6 +261,14 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     if (!isValidDocId(id)) {
       res.status(400).json({ error: 'Invalid document id' });
       return;
+    }
+    const meta = store.getDocMeta(id);
+    if (meta && isRegisteredEmail(meta.ownerEmail, users)) {
+      const identity = resolveIdentity(req, users);
+      if (!canViewDocInList(store, users, id, identity)) {
+        res.status(403).json({ error: 'Insufficient permissions for this document' });
+        return;
+      }
     }
     res.json({ threads: store.listComments(id) });
   });
@@ -267,7 +309,7 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     }
     const identity = resolveIdentity(req, users);
     const actor = actorForComment(identity, authorName, authorEmail, authorColor);
-    const thread = store.addCommentReply(threadId, {
+    const thread = store.addCommentReply(id, threadId, {
       authorName: actor.authorName,
       authorEmail: actor.authorEmail,
       authorColor: actor.authorColor,
@@ -288,7 +330,7 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       res.status(400).json({ error: 'Invalid status' });
       return;
     }
-    const thread = store.updateCommentStatus(threadId, status);
+    const thread = store.updateCommentStatus(id, threadId, status);
     if (!thread) {
       res.status(404).json({ error: 'Thread not found' });
       return;

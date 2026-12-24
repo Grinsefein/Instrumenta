@@ -2584,14 +2584,19 @@ export class WorkspaceStore {
     return this.db.doc_meta[id] ?? null;
   }
 
+  getExplicitRoleForUser(docId: string, email: string): DocRole | null {
+    const meta = this.getDocMeta(docId);
+    if (!meta || !email) return null;
+    if (email.toLowerCase() === meta.ownerEmail.toLowerCase()) return 'owner';
+    const match = meta.sharedWith.find((p) => p.email.toLowerCase() === email.toLowerCase());
+    return match ? match.role : null;
+  }
+
   getRoleForUser(docId: string, email: string): DocRole {
     const meta = this.getDocMeta(docId);
     if (!meta) return 'viewer';
-    if (email && email.toLowerCase() === meta.ownerEmail.toLowerCase()) return 'owner';
-    if (email) {
-      const match = meta.sharedWith.find((p) => p.email.toLowerCase() === email.toLowerCase());
-      if (match) return match.role;
-    }
+    const explicit = this.getExplicitRoleForUser(docId, email);
+    if (explicit) return explicit;
     // Default collaborative workspace access in demo mode allows editing unless explicitly restricted
     return 'editor';
   }
@@ -2875,10 +2880,52 @@ export class WorkspaceStore {
         dstSlides.push(restoredDoc.getArray<SlidePage>('slides').toArray());
         const dstMeta = live.getMap('meta');
         const srcMeta = restoredDoc.getMap('meta');
+        for (const k of Array.from(dstMeta.keys())) {
+          if (!srcMeta.has(k)) dstMeta.delete(k);
+        }
         srcMeta.forEach((v, k) => dstMeta.set(k, v));
       } else {
-        // For Docs, store restored state snapshot update
-        Y.applyUpdate(live, state);
+        // Clone restored XML nodes & meta cleanly because Y.applyUpdate onto the live doc is a CRDT no-op for old versions
+        const cloneXmlNode = (node: unknown): Y.XmlElement | Y.XmlText | null => {
+          if (node instanceof Y.XmlText) {
+            const copy = new Y.XmlText();
+            const delta = node.toDelta();
+            if (Array.isArray(delta) && delta.length > 0) copy.applyDelta(delta);
+            return copy;
+          }
+          if (node instanceof Y.XmlElement) {
+            const copy = new Y.XmlElement(node.nodeName);
+            const attrs = node.getAttributes();
+            for (const [k, v] of Object.entries(attrs)) {
+              if (v !== undefined) copy.setAttribute(k, v as never);
+            }
+            const children: (Y.XmlElement | Y.XmlText)[] = [];
+            node.toArray().forEach((child) => {
+              const cloned = cloneXmlNode(child);
+              if (cloned) children.push(cloned);
+            });
+            if (children.length > 0) copy.insert(0, children);
+            return copy;
+          }
+          return null;
+        };
+
+        const dstFrag = live.getXmlFragment('default');
+        const srcFrag = restoredDoc.getXmlFragment('default');
+        if (dstFrag.length > 0) dstFrag.delete(0, dstFrag.length);
+        const clonedNodes: (Y.XmlElement | Y.XmlText)[] = [];
+        srcFrag.toArray().forEach((child) => {
+          const cloned = cloneXmlNode(child);
+          if (cloned) clonedNodes.push(cloned);
+        });
+        if (clonedNodes.length > 0) dstFrag.insert(0, clonedNodes);
+
+        const dstMeta = live.getMap('meta');
+        const srcMeta = restoredDoc.getMap('meta');
+        for (const k of Array.from(dstMeta.keys())) {
+          if (!srcMeta.has(k)) dstMeta.delete(k);
+        }
+        srcMeta.forEach((v, k) => dstMeta.set(k, v));
       }
     }, 'restore-snapshot');
 
@@ -2960,9 +3007,13 @@ export class WorkspaceStore {
     return thread;
   }
 
-  addCommentReply(threadId: string, input: { authorName: string; authorEmail: string; authorColor: string; body: string }): CommentThread | null {
+  addCommentReply(
+    docId: string,
+    threadId: string,
+    input: { authorName: string; authorEmail: string; authorColor: string; body: string },
+  ): CommentThread | null {
     const thread = this.db.comment_thread[threadId];
-    if (!thread) return null;
+    if (!thread || thread.docId !== docId) return null;
     thread.comments.push({
       id: `c_${crypto.randomBytes(5).toString('hex')}`,
       threadId,
@@ -2976,9 +3027,9 @@ export class WorkspaceStore {
     return thread;
   }
 
-  updateCommentStatus(threadId: string, status: 'open' | 'resolved'): CommentThread | null {
+  updateCommentStatus(docId: string, threadId: string, status: 'open' | 'resolved'): CommentThread | null {
     const thread = this.db.comment_thread[threadId];
-    if (!thread) return null;
+    if (!thread || thread.docId !== docId) return null;
     thread.status = status;
     this.schedulePersist();
     return thread;
@@ -3177,7 +3228,8 @@ export class WorkspaceStore {
 
       // Refresh headers on row 0
       headers.forEach((h, c) => {
-        tabCells!.set(`0:${c}`, { value: h, style: { bold: true, bg: '#F0EBF8', color: '#4A2591' } });
+        const safeHeader = /^[=+\-@\t\r]/.test(h) ? `'${h}` : h;
+        tabCells!.set(`0:${c}`, { value: safeHeader, style: { bold: true, bg: '#F0EBF8', color: '#4A2591' } });
       });
 
       // Find next empty row index
@@ -3188,7 +3240,8 @@ export class WorkspaceStore {
       });
       const targetRow = maxRow + 1;
       rowValues.forEach((val, c) => {
-        tabCells!.set(`${targetRow}:${c}`, { value: val });
+        const safeVal = /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
+        tabCells!.set(`${targetRow}:${c}`, { value: safeVal });
       });
     }, 'forms-sync');
 
@@ -3207,12 +3260,14 @@ export class WorkspaceStore {
       const cellsRoot = sheetDoc.getMap<Y.Map<unknown>>('cells');
       const tabCells = new Y.Map<unknown>();
       headers.forEach((h, c) => {
-        tabCells.set(`0:${c}`, { value: h, style: { bold: true, bg: '#F0EBF8', color: '#4A2591' } });
+        const safeHeader = /^[=+\-@\t\r]/.test(h) ? `'${h}` : h;
+        tabCells.set(`0:${c}`, { value: safeHeader, style: { bold: true, bg: '#F0EBF8', color: '#4A2591' } });
       });
       responses.forEach((resp, rIdx) => {
         const rowVals = buildSheetRowFromResponse(def, resp);
         rowVals.forEach((val, c) => {
-          tabCells.set(`${rIdx + 1}:${c}`, { value: val });
+          const safeVal = /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
+          tabCells.set(`${rIdx + 1}:${c}`, { value: safeVal });
         });
       });
       cellsRoot.set(tabId, tabCells);

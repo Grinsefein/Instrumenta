@@ -22,6 +22,14 @@ function EditorFallback() {
   );
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 export default function App() {
   const [pathname, setPathname] = useState<string>(() => window.location.pathname || '/');
 
@@ -36,10 +44,12 @@ export default function App() {
   }, []);
 
   const navigate = useCallback((nextPath: string) => {
-    if (window.location.pathname !== nextPath) {
+    const cleanPath = nextPath.split('?')[0] || '/';
+    const currentFull = `${window.location.pathname}${window.location.search}`;
+    if (currentFull !== nextPath) {
       window.history.pushState({}, '', nextPath);
     }
-    setPathname(nextPath);
+    setPathname(cleanPath);
   }, []);
 
   const renderRoute = () => {
@@ -48,7 +58,7 @@ export default function App() {
     if (presentPresenterMatch) {
       return (
         <Suspense fallback={<EditorFallback />}>
-          <PresentMode docId={decodeURIComponent(presentPresenterMatch[1])} presenterView onNavigate={navigate} />
+          <PresentMode docId={safeDecodeURIComponent(presentPresenterMatch[1])} presenterView onNavigate={navigate} />
         </Suspense>
       );
     }
@@ -57,7 +67,7 @@ export default function App() {
     if (presentMatch) {
       return (
         <Suspense fallback={<EditorFallback />}>
-          <PresentMode docId={decodeURIComponent(presentMatch[1])} onNavigate={navigate} />
+          <PresentMode docId={safeDecodeURIComponent(presentMatch[1])} onNavigate={navigate} />
         </Suspense>
       );
     }
@@ -66,7 +76,7 @@ export default function App() {
     if (docMatch) {
       return (
         <Suspense fallback={<EditorFallback />}>
-          <DocsEditor docId={decodeURIComponent(docMatch[1])} onNavigate={navigate} />
+          <DocsEditor docId={safeDecodeURIComponent(docMatch[1])} onNavigate={navigate} />
         </Suspense>
       );
     }
@@ -75,7 +85,7 @@ export default function App() {
     if (sheetMatch) {
       return (
         <Suspense fallback={<EditorFallback />}>
-          <SheetsEditor docId={decodeURIComponent(sheetMatch[1])} onNavigate={navigate} />
+          <SheetsEditor docId={safeDecodeURIComponent(sheetMatch[1])} onNavigate={navigate} />
         </Suspense>
       );
     }
@@ -84,7 +94,7 @@ export default function App() {
     if (slideMatch) {
       return (
         <Suspense fallback={<EditorFallback />}>
-          <SlidesEditor docId={decodeURIComponent(slideMatch[1])} onNavigate={navigate} />
+          <SlidesEditor docId={safeDecodeURIComponent(slideMatch[1])} onNavigate={navigate} />
         </Suspense>
       );
     }
@@ -93,7 +103,7 @@ export default function App() {
     if (formViewMatch) {
       return (
         <Suspense fallback={<EditorFallback />}>
-          <FormRespondentView docId={decodeURIComponent(formViewMatch[1])} onNavigate={navigate} />
+          <FormRespondentView docId={safeDecodeURIComponent(formViewMatch[1])} onNavigate={navigate} />
         </Suspense>
       );
     }
@@ -102,7 +112,7 @@ export default function App() {
     if (formMatch) {
       return (
         <Suspense fallback={<EditorFallback />}>
-          <FormsEditor docId={decodeURIComponent(formMatch[1])} onNavigate={navigate} />
+          <FormsEditor docId={safeDecodeURIComponent(formMatch[1])} onNavigate={navigate} />
         </Suspense>
       );
     }

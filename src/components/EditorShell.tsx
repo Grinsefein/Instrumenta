@@ -193,7 +193,7 @@ export function EditorShell({
             >
               <ChevronLeft className="w-5 h-5" />
             </button>
-            <KindGlyph kind={meta.kind} className="w-7 h-7 shrink-0" />
+            <KindGlyph kind={meta.kind} className="hidden sm:block w-7 h-7 shrink-0" />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1">
                 {editingTitle && canEdit ? (
@@ -452,13 +452,21 @@ export function EditorShell({
             <button
               type="button"
               onClick={() => setOfflineSheetOpen(true)}
-              aria-label={syncStatus.offlineMode ? t('reconnectNow') : t('offline')}
+              aria-label={
+                syncStatus.offlineMode
+                  ? t('reconnectNow')
+                  : syncStatus.connected
+                    ? t('synced')
+                    : t('syncing')
+              }
               className="sm:hidden p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5]"
             >
               {syncStatus.offlineMode ? (
                 <WifiOff className="w-4 h-4 text-amber-700" />
-              ) : (
+              ) : syncStatus.connected ? (
                 <Wifi className="w-4 h-4 text-[#137333]" />
+              ) : (
+                <WifiOff className="w-4 h-4 text-[#5F6368] animate-pulse" />
               )}
             </button>
 
@@ -495,11 +503,13 @@ export function EditorShell({
             <button
               type="button"
               onClick={onOpenShare}
+              aria-label={t('share')}
+              title={t('share')}
               style={{ backgroundColor: accent.primary }}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full hover:opacity-95 active:opacity-90 text-white text-[13px] font-medium transition-opacity whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
+              className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-4 py-2 rounded-full hover:opacity-95 active:opacity-90 text-white text-[13px] font-medium transition-opacity whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
             >
               <Share2 className="w-3.5 h-3.5" />
-              <span>{t('share')}</span>
+              <span className="hidden sm:inline">{t('share')}</span>
             </button>
           </div>
         </div>

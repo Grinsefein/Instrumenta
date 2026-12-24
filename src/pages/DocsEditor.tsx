@@ -473,13 +473,31 @@ function DocsEditorInner({
       if (patch.showLineNumbers !== undefined) setShowLineNumbers(patch.showLineNumbers);
       if (patch.spellcheckEnabled !== undefined) setSpellcheckEnabled(patch.spellcheckEnabled);
       if (patch.showRuler !== undefined) setShowRuler(patch.showRuler);
-      if (patch.showOutline !== undefined) setShowOutline(patch.showOutline);
+      if (patch.showOutline !== undefined) {
+        if (typeof window !== 'undefined' && window.innerWidth < 1024 && patch.showOutline) {
+          setShowOutline(false);
+        } else {
+          setShowOutline(patch.showOutline);
+        }
+      }
       if (patch.zenMode !== undefined) setZenMode(patch.zenMode);
       if (patch.showStatusBar !== undefined) setShowStatusBar(patch.showStatusBar);
       lastPaginationSigRef.current = '';
     },
     [session.doc]
   );
+
+  // Close outline sheet automatically when viewport shrinks below desktop breakpoint
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const handleChange = () => {
+      if (mq.matches) setShowOutline(false);
+    };
+    handleChange();
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
+  }, []);
 
   const commitRuler = (next: DocsRulerState) => {
     setRulerState(next);

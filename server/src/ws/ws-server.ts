@@ -35,6 +35,11 @@ interface Room {
   doc: Y.Doc;
   awareness: awarenessProtocol.Awareness;
   conns: Map<WebSocket, RoomConnection>;
+  onDocUpdate: (update: Uint8Array, origin: unknown) => void;
+  onAwarenessUpdate: (
+    changes: { added: number[]; updated: number[]; removed: number[] },
+    origin: unknown,
+  ) => void;
 }
 
 export interface WsHubOptions {
@@ -72,69 +77,82 @@ export function createWsHub(options: WsHubOptions): WsHub {
     const awareness = new awarenessProtocol.Awareness(doc);
     awareness.setLocalState(null);
 
-    const room: Room = { docId, doc, awareness, conns: new Map() };
-
-    doc.on('update', (update: Uint8Array, origin: unknown) => {
+    const onDocUpdate = (update: Uint8Array, origin: unknown) => {
+      const originWs =
+        origin instanceof WebSocket
+          ? origin
+          : origin && typeof origin === 'object' && 'ws' in origin
+            ? (origin as { ws: WebSocket }).ws
+            : null;
       const encoder = encoding.createEncoder();
       encoding.writeVarUint(encoder, MSG_SYNC);
       syncProtocol.writeUpdate(encoder, update);
       const message = encoding.toUint8Array(encoder);
       for (const [conn] of room.conns) {
-        if (conn !== origin) {
+        if (conn !== originWs) {
           sendBinary(conn, message);
         }
       }
       let originMeta = 'server';
       if (origin && typeof origin === 'object' && 'userName' in origin) {
         originMeta = String((origin as { userName: unknown }).userName);
-      } else if (origin instanceof WebSocket) {
-        originMeta = room.conns.get(origin)?.userName ?? 'server';
+      } else if (originWs) {
+        originMeta = room.conns.get(originWs)?.userName ?? 'server';
       }
       store.appendUpdate(docId, update, originMeta);
-    });
+    };
 
-    awareness.on(
-      'update',
-      (
-        { added, updated, removed }: { added: number[]; updated: number[]; removed: number[] },
-        origin: unknown,
-      ) => {
-        const changed = added.concat(updated, removed);
-        if (origin && origin instanceof WebSocket) {
-          const info = room.conns.get(origin);
-          if (info) {
-            for (const id of added) info.clientIds.add(id);
-            for (const id of removed) info.clientIds.delete(id);
-          }
+    const onAwarenessUpdate = (
+      { added, updated, removed }: { added: number[]; updated: number[]; removed: number[] },
+      origin: unknown,
+    ) => {
+      const changed = added.concat(updated, removed);
+      if (origin && origin instanceof WebSocket) {
+        const info = room.conns.get(origin);
+        if (info) {
+          for (const id of added) info.clientIds.add(id);
+          for (const id of removed) info.clientIds.delete(id);
         }
-        const encoder = encoding.createEncoder();
-        encoding.writeVarUint(encoder, MSG_AWARENESS);
-        encoding.writeVarUint8Array(
-          encoder,
-          awarenessProtocol.encodeAwarenessUpdate(awareness, changed),
-        );
-        const message = encoding.toUint8Array(encoder);
-        for (const [conn] of room.conns) {
-          if (conn !== origin) {
-            sendBinary(conn, message);
-          }
+      }
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, MSG_AWARENESS);
+      encoding.writeVarUint8Array(
+        encoder,
+        awarenessProtocol.encodeAwarenessUpdate(awareness, changed),
+      );
+      const message = encoding.toUint8Array(encoder);
+      for (const [conn] of room.conns) {
+        if (conn !== origin) {
+          sendBinary(conn, message);
         }
-      },
-    );
+      }
+    };
+
+    const room: Room = { docId, doc, awareness, conns: new Map(), onDocUpdate, onAwarenessUpdate };
+    doc.on('update', onDocUpdate);
+    awareness.on('update', onAwarenessUpdate);
 
     rooms.set(docId, room);
     return room;
   }
 
   server.on('upgrade', (request, socket, head) => {
-    const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
-    if (!url.pathname.startsWith('/ws/docs/')) {
-      if (url.pathname.startsWith('/ws/')) {
-        socket.destroy();
+    let url: URL;
+    let docId: string;
+    try {
+      url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+      if (!url.pathname.startsWith('/ws/docs/')) {
+        if (url.pathname.startsWith('/ws/')) {
+          socket.destroy();
+        }
+        return;
       }
+      docId = decodeURIComponent(url.pathname.slice('/ws/docs/'.length)).split('/')[0];
+    } catch {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      socket.destroy();
       return;
     }
-    const docId = decodeURIComponent(url.pathname.slice('/ws/docs/'.length)).split('/')[0];
     if (!isValidDocId(docId) || !store.getDocMeta(docId)) {
       socket.destroy();
       return;
@@ -309,14 +327,21 @@ export function createWsHub(options: WsHubOptions): WsHub {
     closeRoom(docId: string) {
       const room = rooms.get(docId);
       if (room) {
+        room.doc.off('update', room.onDocUpdate);
+        room.awareness.off('update', room.onAwarenessUpdate);
         for (const [ws] of room.conns) ws.terminate();
+        room.awareness.destroy();
         rooms.delete(docId);
       }
     },
     close() {
       for (const room of rooms.values()) {
+        room.doc.off('update', room.onDocUpdate);
+        room.awareness.off('update', room.onAwarenessUpdate);
         for (const [ws] of room.conns) ws.terminate();
+        room.awareness.destroy();
       }
+      rooms.clear();
       wss.close();
     },
   };

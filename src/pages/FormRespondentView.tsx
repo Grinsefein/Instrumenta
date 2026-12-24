@@ -42,7 +42,13 @@ function getOrCreateRespondentToken(): string {
   try {
     const existing = localStorage.getItem(TOKEN_STORAGE_KEY);
     if (existing && existing.length >= 16) return existing;
-    const tok = `ft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+    const raw =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID().replace(/-/g, '')
+        : Array.from(crypto.getRandomValues(new Uint8Array(16)))
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('');
+    const tok = `ft_${raw}`;
     localStorage.setItem(TOKEN_STORAGE_KEY, tok);
     return tok;
   } catch {

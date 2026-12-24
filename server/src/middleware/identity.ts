@@ -67,9 +67,23 @@ export function isRegisteredEmail(email: string, users: UserRepository): boolean
   return Boolean(users.getRecordByEmail(email));
 }
 
+export function canViewDocInList(
+  store: WorkspaceStore,
+  users: UserRepository,
+  docId: string,
+  identity: Identity,
+): boolean {
+  const meta = store.getDocMeta(docId);
+  if (!meta) return false;
+  if (!isRegisteredEmail(meta.ownerEmail, users)) return true;
+  if (identity.kind !== 'authenticated') return false;
+  return store.getExplicitRoleForUser(docId, identity.email) !== null;
+}
+
 /**
  * Resolves the caller's role for a document. Unauthenticated callers can never
- * own or edit documents owned by a registered account.
+ * own or edit documents owned by a registered account, and other registered
+ * accounts must be explicitly shared on a document to edit it.
  */
 export function resolveDocRole(
   store: WorkspaceStore,
@@ -79,10 +93,13 @@ export function resolveDocRole(
 ): DocRole {
   const meta = store.getDocMeta(docId);
   if (!meta) return 'viewer';
+  const ownerIsRegistered = isRegisteredEmail(meta.ownerEmail, users);
   if (identity.kind === 'authenticated') {
-    return store.getRoleForUser(docId, identity.email);
+    const explicit = store.getExplicitRoleForUser(docId, identity.email);
+    if (explicit) return explicit;
+    return ownerIsRegistered ? 'viewer' : 'editor';
   }
-  if (isRegisteredEmail(meta.ownerEmail, users)) {
+  if (ownerIsRegistered) {
     return 'viewer';
   }
   if (identity.kind === 'demo') {

@@ -292,45 +292,83 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   };
 
   const toggleStar = async (doc: DocMeta) => {
-    const next = !doc.starred;
+    const previous = doc.starred;
+    const next = !previous;
     setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, starred: next } : d)));
-    await apiFetch(`/api/docs/${doc.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ starred: next }),
-    });
+    try {
+      const res = await apiFetch(`/api/docs/${doc.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ starred: next }),
+      });
+      if (!res.ok) {
+        setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, starred: previous } : d)));
+        showSnackbar({ message: 'Could not update star status.', tone: 'error' });
+      }
+    } catch {
+      setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, starred: previous } : d)));
+      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
+    }
   };
 
   const duplicateDoc = async (doc: DocMeta) => {
-    const res = await apiFetch(`/api/docs/${doc.id}/duplicate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ actorName: user.name, actorEmail: user.email }),
-    });
-    if (res.ok) {
-      await fetchDocs();
-      showSnackbar({ message: `Duplicated “${doc.title}”.`, tone: 'success' });
+    try {
+      const res = await apiFetch(`/api/docs/${doc.id}/duplicate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actorName: user.name, actorEmail: user.email }),
+      });
+      if (res.ok) {
+        await fetchDocs();
+        showSnackbar({ message: `Duplicated “${doc.title}”.`, tone: 'success' });
+      } else {
+        showSnackbar({ message: 'Could not duplicate that file.', tone: 'error' });
+      }
+    } catch {
+      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
     }
   };
 
   const moveToTrash = async (doc: DocMeta) => {
-    const next = !doc.trashed;
+    const previous = doc.trashed;
+    const next = !previous;
     setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, trashed: next } : d)));
-    await apiFetch(`/api/docs/${doc.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trashed: next }),
-    });
-    showSnackbar({
-      message: next ? `Moved “${doc.title}” to Trash.` : `Restored “${doc.title}”.`,
-      tone: 'info',
-    });
+    try {
+      const res = await apiFetch(`/api/docs/${doc.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trashed: next }),
+      });
+      if (!res.ok) {
+        setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, trashed: previous } : d)));
+        showSnackbar({ message: 'Could not update file status.', tone: 'error' });
+        return;
+      }
+      showSnackbar({
+        message: next ? `Moved “${doc.title}” to Trash.` : `Restored “${doc.title}”.`,
+        tone: 'info',
+      });
+    } catch {
+      setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, trashed: previous } : d)));
+      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
+    }
   };
 
   const deleteForever = async (doc: DocMeta) => {
+    const snapshot = docs;
     setDocs((prev) => prev.filter((d) => d.id !== doc.id));
-    await apiFetch(`/api/docs/${doc.id}`, { method: 'DELETE' });
-    showSnackbar({ message: `Deleted “${doc.title}” permanently.`, tone: 'info' });
+    try {
+      const res = await apiFetch(`/api/docs/${doc.id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        setDocs(snapshot);
+        showSnackbar({ message: 'Only the owner can delete this file permanently.', tone: 'error' });
+        return;
+      }
+      showSnackbar({ message: `Deleted “${doc.title}” permanently.`, tone: 'info' });
+    } catch {
+      setDocs(snapshot);
+      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
+    }
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {

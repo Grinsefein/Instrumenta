@@ -210,8 +210,9 @@ function sanitizeIncomingDefinition(existing: FormDefinition, body: Record<strin
       const qz = obj.quiz as Record<string, unknown>;
       const feedbackUrlRaw = typeof qz.feedbackUrl === 'string' ? qz.feedbackUrl.trim().slice(0, 500) : '';
       const safeUrl = feedbackUrlRaw ? sanitizeUrl(feedbackUrlRaw) : '';
+      const rawPoints = Number(qz.points ?? 0);
       quiz = {
-        points: Math.max(0, Math.min(1000, Math.round(Number(qz.points ?? 0)))),
+        points: Number.isFinite(rawPoints) ? Math.max(0, Math.min(1000, Math.round(rawPoints))) : 0,
         correctAnswers: Array.isArray(qz.correctAnswers)
           ? qz.correctAnswers.map((a) => String(a ?? '').slice(0, 300)).filter(Boolean).slice(0, 50)
           : [],
@@ -282,6 +283,11 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
 
   function checkRateLimit(key: string): boolean {
     const now = Date.now();
+    if (submitBuckets.size > 1000) {
+      for (const [k, v] of submitBuckets) {
+        if (now >= v.resetAt) submitBuckets.delete(k);
+      }
+    }
     const bucket = submitBuckets.get(key);
     if (!bucket || now >= bucket.resetAt) {
       submitBuckets.set(key, { count: 1, resetAt: now + RATE_WINDOW_MS });
@@ -316,14 +322,14 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
     if (identity.kind === 'authenticated' && identity.user?.email) {
       return hashIdentifier(`user:${identity.user.email}`);
     }
-    if (email && isValidEmail(email)) {
-      return hashIdentifier(`email:${email}`);
-    }
     const token = typeof req.headers['x-form-respondent-token'] === 'string'
       ? req.headers['x-form-respondent-token']
       : '';
     if (token.trim().length >= 8 && token.trim().length <= 128) {
       return hashIdentifier(`tok:${token.trim()}`);
+    }
+    if (email && isValidEmail(email)) {
+      return hashIdentifier(`email:${email}`);
     }
     return '';
   }
@@ -430,8 +436,13 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       res.status(400).json({ error: 'Invalid form id' });
       return;
     }
+    const meta = store.getDocMeta(id);
     const def = store.getFormDefinition(id);
-    if (!def || !def.settings.allowResponseEdit) {
+    if (!meta || meta.kind !== 'form' || !def || meta.trashed) {
+      res.status(404).json({ error: 'Form not found.' });
+      return;
+    }
+    if (!def.settings.allowResponseEdit) {
       res.status(403).json({ error: 'Editing responses is disabled for this form.' });
       return;
     }
@@ -440,8 +451,9 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       res.status(404).json({ error: 'Response not found.' });
       return;
     }
-    const callerHash = resolveRespondentHash(req, existing.respondentEmail);
-    if (!existing.respondentTokenHash || existing.respondentTokenHash !== callerHash) {
+    // Never fall back to the stored email — require matching authenticated user or respondent token
+    const callerHash = resolveRespondentHash(req);
+    if (!existing.respondentTokenHash || !callerHash || existing.respondentTokenHash !== callerHash) {
       res.status(403).json({ error: 'You cannot edit this response.' });
       return;
     }

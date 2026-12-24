@@ -1,7 +1,8 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { createWorkspaceSession, type WorkspaceSession } from '../lib/crdt/workspaceDoc';
 import { getLocalUserProfile } from '../lib/userProfile';
-import { apiFetch, authUserToProfile, useAuth } from '../lib/auth';
+import { apiFetch, authUserToProfile, clearSession, useAuth } from '../lib/auth';
+import { useSnackbar } from '../components/expressive/SnackbarProvider';
 import type {
   AwarenessUser,
   CommentThread,
@@ -15,6 +16,7 @@ import type {
 
 export function useDocSession(docId: string) {
   const auth = useAuth();
+  const { showSnackbar } = useSnackbar();
   const localUserRef = useRef<UserProfile>(getLocalUserProfile());
   const user = useMemo<UserProfile>(
     () => (auth.user ? authUserToProfile(auth.user) : localUserRef.current),
@@ -104,6 +106,7 @@ export function useDocSession(docId: string) {
       token,
       onStatus: setSyncStatus,
       onAwareness: setAwarenessUsers,
+      onAuthError: clearSession,
     });
     setSession(ws);
     return () => {
@@ -116,123 +119,167 @@ export function useDocSession(docId: string) {
 
   const renameDoc = useCallback(
     async (title: string) => {
+      const previousTitle = meta?.title;
       setMeta((prev) => (prev ? { ...prev, title } : prev));
       try {
         const res = await apiFetch(`/api/docs/${docId}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title }),
+          body: JSON.stringify({ title, userEmail: user.email }),
         });
         if (res.ok) {
           const data = (await res.json()) as { doc: DocMeta };
           setMeta(data.doc);
+        } else {
+          if (previousTitle !== undefined) {
+            setMeta((prev) => (prev ? { ...prev, title: previousTitle } : prev));
+          }
+          showSnackbar({ message: 'Could not rename document.', tone: 'error' });
         }
       } catch {
         // Keep optimistic title while offline
       }
     },
-    [docId]
+    [docId, meta?.title, user.email, showSnackbar]
   );
 
   const toggleStar = useCallback(async () => {
     if (!meta) return;
-    const next = !meta.starred;
+    const previous = meta.starred;
+    const next = !previous;
     setMeta({ ...meta, starred: next });
     try {
-      await apiFetch(`/api/docs/${docId}`, {
+      const res = await apiFetch(`/api/docs/${docId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ starred: next }),
+        body: JSON.stringify({ starred: next, userEmail: user.email }),
       });
+      if (!res.ok) {
+        setMeta((prev) => (prev ? { ...prev, starred: previous } : prev));
+        showSnackbar({ message: 'Could not update star status.', tone: 'error' });
+      }
     } catch {
       // Keep optimistic toggle while offline
     }
-  }, [docId, meta]);
+  }, [docId, meta, user.email, showSnackbar]);
 
   const savePermissions = useCallback(
     async (sharedWith: PermissionEntry[]) => {
-      const res = await apiFetch(`/api/docs/${docId}/permissions`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sharedWith }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { doc: DocMeta };
-        setMeta(data.doc);
+      try {
+        const res = await apiFetch(`/api/docs/${docId}/permissions`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sharedWith, userEmail: user.email }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { doc: DocMeta };
+          setMeta(data.doc);
+        } else {
+          showSnackbar({
+            message: res.status === 403 ? 'Only the owner can change sharing settings.' : 'Could not update permissions.',
+            tone: 'error',
+          });
+        }
+      } catch {
+        showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
       }
     },
-    [docId]
+    [docId, user.email, showSnackbar]
   );
 
   const createComment = useCallback(
     async (body: string, anchorText: string, anchorRef?: string) => {
-      const res = await apiFetch(`/api/docs/${docId}/comments`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          body,
-          anchorText,
-          anchorRef,
-          authorName: user.name,
-          authorEmail: user.email,
-          authorColor: user.color,
-        }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { thread: CommentThread };
-        setThreads((prev) => [data.thread, ...prev]);
+      try {
+        const res = await apiFetch(`/api/docs/${docId}/comments`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            body,
+            anchorText,
+            anchorRef,
+            authorName: user.name,
+            authorEmail: user.email,
+            authorColor: user.color,
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { thread: CommentThread };
+          setThreads((prev) => [data.thread, ...prev]);
+        } else {
+          showSnackbar({ message: 'Could not post comment.', tone: 'error' });
+        }
+      } catch {
+        showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
       }
     },
-    [docId, user]
+    [docId, user, showSnackbar]
   );
 
   const replyComment = useCallback(
     async (threadId: string, body: string) => {
-      const res = await apiFetch(`/api/docs/${docId}/comments/${threadId}/replies`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          body,
-          authorName: user.name,
-          authorEmail: user.email,
-          authorColor: user.color,
-        }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { thread: CommentThread };
-        setThreads((prev) => prev.map((t) => (t.id === threadId ? data.thread : t)));
+      try {
+        const res = await apiFetch(`/api/docs/${docId}/comments/${threadId}/replies`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            body,
+            authorName: user.name,
+            authorEmail: user.email,
+            authorColor: user.color,
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { thread: CommentThread };
+          setThreads((prev) => prev.map((t) => (t.id === threadId ? data.thread : t)));
+        } else {
+          showSnackbar({ message: 'Could not post reply.', tone: 'error' });
+        }
+      } catch {
+        showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
       }
     },
-    [docId, user]
+    [docId, user, showSnackbar]
   );
 
   const toggleCommentStatus = useCallback(
     async (threadId: string, status: 'open' | 'resolved') => {
-      const res = await apiFetch(`/api/docs/${docId}/comments/${threadId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { thread: CommentThread };
-        setThreads((prev) => prev.map((t) => (t.id === threadId ? data.thread : t)));
+      try {
+        const res = await apiFetch(`/api/docs/${docId}/comments/${threadId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status, userEmail: user.email }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { thread: CommentThread };
+          setThreads((prev) => prev.map((t) => (t.id === threadId ? data.thread : t)));
+        } else {
+          showSnackbar({ message: 'Could not update comment status.', tone: 'error' });
+        }
+      } catch {
+        showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
       }
     },
-    [docId]
+    [docId, user.email, showSnackbar]
   );
 
   const saveNamedVersion = useCallback(
     async (name: string) => {
-      const res = await apiFetch(`/api/docs/${docId}/versions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, createdBy: user.name }),
-      });
-      if (res.ok) {
-        await loadVersions();
+      try {
+        const res = await apiFetch(`/api/docs/${docId}/versions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, actorName: user.name, userEmail: user.email }),
+        });
+        if (res.ok) {
+          await loadVersions();
+        } else {
+          showSnackbar({ message: 'Could not save version.', tone: 'error' });
+        }
+      } catch {
+        showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
       }
     },
-    [docId, user.name, loadVersions]
+    [docId, user.name, user.email, loadVersions, showSnackbar]
   );
 
   const previewVersion = useCallback(
@@ -247,16 +294,22 @@ export function useDocSession(docId: string) {
 
   const restoreVersion = useCallback(
     async (snapshotId: number) => {
-      const res = await apiFetch(`/api/docs/${docId}/versions/${snapshotId}/restore`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ actorName: user.name }),
-      });
-      if (res.ok) {
-        await loadVersions();
+      try {
+        const res = await apiFetch(`/api/docs/${docId}/versions/${snapshotId}/restore`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ actorName: user.name, userEmail: user.email }),
+        });
+        if (res.ok) {
+          await loadVersions();
+        } else {
+          showSnackbar({ message: 'Could not restore version.', tone: 'error' });
+        }
+      } catch {
+        showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
       }
     },
-    [docId, user.name, loadVersions]
+    [docId, user.name, user.email, loadVersions, showSnackbar]
   );
 
   const toggleOffline = useCallback(() => {
