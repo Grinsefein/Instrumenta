@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ExternalLink, GitCompareArrows } from 'lucide-react';
 import { ModalFrame } from '../shared/ModalFrame';
 
@@ -31,6 +31,15 @@ export function CompareDocsModal({
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ id: string; title: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setSelectedId('');
+      setBusy(false);
+      setResult(null);
+      setError(null);
+    }
+  }, [open]);
 
   if (!open) return null;
 

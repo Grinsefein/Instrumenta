@@ -974,6 +974,36 @@ export class WorkspaceStore {
     return chunks.join(' ').replace(/\s+/g, ' ').trim().slice(0, 4000);
   }
 
+  // Exact-case, newline-preserving plain-text extractor for document diffs & .txt export.
+  extractDocPlainText(docId: string): string {
+    const meta = this.getDocMeta(docId);
+    if (!meta) return '';
+    const live = this.liveDocs.get(docId);
+    let raw = '';
+    if (live) {
+      const frag = live.getXmlFragment('default');
+      if (frag.length > 0) {
+        raw = frag.toString();
+      } else {
+        raw = String(live.getMap('meta').get('seedHtml') ?? '');
+      }
+    }
+    if (!raw.trim()) return meta.plainTextPreview ?? '';
+    return raw
+      .replace(/<\s*br\s*\/?\s*>/gi, '\n')
+      .replace(/<\/\s*(?:p|div|h[1-6]|li|tr|blockquote|pre)\s*>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/&amp;/gi, '&')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
   getSearchableText(docId: string): string {
     const meta = this.getDocMeta(docId);
     if (!meta) return '';

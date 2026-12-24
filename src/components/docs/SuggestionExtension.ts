@@ -1,5 +1,5 @@
 import { Extension, Mark } from '@tiptap/core';
-import { Plugin, PluginKey, type EditorState, type Transaction } from '@tiptap/pm/state';
+import { Plugin, PluginKey, TextSelection, type EditorState, type Transaction } from '@tiptap/pm/state';
 import { Fragment, Slice, type Mark as PmMark, type Node as PmNode } from '@tiptap/pm/model';
 import { AddMarkStep, RemoveMarkStep, ReplaceStep } from '@tiptap/pm/transform';
 import type { EditorView } from '@tiptap/pm/view';
@@ -141,41 +141,90 @@ function planSuggestionDelete(doc: PmNode, from: number, to: number, author: Sug
   return { deleteRanges, markDeleteRanges };
 }
 
+function findAdjacentDeleteMark(doc: PmNode, rangeFrom: number, rangeTo: number, author: SuggestionAuthor): PmMark | null {
+  try {
+    const after = getSuggestionMark(doc.resolve(rangeTo).nodeAfter);
+    if (after && after.attrs.type === 'delete' && after.attrs.authorId === author.id) return after;
+  } catch { /* ignore out-of-range */ }
+  try {
+    const before = getSuggestionMark(doc.resolve(rangeFrom).nodeBefore);
+    if (before && before.attrs.type === 'delete' && before.attrs.authorId === author.id) return before;
+  } catch { /* ignore out-of-range */ }
+  return null;
+}
+
 function applyDeletePlan(tr: Transaction, state: EditorState, plan: SegmentAction, author: SuggestionAuthor): Transaction {
   const desc = [...plan.deleteRanges].sort((a, b) => b.from - a.from);
   for (const range of desc) {
     tr.delete(range.from, range.to);
   }
   if (plan.markDeleteRanges.length > 0) {
-    // Mark ranges refer to pre-delete positions; deletions happen after the
-    // marked ranges in this transaction only when they are above them.
-    // Because we deleted first (descending), ranges below every deletion are
-    // unaffected; a mark range after a deleted range shifts left by the
-    // deleted length before it. Recompute against the delete plan.
+    // Coalesce contiguous delete marks by the same author into one suggestion id
+    // (including extending an adjacent existing delete suggestion).
+    let sharedMark: PmMark | null = null;
     for (const range of plan.markDeleteRanges) {
       let shift = 0;
       for (const del of plan.deleteRanges) {
         if (del.to <= range.from) shift += del.to - del.from;
       }
-      const mark = createSuggestionMark(state, { type: 'delete' }, author);
+      const adj: PmMark | null = sharedMark ?? findAdjacentDeleteMark(state.doc, range.from, range.to, author);
+      const mark: PmMark = adj ?? createSuggestionMark(state, { type: 'delete' }, author);
+      if (!sharedMark) sharedMark = mark;
       tr.addMark(range.from - shift, range.to - shift, mark);
     }
   }
   return tr;
 }
 
-/** Apply a suggestion-delete over [from,to). Returns false if the range is
+interface DeletePlanOutcome {
+  /** True when the caller should let ProseMirror perform the normal delete
+   * (range consists strictly of my own uncommitted insert suggestions). */
+  allowNativeDelete: boolean;
+  /** True when the range contains only already-delete-marked chars (no-op). */
+  alreadyDeletedOnly: boolean;
+  plan: SegmentAction;
+}
+
+function inspectDeletePlan(doc: PmNode, from: number, to: number, author: SuggestionAuthor): DeletePlanOutcome {
+  const plan = planSuggestionDelete(doc, from, to, author);
+  const segs = collectTextSegments(doc, from, to);
+  const hasDeleteMarked = segs.some((seg) => seg.suggestion?.attrs.type === 'delete');
+  const allowNativeDelete = plan.markDeleteRanges.length === 0 && !hasDeleteMarked && plan.deleteRanges.length > 0;
+  const alreadyDeletedOnly = plan.markDeleteRanges.length === 0 && plan.deleteRanges.length === 0 && hasDeleteMarked;
+  return { allowNativeDelete, alreadyDeletedOnly, plan };
+}
+
+/** Apply a suggestion-delete over [from,to). Returns false ONLY if the range is
  * entirely my own insertions (caller should let the default deletion run). */
 function dispatchSuggestionDelete(
   view: EditorView,
   from: number,
   to: number,
   author: SuggestionAuthor,
+  direction?: 'backward' | 'forward',
 ): boolean {
   const state = view.state;
-  const plan = planSuggestionDelete(state.doc, from, to, author);
-  if (plan.markDeleteRanges.length === 0) return false;
+  const { allowNativeDelete, alreadyDeletedOnly, plan } = inspectDeletePlan(state.doc, from, to, author);
+  if (allowNativeDelete) return false;
+  if (alreadyDeletedOnly) {
+    // Move the caret past the already-deleted character instead of removing it.
+    if (state.selection.empty && direction) {
+      const targetPos = direction === 'backward' ? from : to;
+      const tr = state.tr
+        .setSelection(TextSelection.near(state.doc.resolve(targetPos), direction === 'backward' ? -1 : 1))
+        .setMeta(SUGGESTION_BYPASS, true);
+      view.dispatch(tr);
+    }
+    return true;
+  }
   const tr = applyDeletePlan(state.tr, state, plan, author).setMeta(SUGGESTION_BYPASS, true);
+  // Step the caret across the newly delete-marked character so holding
+  // Backspace/Delete walks smoothly over the whole word instead of stalling.
+  if (state.selection.empty && direction) {
+    const rawTarget = direction === 'backward' ? from : to;
+    const mapped = tr.mapping.map(rawTarget, direction === 'backward' ? -1 : 1);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(mapped), direction === 'backward' ? -1 : 1));
+  }
   view.dispatch(tr);
   return true;
 }
@@ -280,28 +329,29 @@ export const SuggestionExtension = Extension.create<SuggestionExtensionOptions>(
           if (!enabled() || isBypassed(tr)) return true;
           const author = getAuthor();
 
-          // Convert format mark steps into `format` suggestions.
-          let formatStep: AddMarkStep | RemoveMarkStep | null = null;
-          for (const step of tr.steps) {
-            if ((step instanceof AddMarkStep || step instanceof RemoveMarkStep) && step.mark.type.name !== 'suggestion') {
-              formatStep = step;
-              break;
-            }
-          }
-          if (formatStep) {
+          // Convert format mark steps into `format` suggestions (all steps atomically).
+          const formatSteps = tr.steps.filter(
+            (s): s is AddMarkStep | RemoveMarkStep =>
+              (s instanceof AddMarkStep || s instanceof RemoveMarkStep) && s.mark.type.name !== 'suggestion',
+          );
+          if (formatSteps.length > 0) {
             const isOnlyMarkSteps = tr.steps.every(
               (s) => s instanceof AddMarkStep || s instanceof RemoveMarkStep,
             );
             if (!isOnlyMarkSteps) return true;
-            const markTypeName = formatStep.mark.type.name;
-            const removed = formatStep instanceof RemoveMarkStep;
             const replacement = state.tr.setMeta(SUGGESTION_BYPASS, true);
-            const sugg = createSuggestionMark(
-              state,
-              { type: 'format', formatMark: markTypeName, formatRemoved: removed },
-              author,
-            );
-            replacement.addMark(formatStep.from, formatStep.to, sugg);
+            for (const fs of formatSteps) {
+              const sugg = createSuggestionMark(
+                state,
+                {
+                  type: 'format',
+                  formatMark: fs.mark.type.name,
+                  formatRemoved: fs instanceof RemoveMarkStep,
+                },
+                author,
+              );
+              replacement.addMark(fs.from, fs.to, sugg);
+            }
             dispatchReplacement(replacement);
             return false;
           }
@@ -320,9 +370,10 @@ export const SuggestionExtension = Extension.create<SuggestionExtensionOptions>(
               if (to > from) {
                 const plan = planSuggestionDelete(state.doc, from, to, author);
                 applyDeletePlan(replacement, state, plan, author);
-                const deletedLen = plan.deleteRanges.reduce((s, r) => s + (r.to - r.from), 0);
-                insertPos = from;
-                void deletedLen;
+                insertPos =
+                  plan.markDeleteRanges.length > 0
+                    ? replacement.mapping.map(to, 1)
+                    : replacement.mapping.map(from, -1);
               }
               const mark = createSuggestionMark(state, { type: 'insert' }, author);
               const marked = addSuggestionToFragment(slice.content, mark);
@@ -341,25 +392,23 @@ export const SuggestionExtension = Extension.create<SuggestionExtensionOptions>(
             const state = view.state;
             const tr = state.tr.setMeta(SUGGESTION_BYPASS, true);
             let insertPos = from;
+            let hasMarkedDelete = false;
             if (to > from) {
               const plan = planSuggestionDelete(state.doc, from, to, author);
+              hasMarkedDelete = plan.markDeleteRanges.length > 0;
               applyDeletePlan(tr, state, plan, author);
-              insertPos = from;
+              insertPos = hasMarkedDelete ? tr.mapping.map(to, 1) : tr.mapping.map(from, -1);
             }
             // Coalesce with an adjacent insert suggestion by the same author.
             const $before = state.doc.resolve(from);
-            const beforeMark = getSuggestionMark($before.nodeBefore);
+            const beforeMark = !hasMarkedDelete ? getSuggestionMark($before.nodeBefore) : null;
             const mark =
               beforeMark && beforeMark.attrs.type === 'insert' && beforeMark.attrs.authorId === author.id
                 ? beforeMark
                 : createSuggestionMark(state, { type: 'insert' }, author);
-            if (to > from) {
-              // Positions after deletions shift; insert at the mapped start.
-              const mapped = tr.mapping.map(from, -1);
-              insertPos = mapped;
-            }
             tr.insertText(text, insertPos);
             tr.addMark(insertPos, insertPos + text.length, mark);
+            tr.setSelection(TextSelection.create(tr.doc, insertPos + text.length));
             view.dispatch(tr);
             return true;
           },
@@ -374,14 +423,16 @@ export const SuggestionExtension = Extension.create<SuggestionExtensionOptions>(
             const state = view.state;
             const { from, to } = state.selection;
             const tr = state.tr.setMeta(SUGGESTION_BYPASS, true);
+            let insertPos = from;
             if (to > from) {
               const plan = planSuggestionDelete(state.doc, from, to, author);
               applyDeletePlan(tr, state, plan, author);
+              insertPos = plan.markDeleteRanges.length > 0 ? tr.mapping.map(to, 1) : tr.mapping.map(from, -1);
             }
-            const insertPos = to > from ? tr.mapping.map(from, -1) : from;
             const mark = createSuggestionMark(state, { type: 'insert' }, author);
             tr.insertText(text, insertPos);
             tr.addMark(insertPos, insertPos + text.length, mark);
+            tr.setSelection(TextSelection.create(tr.doc, insertPos + text.length));
             view.dispatch(tr);
             return true;
           },
@@ -394,11 +445,18 @@ export const SuggestionExtension = Extension.create<SuggestionExtensionOptions>(
             const state = view.state;
             const { from, to } = state.selection;
             let range: { from: number; to: number } | null = null;
-            if (to > from) range = { from, to };
-            else if (event.key === 'Backspace') range = charRangeBefore(state, from);
-            else range = charRangeAfter(state, from);
+            let direction: 'backward' | 'forward' | undefined;
+            if (to > from) {
+              range = { from, to };
+            } else if (event.key === 'Backspace') {
+              range = charRangeBefore(state, from);
+              direction = 'backward';
+            } else {
+              range = charRangeAfter(state, from);
+              direction = 'forward';
+            }
             if (!range) return false;
-            return dispatchSuggestionDelete(view, range.from, range.to, author);
+            return dispatchSuggestionDelete(view, range.from, range.to, author, direction);
           },
         },
       }),
@@ -436,8 +494,9 @@ function flushPendingReplacements(): void {
 }
 
 function dispatchSuggestionDeleteForFilter(state: EditorState, from: number, to: number, author: SuggestionAuthor): boolean {
-  const plan = planSuggestionDelete(state.doc, from, to, author);
-  if (plan.markDeleteRanges.length === 0) return false;
+  const { allowNativeDelete, alreadyDeletedOnly, plan } = inspectDeletePlan(state.doc, from, to, author);
+  if (allowNativeDelete) return false;
+  if (alreadyDeletedOnly) return true;
   const tr = applyDeletePlan(state.tr, state, plan, author).setMeta(SUGGESTION_BYPASS, true);
   dispatchReplacement(tr);
   return true;
@@ -474,39 +533,48 @@ export function collectSuggestions(doc: PmNode): CollectedSuggestion[] {
   return Array.from(byId.values()).map((e) => ({ ...e, text: e.textParts.join('') }));
 }
 
+function applySuggestionResolution(
+  tr: Transaction,
+  state: EditorState,
+  suggestion: CollectedSuggestion,
+  range: { from: number; to: number },
+  action: 'accept' | 'reject',
+): void {
+  const suggType = suggestionMarkType(state);
+  if (suggestion.type === 'insert') {
+    if (action === 'accept') {
+      tr.removeMark(range.from, range.to, suggType);
+    } else {
+      tr.delete(range.from, range.to);
+    }
+  } else if (suggestion.type === 'delete') {
+    if (action === 'accept') {
+      tr.delete(range.from, range.to);
+    } else {
+      tr.removeMark(range.from, range.to, suggType);
+    }
+  } else {
+    // format
+    if (action === 'accept' && suggestion.formatMark) {
+      const formatType = state.schema.marks[suggestion.formatMark];
+      if (formatType) {
+        if (suggestion.formatRemoved) {
+          tr.removeMark(range.from, range.to, formatType);
+        } else {
+          tr.addMark(range.from, range.to, formatType.create());
+        }
+      }
+    }
+    tr.removeMark(range.from, range.to, suggType);
+  }
+}
+
 function resolveSuggestion(view: EditorView, suggestion: CollectedSuggestion, action: 'accept' | 'reject'): void {
   const state = view.state;
   const tr = state.tr.setMeta(SUGGESTION_BYPASS, true);
   const rangesDesc = [...suggestion.ranges].sort((a, b) => b.from - a.from);
-  const suggType = suggestionMarkType(state);
-
   for (const range of rangesDesc) {
-    if (suggestion.type === 'insert') {
-      if (action === 'accept') {
-        tr.removeMark(range.from, range.to, suggType);
-      } else {
-        tr.delete(range.from, range.to);
-      }
-    } else if (suggestion.type === 'delete') {
-      if (action === 'accept') {
-        tr.delete(range.from, range.to);
-      } else {
-        tr.removeMark(range.from, range.to, suggType);
-      }
-    } else {
-      // format
-      if (action === 'accept' && suggestion.formatMark) {
-        const formatType = state.schema.marks[suggestion.formatMark];
-        if (formatType) {
-          if (suggestion.formatRemoved) {
-            tr.removeMark(range.from, range.to, formatType);
-          } else {
-            tr.addMark(range.from, range.to, formatType.create());
-          }
-        }
-      }
-      tr.removeMark(range.from, range.to, suggType);
-    }
+    applySuggestionResolution(tr, state, suggestion, range, action);
   }
   view.dispatch(tr);
 }
@@ -522,21 +590,36 @@ export function rejectSuggestion(view: EditorView, id: string): void {
 }
 
 export function resolveAllSuggestions(view: EditorView, action: 'accept' | 'reject'): void {
-  // Resolve from the end of the document backwards so positions stay valid
-  // when deletions shift earlier ranges (handled per-suggestion descent is
-  // not sufficient across suggestions, so re-collect after each resolution
-  // of a delete-type change is avoided by descending order).
-  const all = collectSuggestions(view.state.doc).sort((a, b) => (b.ranges[0]?.from ?? 0) - (a.ranges[0]?.from ?? 0));
-  for (const suggestion of all) {
-    resolveSuggestion(view, suggestion, action);
+  // Batch every range across all suggestions into a single atomic transaction,
+  // sorted strictly descending so deletions never invalidate earlier ranges and
+  // Undo reverts Accept All / Reject All in one step.
+  const state = view.state;
+  const ops: Array<{ suggestion: CollectedSuggestion; range: { from: number; to: number } }> = [];
+  for (const suggestion of collectSuggestions(state.doc)) {
+    for (const range of suggestion.ranges) {
+      ops.push({ suggestion, range });
+    }
   }
+  if (ops.length === 0) return;
+  ops.sort((a, b) => b.range.from - a.range.from);
+  const tr = state.tr.setMeta(SUGGESTION_BYPASS, true);
+  for (const op of ops) {
+    applySuggestionResolution(tr, state, op.suggestion, op.range, action);
+  }
+  view.dispatch(tr);
 }
 
 /** Suggestion mark at the caret (for the floating review card), if any. */
 export function suggestionAtCaret(state: EditorState): CollectedSuggestion | null {
-  const sel = state.selection as unknown as { $cursor?: { marks(): PmMark[]; nodeBefore: PmNode | null } };
+  const sel = state.selection as unknown as {
+    $cursor?: { marks(): PmMark[]; nodeBefore: PmNode | null; nodeAfter: PmNode | null };
+  };
   const $pos = sel.$cursor ?? state.selection.$anchor;
-  const marks = [...$pos.marks(), ...($pos.nodeBefore?.marks ?? [])];
+  const marks = [
+    ...$pos.marks(),
+    ...($pos.nodeBefore?.marks ?? []),
+    ...($pos.nodeAfter?.marks ?? []),
+  ];
   const mark = marks.find((m) => m.type.name === 'suggestion');
   if (!mark) return null;
   return collectSuggestions(state.doc).find((s) => s.id === mark.attrs.id) ?? null;

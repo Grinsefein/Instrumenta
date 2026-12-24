@@ -608,13 +608,13 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       return;
     }
     const format = typeof req.query.format === 'string' ? req.query.format.toLowerCase() : 'json';
-    const textPreview = store.getSearchableText(id);
+    const textContent = meta.kind === 'doc' ? store.extractDocPlainText(id) : store.getSearchableText(id);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store');
     if (format === 'txt') {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${sanitizeExportFilename(meta.title, 'txt')}"`);
-      res.send(textPreview);
+      res.send(textContent);
       return;
     }
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -625,7 +625,7 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
         kind: meta.kind,
         title: meta.title,
         updatedAt: meta.updatedAt,
-        content: textPreview,
+        content: textContent,
       }),
     );
   });

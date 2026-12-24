@@ -148,6 +148,17 @@ import {
 import { PageBreakExtension } from '../components/docs/PageBreakExtension';
 import { PageLineSpacerExtension } from '../components/docs/PageLineSpacerExtension';
 import { computeDocStats, WORDS_PER_MINUTE, type DocStats } from '../lib/docs/docStats';
+import {
+  addDocTabToDoc,
+  deleteDocTabFromDoc,
+  duplicateDocTabInDoc,
+  ensureDocTabsMigrated,
+  getDocTabContent,
+  getDocTabsArray,
+  readDocTabs,
+  renameDocTabInDoc,
+  setDocTabContent,
+} from '../lib/docs/docTabs';
 import { applyDomPagination, clearDomPagination, createDomPaginationCache, type DomPaginationCache } from '../lib/docs/applyDomPagination';
 import { prepareRootForPrint } from '../lib/docs/printHelpers';
 import '../lib/docs/print.css';
@@ -566,24 +577,6 @@ function DocsEditorInner({
       const plWidth = metaMap.get('pagelessWidth');
       if (plWidth === 'narrow' || plWidth === 'medium' || plWidth === 'wide') setPagelessWidth(plWidth);
       if (typeof metaMap.get('pagelessBackground') === 'string') setPagelessBackground(metaMap.get('pagelessBackground') as string);
-      const rawTabs = metaMap.get('docTabs');
-      if (typeof rawTabs === 'string') {
-        try {
-          const parsed = JSON.parse(rawTabs) as unknown;
-          if (Array.isArray(parsed)) {
-            const valid = parsed.filter(
-              (t): t is DocTabMeta =>
-                !!t && typeof t === 'object' &&
-                typeof (t as DocTabMeta).id === 'string' &&
-                typeof (t as DocTabMeta).title === 'string',
-            ).map((t) => ({ id: t.id, title: t.title, parentId: typeof t.parentId === 'string' ? t.parentId : null }));
-            setDocTabs(valid);
-          }
-        } catch {
-          // ignore malformed tab metadata
-        }
-      }
-      if (typeof metaMap.get('activeDocTabId') === 'string') setActiveDocTabId(metaMap.get('activeDocTabId') as string);
       const pPos = metaMap.get('pageNumberPos');
       if (pPos === 'off' || pPos === 'bottom-right' || pPos === 'bottom-center' || pPos === 'top-right') {
         setPageNumberPos(pPos);
@@ -624,7 +617,21 @@ function DocsEditorInner({
     };
     readMeta();
     metaMap.observe(readMeta);
-    return () => metaMap.unobserve(readMeta);
+    const tabsArr = getDocTabsArray(session.doc);
+    const syncTabsFromY = () => {
+      const next = readDocTabs(session.doc);
+      if (next.length === 0) return;
+      setDocTabs(next);
+      const savedActive = metaMap.get('activeDocTabId');
+      const validSaved = typeof savedActive === 'string' && next.some((t) => t.id === savedActive) ? savedActive : null;
+      setActiveDocTabId((prev) => (prev && next.some((t) => t.id === prev) ? prev : validSaved ?? next[0].id));
+    };
+    syncTabsFromY();
+    tabsArr.observeDeep(syncTabsFromY);
+    return () => {
+      metaMap.unobserve(readMeta);
+      tabsArr.unobserveDeep(syncTabsFromY);
+    };
   }, [session.doc]);
 
   // Persist user-level UI preferences locally
@@ -1198,11 +1205,12 @@ function DocsEditorInner({
             queueMicrotask(() => setPaintActive(false));
           }
         }
-        // Floating suggestion review card follows the caret.
+        // Floating suggestion review card follows the caret (and refreshes when
+        // coalesced typing/backspacing grows the same suggestion id).
         const caretSuggestion = suggestionAtCaret(ed.state);
-        const caretId = caretSuggestion?.id ?? null;
-        if (caretId !== activeSuggestionIdRef.current) {
-          activeSuggestionIdRef.current = caretId;
+        const caretKey = caretSuggestion ? `${caretSuggestion.id}:${caretSuggestion.text}` : null;
+        if (caretKey !== activeSuggestionIdRef.current) {
+          activeSuggestionIdRef.current = caretKey;
           setActiveSuggestion(caretSuggestion);
         }
         if (to > from && ed.isFocused) {
@@ -1242,10 +1250,10 @@ function DocsEditorInner({
     [session.doc, session.provider]
   );
 
-  // Sync editable state with Drive role and docChart edit option
+  // Sync docChart edit option with Drive role (editor.setEditable is managed
+  // by the unified mode+role+trashed effect so commenters keep Suggesting access).
   useEffect(() => {
     if (editor) {
-      editor.setEditable(canEdit);
       const chartExt = editor.extensionManager.extensions.find((ext) => ext.name === 'docChart');
       if (chartExt) {
         (chartExt.options as { canEdit: boolean }).canEdit = canEdit;
@@ -1303,17 +1311,19 @@ function DocsEditorInner({
         seededRef.current = true;
       }
 
-      // Document Tabs auto-migration: legacy single-body docs get one tab
-      // whose content is the existing live fragment (no content move).
-      if (!metaMap.has('docTabs')) {
-        const mainTab: DocTabMeta = { id: 'tab_main', title: 'Main', parentId: null };
-        session.doc.transact(() => {
-          metaMap.set('docTabs', JSON.stringify([mainTab]));
-          metaMap.set('activeDocTabId', mainTab.id);
-        });
-        setDocTabs([mainTab]);
-        setActiveDocTabId(mainTab.id);
+      // Document Tabs auto-migration into root `tabs: Y.Array<Y.Map>`:
+      // handles both legacy single-body docs (leaves live fragment untouched)
+      // and previous meta.docTabs JSON + docTabContents format.
+      const migratedTabs = ensureDocTabsMigrated(session.doc);
+      setDocTabs(migratedTabs);
+      const savedActive = metaMap.get('activeDocTabId');
+      const validSaved =
+        typeof savedActive === 'string' && migratedTabs.some((t) => t.id === savedActive) ? savedActive : null;
+      const initialActive = validSaved ?? migratedTabs[0]?.id ?? null;
+      if (initialActive && metaMap.get('activeDocTabId') !== initialActive) {
+        metaMap.set('activeDocTabId', initialActive);
       }
+      setActiveDocTabId((prev) => (prev && migratedTabs.some((t) => t.id === prev) ? prev : initialActive));
 
       // Compute initial stats & outline
       const text = editor.getText();
@@ -1361,89 +1371,90 @@ function DocsEditorInner({
     editor.chain().focus().setTextSelection(Math.min(pos + 1, editor.state.doc.content.size - 1)).scrollIntoView().run();
   };
 
-  // ---- Document Tabs (Yjs meta: docTabs JSON + docTabContents map) ----
-  function persistDocTabs(nextTabs: DocTabMeta[], nextActiveId: string | null) {
-    const metaMap = session.doc.getMap('meta');
-    session.doc.transact(() => {
-      metaMap.set('docTabs', JSON.stringify(nextTabs));
-      metaMap.set('activeDocTabId', nextActiveId);
+  // ---- Document Tabs (root Yjs `tabs: Y.Array<Y.Map>`) ----
+  function refreshOutlineAndStatsNow() {
+    if (!editor) return;
+    const text = editor.getText();
+    const list: OutlineHeading[] = [];
+    let chartCount = 0;
+    editor.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'heading') {
+        list.push({ level: node.attrs.level as number, text: node.textContent || 'Untitled section', pos });
+      } else if (node.type.name === 'docChart') {
+        chartCount += 1;
+      }
     });
-    setDocTabs(nextTabs);
-    setActiveDocTabId(nextActiveId);
+    setStats(computeDocStats(text, list.length, chartCount));
+    setHeadings(list);
+    setActiveHeadingPos(list[0]?.pos ?? null);
   }
 
   function switchDocTab(nextId: string) {
     if (!editor || nextId === activeDocTabId) return;
     if (!docTabs.some((t) => t.id === nextId)) return;
-    const contents = session.doc.getMap<string>('docTabContents');
+    const html = getDocTabContent(session.doc, nextId);
     session.doc.transact(() => {
-      if (activeDocTabId) contents.set(activeDocTabId, editor.getHTML());
+      if (activeDocTabId) setDocTabContent(session.doc, activeDocTabId, editor.getHTML());
+      session.doc.getMap('meta').set('activeDocTabId', nextId);
     });
-    const html = contents.get(nextId) ?? '<p></p>';
     replaceEditorContent(html);
-    persistDocTabs(docTabs, nextId);
+    setActiveDocTabId(nextId);
+    bumpSuggestions();
+    refreshOutlineAndStatsNow();
     editor.commands.focus('start');
     lastPaginationSigRef.current = '';
     schedulePaginationRef.current();
   }
 
   function addDocTab(parentId: string | null) {
-    const base = parentId
-      ? docTabs.find((t) => t.id === parentId)?.title ?? 'Tab'
-      : 'Tab';
-    const tab: DocTabMeta = {
-      id: `tab_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-      title: parentId ? `${base} subtab` : `Tab ${docTabs.length + 1}`,
+    const activeHtml = editor ? editor.getHTML() : undefined;
+    const { tab, tabs } = addDocTabToDoc(session.doc, {
       parentId,
-    };
-    const nextTabs = [...docTabs, tab];
-    persistDocTabs(nextTabs, activeDocTabId);
-    // Switch into the fresh (empty) tab.
-    session.doc.getMap<string>('docTabContents').set(tab.id, '<p></p>');
-    // activeDocTabId state updates async via persist; switch explicitly:
-    if (editor && activeDocTabId) {
-      session.doc.getMap<string>('docTabContents').set(activeDocTabId, editor.getHTML());
+      activeTabId: activeDocTabId,
+      activeTabHtml: activeHtml,
+    });
+    session.doc.getMap('meta').set('activeDocTabId', tab.id);
+    setDocTabs(tabs);
+    if (editor) {
       replaceEditorContent('<p></p>');
-      persistDocTabs(nextTabs, tab.id);
+      setActiveDocTabId(tab.id);
+      bumpSuggestions();
+      refreshOutlineAndStatsNow();
       editor.commands.focus('start');
+      lastPaginationSigRef.current = '';
+      schedulePaginationRef.current();
+    } else {
+      setActiveDocTabId(tab.id);
     }
   }
 
   function renameDocTab(id: string, title: string) {
-    persistDocTabs(docTabs.map((t) => (t.id === id ? { ...t, title } : t)), activeDocTabId);
+    setDocTabs(renameDocTabInDoc(session.doc, id, title));
   }
 
   function duplicateDocTab(id: string) {
-    const source = docTabs.find((t) => t.id === id);
-    if (!source) return;
-    const copy: DocTabMeta = {
-      id: `tab_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-      title: `${source.title} copy`,
-      parentId: source.parentId,
-    };
-    const contents = session.doc.getMap<string>('docTabContents');
-    const html = id === activeDocTabId && editor ? editor.getHTML() : (contents.get(id) ?? '<p></p>');
-    contents.set(copy.id, html);
-    persistDocTabs([...docTabs, copy], activeDocTabId);
+    const { tabs } = duplicateDocTabInDoc(session.doc, id, {
+      activeTabId: activeDocTabId,
+      activeTabHtml: editor ? editor.getHTML() : undefined,
+    });
+    setDocTabs(tabs);
   }
 
   function deleteDocTab(id: string) {
-    if (docTabs.length <= 1) return;
-    const remaining = docTabs.filter((t) => t.id !== id);
-    const contents = session.doc.getMap<string>('docTabContents');
+    const res = deleteDocTabFromDoc(session.doc, id, activeDocTabId);
+    if (!res.deleted || !res.nextActiveId) return;
     const wasActive = id === activeDocTabId;
-    const nextActive = (wasActive ? remaining[0]?.id : activeDocTabId) ?? remaining[0]?.id ?? null;
-    if (!nextActive) return;
+    if (wasActive) session.doc.getMap('meta').set('activeDocTabId', res.nextActiveId);
+    setDocTabs(res.tabs);
+    setActiveDocTabId(res.nextActiveId);
     if (wasActive && editor) {
-      // Load the replacement tab's saved content before dropping the old one.
-      const html = contents.get(nextActive) ?? '<p></p>';
-      replaceEditorContent(html);
+      replaceEditorContent(res.nextActiveHtml ?? '<p></p>');
+      bumpSuggestions();
+      refreshOutlineAndStatsNow();
+      editor.commands.focus('start');
+      lastPaginationSigRef.current = '';
+      schedulePaginationRef.current();
     }
-    session.doc.transact(() => {
-      contents.delete(id);
-    });
-    persistDocTabs(remaining, nextActive);
-    if (wasActive) editor?.commands.focus('start');
   }
 
   // ---- Editing modes (Editing | Suggesting | Viewing) ----
@@ -1739,7 +1750,7 @@ function DocsEditorInner({
         ops,
       });
       const title = `Comparison: ${meta.title} vs ${target?.title ?? 'Target'}`;
-      const createRes = await apiFetch('/api/docs', {
+      const createRes = await apiFetch(`/api/docs${qs}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ kind: 'doc', title, html, ownerEmail: user.email }),
@@ -2802,9 +2813,11 @@ function DocsEditorInner({
                 <button type="button" onClick={() => setReviewSuggestionsOpen(true)} className="font-semibold underline cursor-pointer">
                   Review suggestions
                 </button>
-                <button type="button" onClick={() => applyDocMode('editing')} className="font-semibold underline cursor-pointer">
-                  Done
-                </button>
+                {canEdit && (role as string) !== 'commenter' && (
+                  <button type="button" onClick={() => applyDocMode('editing')} className="font-semibold underline cursor-pointer">
+                    Done
+                  </button>
+                )}
               </span>
             </div>
           )}

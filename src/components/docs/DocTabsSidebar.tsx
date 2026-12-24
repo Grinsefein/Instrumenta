@@ -1,11 +1,9 @@
 import { useMemo, useState } from 'react';
 import { Copy, FileText, Pencil, Plus, Trash2 } from 'lucide-react';
 
-export interface DocTabMeta {
-  id: string;
-  title: string;
-  parentId: string | null;
-}
+import { flattenDocTabs, type DocTabMeta } from '../../lib/docs/docTabs';
+
+export type { DocTabMeta };
 
 interface DocTabsSidebarProps {
   tabs: DocTabMeta[];
@@ -32,31 +30,7 @@ export function DocTabsSidebar({
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  const flat = useMemo(() => {
-    const result: { tab: DocTabMeta; depth: number }[] = [];
-    const byParent = new Map<string | null, DocTabMeta[]>();
-    for (const tab of tabs) {
-      const parent = tab.parentId && tabs.some((t) => t.id === tab.parentId) ? tab.parentId : null;
-      const list = byParent.get(parent) ?? [];
-      list.push(tab);
-      byParent.set(parent, list);
-    }
-    const visited = new Set<string>();
-    const walk = (parentId: string | null, depth: number) => {
-      for (const tab of byParent.get(parentId) ?? []) {
-        if (visited.has(tab.id)) continue;
-        visited.add(tab.id);
-        result.push({ tab, depth });
-        walk(tab.id, depth + 1);
-      }
-    };
-    walk(null, 0);
-    // Any orphans not reached (cycle in parent links) still render flat.
-    for (const tab of tabs) {
-      if (!visited.has(tab.id)) result.push({ tab, depth: 0 });
-    }
-    return result;
-  }, [tabs]);
+  const flat = useMemo(() => flattenDocTabs(tabs), [tabs]);
 
   const commitRename = (id: string) => {
     const title = renameDraft.trim();
@@ -131,7 +105,11 @@ export function DocTabsSidebar({
                 </span>
               ) : (
                 canManage && (
-                  <span className="hidden group-hover:flex items-center gap-0.5 shrink-0">
+                  <span
+                    className={`items-center gap-0.5 shrink-0 ${
+                      isActive ? 'flex' : 'hidden group-hover:flex group-focus-within:flex'
+                    }`}
+                  >
                     <button
                       type="button"
                       title="Add subtab"
@@ -155,6 +133,7 @@ export function DocTabsSidebar({
                       title="Rename tab"
                       aria-label={`Rename ${tab.title}`}
                       onClick={() => {
+                        setConfirmDeleteId(null);
                         setRenamingId(tab.id);
                         setRenameDraft(tab.title);
                       }}
@@ -193,12 +172,22 @@ export function DocTabsSidebar({
             autoFocus
             value={renameDraft}
             onChange={(e) => setRenameDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setRenamingId(null);
+              }
+            }}
             onBlur={() => commitRename(renamingId)}
             placeholder="Tab name"
             aria-label="Tab name"
             className="flex-1 min-w-0 h-8 px-2.5 rounded-lg border border-[#0B57D0] bg-white text-xs outline-none"
           />
-          <button type="submit" className="text-[11px] font-semibold text-[#0B57D0] hover:underline cursor-pointer shrink-0">
+          <button
+            type="submit"
+            onMouseDown={(e) => e.preventDefault()}
+            className="text-[11px] font-semibold text-[#0B57D0] hover:underline cursor-pointer shrink-0"
+          >
             Save
           </button>
         </form>

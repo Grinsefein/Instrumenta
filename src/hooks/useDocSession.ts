@@ -48,7 +48,8 @@ export function useDocSession(docId: string) {
 
   const loadComments = useCallback(async () => {
     try {
-      const res = await apiFetch(`/api/docs/${docId}/comments`);
+      const qs = user.email ? `?userEmail=${encodeURIComponent(user.email)}` : '';
+      const res = await apiFetch(`/api/docs/${docId}/comments${qs}`);
       if (res.ok) {
         const data = (await res.json()) as { threads: CommentThread[] };
         setThreads(data.threads);
@@ -56,11 +57,12 @@ export function useDocSession(docId: string) {
     } catch {
       // Offline fallback: keep cached threads
     }
-  }, [docId]);
+  }, [docId, user.email]);
 
   const loadVersions = useCallback(async () => {
     try {
-      const res = await apiFetch(`/api/docs/${docId}/versions`);
+      const qs = user.email ? `?userEmail=${encodeURIComponent(user.email)}` : '';
+      const res = await apiFetch(`/api/docs/${docId}/versions${qs}`);
       if (res.ok) {
         const data = (await res.json()) as { versions: DocSnapshot[] };
         setVersions(data.versions);
@@ -68,7 +70,7 @@ export function useDocSession(docId: string) {
     } catch {
       // Offline fallback: keep cached versions
     }
-  }, [docId]);
+  }, [docId, user.email]);
 
   useEffect(() => {
     let active = true;
@@ -327,12 +329,13 @@ export function useDocSession(docId: string) {
 
   const previewVersion = useCallback(
     async (snapshotId: number): Promise<string> => {
-      const res = await apiFetch(`/api/docs/${docId}/versions/${snapshotId}/preview`);
+      const qs = user.email ? `?userEmail=${encodeURIComponent(user.email)}` : '';
+      const res = await apiFetch(`/api/docs/${docId}/versions/${snapshotId}/preview${qs}`);
       if (!res.ok) return 'Preview unavailable.';
       const data = (await res.json()) as { preview: string };
       return data.preview;
     },
-    [docId]
+    [docId, user.email]
   );
 
   const restoreVersion = useCallback(
