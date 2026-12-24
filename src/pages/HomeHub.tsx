@@ -26,6 +26,8 @@ import {
 } from 'lucide-react';
 import type { DocKind, DocMeta, FolderMeta, TemplateItem, UserProfile } from '../lib/types';
 import { MoveToFolderModal, type MoveTarget } from '../components/MoveToFolderModal';
+import { NotificationsBell } from '../components/NotificationsBell';
+import { PWAInstallButton } from '../components/PWAInstallButton';
 import { WORKSPACE_TEMPLATES } from '../lib/templates';
 import {
   DriveGlyph,
@@ -1096,6 +1098,8 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
           >
             <Search className="w-5 h-5" />
           </button>
+          <PWAInstallButton />
+          <NotificationsBell onNavigate={onNavigate} />
           <div className="relative" ref={launcherRef}>
             <button
               type="button"

@@ -279,3 +279,74 @@ test('Duplicate document honors custom title and optional copyComments flag', as
   });
 });
 
+test('Structured comment anchors, user mention search, and notifications lifecycle', async () => {
+  await withServer(async ({ baseUrl }) => {
+    const alice = await registerUser(baseUrl, 'alice@mentions.test', 'Alice Writer');
+    const bob = await registerUser(baseUrl, 'bob@mentions.test', 'Bob Reviewer');
+
+    const doc = (await api(baseUrl, 'POST', '/api/docs', alice, { kind: 'sheet', title: 'Q4 Forecast' })).json.doc;
+    await api(baseUrl, 'PUT', `/api/docs/${doc.id}/permissions`, alice, {
+      sharedWith: [{ email: 'bob@mentions.test', name: 'Bob Reviewer', role: 'commenter' }],
+    });
+
+    // Mention autocomplete user search
+    const searchRes = await api(baseUrl, 'GET', '/api/users/search?q=bob&limit=5', alice);
+    assert.equal(searchRes.status, 200);
+    assert.ok(searchRes.json.users.some((u: any) => u.email === 'bob@mentions.test'));
+
+    // Create comment with structured sheet anchor and @mention
+    const commentRes = await api(baseUrl, 'POST', `/api/docs/${doc.id}/comments`, alice, {
+      body: 'Hey @bob@mentions.test please verify this total',
+      anchorText: '42000',
+      anchorRef: 'Sheet1!C4',
+      anchor: {
+        kind: 'sheet',
+        sheetId: 's1',
+        rowId: 'row:3',
+        colId: 'col:2',
+        fallbackCell: 'C4',
+      },
+      mentions: ['bob@mentions.test'],
+      authorName: 'Alice Writer',
+      authorEmail: 'alice@mentions.test',
+    });
+    assert.equal(commentRes.status, 201);
+    assert.equal(commentRes.json.thread.anchor.kind, 'sheet');
+    assert.equal(commentRes.json.thread.anchor.sheetId, 's1');
+    assert.equal(commentRes.json.thread.anchor.rowId, 'row:3');
+    assert.equal(commentRes.json.thread.anchor.colId, 'col:2');
+
+    // Bob receives mention notification
+    const bobNotifs = await api(baseUrl, 'GET', '/api/notifications', bob);
+    assert.equal(bobNotifs.status, 200);
+    assert.ok(bobNotifs.json.unreadCount >= 1);
+    const mentionNotif = bobNotifs.json.notifications.find((n: any) => n.type === 'mention' && n.docId === doc.id);
+    assert.ok(mentionNotif);
+    assert.equal(mentionNotif.read, false);
+
+    // Mark single notification read
+    const readOne = await api(baseUrl, 'POST', `/api/notifications/${mentionNotif.id}/read`, bob);
+    assert.equal(readOne.status, 200);
+    const afterReadOne = await api(baseUrl, 'GET', '/api/notifications', bob);
+    assert.equal(afterReadOne.json.unreadCount, 0);
+
+    // Bob replies -> Alice receives reply notification
+    const replyRes = await api(baseUrl, 'POST', `/api/docs/${doc.id}/comments/${commentRes.json.thread.id}/replies`, bob, {
+      body: 'Looks accurate @alice@mentions.test!',
+      mentions: ['alice@mentions.test'],
+      authorName: 'Bob Reviewer',
+      authorEmail: 'bob@mentions.test',
+    });
+    assert.equal(replyRes.status, 201);
+
+    const aliceNotifs = await api(baseUrl, 'GET', '/api/notifications', alice);
+    assert.equal(aliceNotifs.status, 200);
+    assert.ok(aliceNotifs.json.unreadCount >= 1);
+
+    // Mark all read
+    const readAll = await api(baseUrl, 'POST', '/api/notifications/read-all', alice);
+    assert.equal(readAll.status, 200);
+    const aliceAfter = await api(baseUrl, 'GET', '/api/notifications', alice);
+    assert.equal(aliceAfter.json.unreadCount, 0);
+  });
+});

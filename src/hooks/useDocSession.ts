@@ -4,7 +4,7 @@ import { getLocalUserProfile } from '../lib/userProfile';
 import { apiFetch, authUserToProfile, clearSession, useAuth } from '../lib/auth';
 import { useSnackbar } from '../components/expressive/SnackbarProvider';
 import type {
-  AwarenessUser,
+  CommentAnchor,
   CommentThread,
   DocMeta,
   DocRole,
@@ -31,12 +31,14 @@ export function useDocSession(docId: string) {
   const [error, setError] = useState<string | null>(null);
 
   const [session, setSession] = useState<WorkspaceSession | null>(null);
-  const [awarenessUsers, setAwarenessUsers] = useState<AwarenessUser[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>({
     connected: false,
     synced: false,
     offlineMode: false,
     reconnecting: true,
+    saving: false,
+    pendingUpdates: 0,
+    syncState: 'reconnecting',
     lastSavedAt: null,
     error: null,
   });
@@ -119,7 +121,6 @@ export function useDocSession(docId: string) {
       role,
       token,
       onStatus: setSyncStatus,
-      onAwareness: setAwarenessUsers,
       onAuthError: clearSession,
     });
     setSession(ws);
@@ -221,7 +222,13 @@ export function useDocSession(docId: string) {
   }, []);
 
   const createComment = useCallback(
-    async (body: string, anchorText: string, anchorRef?: string) => {
+    async (
+      body: string,
+      anchorText: string,
+      anchorRef?: string,
+      anchor?: CommentAnchor,
+      mentions?: string[],
+    ) => {
       try {
         const res = await apiFetch(`/api/docs/${docId}/comments`, {
           method: 'POST',
@@ -230,6 +237,8 @@ export function useDocSession(docId: string) {
             body,
             anchorText,
             anchorRef,
+            anchor,
+            mentions,
             authorName: user.name,
             authorEmail: user.email,
             authorColor: user.color,
@@ -249,13 +258,14 @@ export function useDocSession(docId: string) {
   );
 
   const replyComment = useCallback(
-    async (threadId: string, body: string) => {
+    async (threadId: string, body: string, mentions?: string[]) => {
       try {
         const res = await apiFetch(`/api/docs/${docId}/comments/${threadId}/replies`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             body,
+            mentions,
             authorName: user.name,
             authorEmail: user.email,
             authorColor: user.color,
@@ -350,6 +360,10 @@ export function useDocSession(docId: string) {
     session.setOfflineMode(!syncStatus.offlineMode);
   }, [session, syncStatus.offlineMode]);
 
+  const retrySync = useCallback(() => {
+    session?.retrySync();
+  }, [session]);
+
   return {
     user,
     meta,
@@ -359,7 +373,6 @@ export function useDocSession(docId: string) {
     loading,
     error,
     session,
-    awarenessUsers,
     syncStatus,
     threads,
     versions,
@@ -376,5 +389,6 @@ export function useDocSession(docId: string) {
     restoreVersion,
     loadVersions,
     toggleOffline,
+    retrySync,
   };
 }

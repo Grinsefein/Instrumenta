@@ -115,6 +115,27 @@ export interface DocSnapshot {
   summary?: string;
 }
 
+export type CommentAnchor =
+  | {
+      kind: 'doc';
+      startRelPos: string; // base64 Yjs RelativePosition
+      endRelPos: string; // base64 Yjs RelativePosition
+      fallbackFrom?: number;
+      fallbackTo?: number;
+    }
+  | {
+      kind: 'sheet';
+      sheetId: string;
+      rowId: string; // stable row identifier (e.g. r_<id> or row:<idx>)
+      colId: string; // stable col identifier (e.g. c_<id> or col:<idx>)
+      fallbackCell?: string; // e.g. "B4"
+    }
+  | {
+      kind: 'slide';
+      slideId: string;
+      elementId?: string;
+    };
+
 export interface CommentReply {
   id: string;
   threadId: string;
@@ -122,6 +143,7 @@ export interface CommentReply {
   authorEmail: string;
   authorColor: string;
   body: string;
+  mentions?: string[];
   ts: number;
 }
 
@@ -129,13 +151,37 @@ export interface CommentThread {
   id: string;
   docId: string;
   anchorText: string;
-  anchorRef?: string; // e.g. cell "B4", slide id, or doc quote
+  anchorRef?: string; // human label e.g. cell "B4", slide #2, or doc quote
+  anchor?: CommentAnchor;
   status: 'open' | 'resolved';
   createdBy: string;
   createdByEmail: string;
   createdByColor: string;
   ts: number;
   comments: CommentReply[];
+}
+
+export interface MentionCandidate {
+  id: string;
+  name: string;
+  email: string;
+  color: string;
+}
+
+export interface NotificationItem {
+  id: string;
+  userEmail: string;
+  type: 'mention' | 'reply' | 'share';
+  docId: string;
+  docTitle: string;
+  docKind: DocKind;
+  threadId?: string;
+  actorName: string;
+  actorEmail: string;
+  actorColor: string;
+  message: string;
+  read: boolean;
+  createdAt: number;
 }
 
 export interface UserProfile {
@@ -152,8 +198,16 @@ export interface AwarenessUser {
   selection?: {
     cell?: string;
     sheetId?: string;
+    sheetName?: string;
     slideId?: string;
+    slideIndex?: number;
+    docPos?: number;
+    docRelPos?: string;
+    docLabel?: string;
   };
+  tabCount?: number;
+  isSelf?: boolean;
+  updatedAt?: number;
 }
 
 // --- Sheets Model ---
@@ -283,11 +337,16 @@ export interface SlideTheme {
   bodyFont: string;
 }
 
+export type SyncBadgeState = 'saving' | 'saved' | 'offline' | 'reconnecting';
+
 export interface SyncStatus {
   connected: boolean;
   synced: boolean;
   offlineMode: boolean;
   reconnecting: boolean;
+  saving: boolean;
+  pendingUpdates: number;
+  syncState: SyncBadgeState;
   lastSavedAt: number | null;
   error: string | null;
 }

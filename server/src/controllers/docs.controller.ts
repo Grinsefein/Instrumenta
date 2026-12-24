@@ -940,16 +940,27 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     const { id } = req.params;
     const access = requireRole(req, res, id, 'commenter');
     if (!access) return;
-    const { anchorText, anchorRef, authorName, authorEmail, authorColor, body } = req.body ?? {};
+    const { anchorText, anchorRef, anchor, mentions, authorName, authorEmail, authorColor, body } = req.body ?? {};
     if (typeof body !== 'string' || !body.trim()) {
       res.status(400).json({ error: 'Comment body is required' });
       return;
     }
+    const validAnchor =
+      anchor &&
+      typeof anchor === 'object' &&
+      (anchor.kind === 'doc' || anchor.kind === 'sheet' || anchor.kind === 'slide')
+        ? anchor
+        : undefined;
+    const validMentions = Array.isArray(mentions)
+      ? mentions.filter((m): m is string => typeof m === 'string' && m.includes('@')).slice(0, 20)
+      : undefined;
     const actor = actorForComment(access.identity, authorName, authorEmail, authorColor);
     const thread = store.createCommentThread({
       docId: id,
       anchorText: typeof anchorText === 'string' ? anchorText : '',
       anchorRef: typeof anchorRef === 'string' ? anchorRef : undefined,
+      anchor: validAnchor,
+      mentions: validMentions,
       authorName: actor.authorName,
       authorEmail: actor.authorEmail,
       authorColor: actor.authorColor,
@@ -966,17 +977,21 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     const { id, threadId } = req.params;
     const access = requireRole(req, res, id, 'commenter');
     if (!access) return;
-    const { authorName, authorEmail, authorColor, body } = req.body ?? {};
+    const { authorName, authorEmail, authorColor, body, mentions } = req.body ?? {};
     if (typeof body !== 'string' || !body.trim()) {
       res.status(400).json({ error: 'Reply body is required' });
       return;
     }
+    const validMentions = Array.isArray(mentions)
+      ? mentions.filter((m): m is string => typeof m === 'string' && m.includes('@')).slice(0, 20)
+      : undefined;
     const actor = actorForComment(access.identity, authorName, authorEmail, authorColor);
     const thread = store.addCommentReply(id, threadId, {
       authorName: actor.authorName,
       authorEmail: actor.authorEmail,
       authorColor: actor.authorColor,
       body: body.slice(0, 2000),
+      mentions: validMentions,
     });
     if (!thread) {
       res.status(404).json({ error: 'Thread not found' });
@@ -999,5 +1014,75 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       return;
     }
     res.json({ thread });
+  });
+
+  // Workspace user directory search for @mentions autocomplete
+  app.get('/api/users/search', (req, res) => {
+    const q = String(req.query.q ?? '').trim().toLowerCase();
+    const limit = Math.min(20, Math.max(1, Number(req.query.limit ?? 10) || 10));
+    const palette = ['#0B57D0', '#137333', '#C2591A', '#7C3AED', '#0E7490', '#BE185D'];
+    const colorFor = (seed: string) => {
+      let h = 0;
+      for (let i = 0; i < seed.length; i += 1) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+      return palette[h % palette.length];
+    };
+    const merged = new Map<string, { id: string; name: string; email: string; color: string }>();
+
+    try {
+      const pattern = `%${q}%`;
+      const rows = q
+        ? users.db.all<{ id: string; name: string | null; email: string | null; username: string | null }>(
+            'SELECT id, name, email, username FROM users WHERE LOWER(COALESCE(name, \'\')) LIKE ? OR LOWER(COALESCE(email, \'\')) LIKE ? OR LOWER(COALESCE(username, \'\')) LIKE ? LIMIT ?',
+            [pattern, pattern, pattern, limit],
+          )
+        : users.db.all<{ id: string; name: string | null; email: string | null; username: string | null }>(
+            'SELECT id, name, email, username FROM users LIMIT ?',
+            [limit],
+          );
+      for (const row of rows) {
+        const email = (row.email || (row.username ? `${row.username}@users.lateinlabs.local` : '')).toLowerCase();
+        if (!email) continue;
+        merged.set(email, {
+          id: row.id,
+          name: row.name || row.username || email,
+          email,
+          color: colorFor(email),
+        });
+      }
+    } catch {
+      // Fall back to known workspace collaborators if users table query fails
+    }
+
+    for (const person of store.collectKnownPeople()) {
+      const key = person.email.toLowerCase();
+      if (merged.has(key)) continue;
+      if (q && !person.name.toLowerCase().includes(q) && !key.includes(q)) continue;
+      merged.set(key, { ...person, color: colorFor(key) });
+      if (merged.size >= limit) break;
+    }
+
+    res.json({ users: Array.from(merged.values()).slice(0, limit) });
+  });
+
+  // In-app notifications
+  app.get('/api/notifications', (req, res) => {
+    const identity = resolveIdentity(req, users);
+    res.json(store.listNotifications(identity.email));
+  });
+
+  app.post('/api/notifications/:id/read', (req, res) => {
+    const identity = resolveIdentity(req, users);
+    const ok = store.markNotificationRead(identity.email, req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: 'Notification not found' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/notifications/read-all', (req, res) => {
+    const identity = resolveIdentity(req, users);
+    const count = store.markAllNotificationsRead(identity.email);
+    res.json({ ok: true, count });
   });
 }

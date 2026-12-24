@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import * as Y from 'yjs';
 import type {
+  CommentAnchor,
   CommentReply,
   CommentThread,
   DocActivityEntry,
@@ -15,6 +16,7 @@ import type {
   FolderMeta,
   LinkAccessConfig,
   LinkAccessKind,
+  NotificationItem,
   PendingInvite,
   PermissionEntry,
   SheetChart,
@@ -74,6 +76,7 @@ interface PersistedDatabase {
   folders: Record<string, FolderMeta>;
   activity_log: Record<string, DocActivityEntry[]>;
   pending_invites: Record<string, PendingInvite>;
+  notifications: NotificationItem[];
   seededVersion: number;
 }
 
@@ -90,6 +93,7 @@ const DEFAULT_DB: PersistedDatabase = {
   folders: {},
   activity_log: {},
   pending_invites: {},
+  notifications: [],
   seededVersion: 0,
 };
 
@@ -171,6 +175,7 @@ function validateAndNormalizeDatabase(raw: unknown): PersistedDatabase {
     folders: parsed.folders ?? {},
     activity_log: parsed.activity_log ?? {},
     pending_invites: parsed.pending_invites ?? {},
+    notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
     seededVersion,
   };
 }
@@ -1314,14 +1319,20 @@ export class WorkspaceStore {
     docId: string;
     anchorText: string;
     anchorRef?: string;
+    anchor?: CommentAnchor;
+    mentions?: string[];
     authorName: string;
     authorEmail: string;
     authorColor: string;
     body: string;
   }): CommentThread | null {
-    if (!this.getDocMeta(input.docId)) return null;
+    const doc = this.getDocMeta(input.docId);
+    if (!doc) return null;
     const threadId = `th_${crypto.randomBytes(5).toString('hex')}`;
     const now = Date.now();
+    const mentions = Array.isArray(input.mentions)
+      ? Array.from(new Set(input.mentions.map((e) => e.trim().toLowerCase()).filter(Boolean)))
+      : [];
     const reply: CommentReply = {
       id: `c_${crypto.randomBytes(5).toString('hex')}`,
       threadId,
@@ -1329,6 +1340,7 @@ export class WorkspaceStore {
       authorEmail: input.authorEmail,
       authorColor: input.authorColor,
       body: input.body.trim(),
+      mentions: mentions.length > 0 ? mentions : undefined,
       ts: now,
     };
     const thread: CommentThread = {
@@ -1336,6 +1348,7 @@ export class WorkspaceStore {
       docId: input.docId,
       anchorText: input.anchorText.slice(0, 240),
       anchorRef: input.anchorRef,
+      anchor: input.anchor,
       status: 'open',
       createdBy: input.authorName,
       createdByEmail: input.authorEmail,
@@ -1344,6 +1357,22 @@ export class WorkspaceStore {
       comments: [reply],
     };
     this.db.comment_thread[threadId] = thread;
+    const actorLower = input.authorEmail.trim().toLowerCase();
+    for (const email of mentions) {
+      if (email === actorLower) continue;
+      this.createNotification({
+        userEmail: email,
+        type: 'mention',
+        docId: doc.id,
+        docTitle: doc.title,
+        docKind: doc.kind,
+        threadId,
+        actorName: input.authorName,
+        actorEmail: input.authorEmail,
+        actorColor: input.authorColor,
+        message: `Mentioned you: “${reply.body.slice(0, 120)}”`,
+      });
+    }
     this.schedulePersist();
     return thread;
   }
@@ -1351,21 +1380,149 @@ export class WorkspaceStore {
   addCommentReply(
     docId: string,
     threadId: string,
-    input: { authorName: string; authorEmail: string; authorColor: string; body: string },
+    input: {
+      authorName: string;
+      authorEmail: string;
+      authorColor: string;
+      body: string;
+      mentions?: string[];
+    },
   ): CommentThread | null {
     const thread = this.db.comment_thread[threadId];
-    if (!thread || thread.docId !== docId) return null;
+    const doc = this.getDocMeta(docId);
+    if (!thread || thread.docId !== docId || !doc) return null;
+    const mentions = Array.isArray(input.mentions)
+      ? Array.from(new Set(input.mentions.map((e) => e.trim().toLowerCase()).filter(Boolean)))
+      : [];
+    const trimmedBody = input.body.trim();
     thread.comments.push({
       id: `c_${crypto.randomBytes(5).toString('hex')}`,
       threadId,
       authorName: input.authorName,
       authorEmail: input.authorEmail,
       authorColor: input.authorColor,
-      body: input.body.trim(),
+      body: trimmedBody,
+      mentions: mentions.length > 0 ? mentions : undefined,
       ts: Date.now(),
     });
+    const actorLower = input.authorEmail.trim().toLowerCase();
+    const notified = new Set<string>();
+    for (const email of mentions) {
+      if (email === actorLower) continue;
+      notified.add(email);
+      this.createNotification({
+        userEmail: email,
+        type: 'mention',
+        docId: doc.id,
+        docTitle: doc.title,
+        docKind: doc.kind,
+        threadId,
+        actorName: input.authorName,
+        actorEmail: input.authorEmail,
+        actorColor: input.authorColor,
+        message: `Mentioned you in a reply: “${trimmedBody.slice(0, 120)}”`,
+      });
+    }
+    const creatorLower = (thread.createdByEmail || '').trim().toLowerCase();
+    if (creatorLower && creatorLower !== actorLower && !notified.has(creatorLower)) {
+      this.createNotification({
+        userEmail: creatorLower,
+        type: 'reply',
+        docId: doc.id,
+        docTitle: doc.title,
+        docKind: doc.kind,
+        threadId,
+        actorName: input.authorName,
+        actorEmail: input.authorEmail,
+        actorColor: input.authorColor,
+        message: `Replied to your comment: “${trimmedBody.slice(0, 120)}”`,
+      });
+    }
     this.schedulePersist();
     return thread;
+  }
+
+  // --- Notifications & workspace directory ---
+  createNotification(input: {
+    userEmail: string;
+    type: 'mention' | 'reply' | 'share';
+    docId: string;
+    docTitle: string;
+    docKind: DocKind;
+    threadId?: string;
+    actorName: string;
+    actorEmail: string;
+    actorColor: string;
+    message: string;
+  }): NotificationItem {
+    const item: NotificationItem = {
+      id: `ntf_${crypto.randomBytes(6).toString('hex')}`,
+      userEmail: input.userEmail.trim().toLowerCase(),
+      type: input.type,
+      docId: input.docId,
+      docTitle: input.docTitle,
+      docKind: input.docKind,
+      threadId: input.threadId,
+      actorName: input.actorName,
+      actorEmail: input.actorEmail,
+      actorColor: input.actorColor,
+      message: input.message,
+      read: false,
+      createdAt: Date.now(),
+    };
+    this.db.notifications.unshift(item);
+    if (this.db.notifications.length > 1000) {
+      this.db.notifications = this.db.notifications.slice(0, 1000);
+    }
+    this.schedulePersist();
+    return item;
+  }
+
+  listNotifications(userEmail: string, limit = 40): { notifications: NotificationItem[]; unreadCount: number } {
+    const target = userEmail.trim().toLowerCase();
+    const all = this.db.notifications.filter((n) => n.userEmail === target);
+    return {
+      notifications: all.slice(0, limit),
+      unreadCount: all.filter((n) => !n.read).length,
+    };
+  }
+
+  markNotificationRead(userEmail: string, notificationId: string): boolean {
+    const target = userEmail.trim().toLowerCase();
+    const item = this.db.notifications.find((n) => n.id === notificationId && n.userEmail === target);
+    if (!item) return false;
+    item.read = true;
+    this.schedulePersist();
+    return true;
+  }
+
+  markAllNotificationsRead(userEmail: string): number {
+    const target = userEmail.trim().toLowerCase();
+    let changed = 0;
+    for (const item of this.db.notifications) {
+      if (item.userEmail === target && !item.read) {
+        item.read = true;
+        changed += 1;
+      }
+    }
+    if (changed > 0) this.schedulePersist();
+    return changed;
+  }
+
+  collectKnownPeople(): Array<{ id: string; name: string; email: string }> {
+    const map = new Map<string, { id: string; name: string; email: string }>();
+    for (const doc of Object.values(this.db.doc_meta)) {
+      if (doc.ownerEmail) {
+        const key = doc.ownerEmail.toLowerCase();
+        if (!map.has(key)) map.set(key, { id: key, name: doc.ownerName || doc.ownerEmail, email: key });
+      }
+      for (const perm of doc.sharedWith ?? []) {
+        if (!perm.email) continue;
+        const key = perm.email.toLowerCase();
+        if (!map.has(key)) map.set(key, { id: key, name: perm.name || perm.email, email: key });
+      }
+    }
+    return Array.from(map.values());
   }
 
   updateCommentStatus(docId: string, threadId: string, status: 'open' | 'resolved'): CommentThread | null {

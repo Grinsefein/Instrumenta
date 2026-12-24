@@ -100,7 +100,13 @@ import {
 import { importDocFile } from '../lib/export/exporters';
 import { sanitizeUrl } from '../lib/security/sanitize';
 import type { WorkspaceSession } from '../lib/crdt/workspaceDoc';
-import type { DocMeta, DocRole, SyncStatus, UserProfile } from '../lib/types';
+import {
+  decodePmCursorRelPos,
+  decodePmRelativeAnchor,
+  encodePmCursorRelPos,
+  encodePmRelativeAnchor,
+} from '../lib/crdt/commentAnchors';
+import type { AwarenessUser, CommentAnchor, CommentThread, DocMeta, DocRole, SyncStatus, UserProfile } from '../lib/types';
 
 const DOCS_PREFS_STORAGE_KEY = 'workdesk_docs_prefs_v1';
 
@@ -170,7 +176,6 @@ export default function DocsEditor({ docId, onNavigate }: DocsEditorProps) {
       user={state.user}
       session={state.session}
       syncStatus={state.syncStatus}
-      awarenessUsers={state.awarenessUsers}
       threads={state.threads}
       versions={state.versions}
       onNavigate={onNavigate}
@@ -186,6 +191,7 @@ export default function DocsEditor({ docId, onNavigate }: DocsEditorProps) {
       onPreviewVersion={state.previewVersion}
       onRestoreVersion={state.restoreVersion}
       onToggleOffline={state.toggleOffline}
+      onRetrySync={state.retrySync}
     />
   );
 }
@@ -198,7 +204,6 @@ interface InnerProps {
   user: UserProfile;
   session: WorkspaceSession;
   syncStatus: SyncStatus;
-  awarenessUsers: ReturnType<typeof useDocSession>['awarenessUsers'];
   threads: ReturnType<typeof useDocSession>['threads'];
   versions: ReturnType<typeof useDocSession>['versions'];
   onNavigate: (path: string) => void;
@@ -214,6 +219,7 @@ interface InnerProps {
   onPreviewVersion: ReturnType<typeof useDocSession>['previewVersion'];
   onRestoreVersion: ReturnType<typeof useDocSession>['restoreVersion'];
   onToggleOffline: () => void;
+  onRetrySync: () => void;
 }
 
 function DocsEditorInner({
@@ -224,7 +230,6 @@ function DocsEditorInner({
   user,
   session,
   syncStatus,
-  awarenessUsers,
   threads,
   versions,
   onNavigate,
@@ -240,6 +245,7 @@ function DocsEditorInner({
   onPreviewVersion,
   onRestoreVersion,
   onToggleOffline,
+  onRetrySync,
 }: InnerProps) {
   const { t, locale } = useI18n();
   const { showSnackbar } = useSnackbar();
@@ -279,6 +285,8 @@ function DocsEditorInner({
   const [replaceText, setReplaceText] = useState('');
   const [wordCountOpen, setWordCountOpen] = useState(false);
   const [draftAnchor, setDraftAnchor] = useState('');
+  const [draftAnchorObject, setDraftAnchorObject] = useState<CommentAnchor | undefined>(undefined);
+  const lastBroadcastPosRef = useRef<{ pos: number; ts: number }>({ pos: -1, ts: 0 });
   const [textColor, setTextColor] = useState('#1E293B');
   const [highlightColor, setHighlightColor] = useState('#FEF08A');
   const [fontFamily, setFontFamily] = useState('DM Sans');
@@ -614,6 +622,22 @@ function DocsEditorInner({
         } else {
           setSelectionBubble(null);
         }
+        // Broadcast relative cursor location via awareness without re-rendering EditorShell
+        const now = Date.now();
+        if (from !== lastBroadcastPosRef.current.pos && now - lastBroadcastPosRef.current.ts > 80) {
+          lastBroadcastPosRef.current = { pos: from, ts: now };
+          const relPos = encodePmCursorRelPos(ed.state, from);
+          let docLabel = '';
+          const activeH = currentHeadings.find((h) => h.pos === (currentHeadings.reduce<number | null>((acc, h) => (h.pos <= from ? h.pos : acc), currentHeadings[0]?.pos ?? null)));
+          if (activeH?.text) {
+            docLabel = activeH.text.slice(0, 28);
+          }
+          session.updateSelection({
+            docPos: from,
+            docRelPos: relPos ?? undefined,
+            docLabel: docLabel || undefined,
+          });
+        }
       },
       onBlur: () => {
         setTimeout(() => setSelectionBubble(null), 160);
@@ -850,12 +874,54 @@ function DocsEditorInner({
       const { from, to } = editor.state.selection;
       if (to > from) {
         setDraftAnchor(editor.state.doc.textBetween(from, to, ' ').slice(0, 160));
+        setDraftAnchorObject(encodePmRelativeAnchor(editor.state, from, to) ?? undefined);
       } else {
         setDraftAnchor('');
+        setDraftAnchorObject(encodePmRelativeAnchor(editor.state, from, from) ?? undefined);
       }
     }
     setRightPanel((p) => (p === 'comments' ? 'none' : 'comments'));
   };
+
+  const handleJumpToUser = useCallback(
+    (target: AwarenessUser) => {
+      if (!editor) return;
+      const sel = target.selection;
+      let pos: number | null = null;
+      if (sel?.docRelPos) {
+        pos = decodePmCursorRelPos(editor.state, session.doc, sel.docRelPos);
+      }
+      if (pos === null && typeof sel?.docPos === 'number') {
+        pos = Math.max(0, Math.min(sel.docPos, editor.state.doc.content.size));
+      }
+      if (pos === null) return;
+      editor.chain().setTextSelection(pos).scrollIntoView().run();
+      try {
+        const coords = editor.view.coordsAtPos(pos);
+        const scroller = canvasScrollRef.current;
+        if (scroller) {
+          const rect = scroller.getBoundingClientRect();
+          scroller.scrollTo({
+            top: Math.max(0, scroller.scrollTop + coords.top - rect.top - scroller.clientHeight / 3),
+            behavior: 'smooth',
+          });
+        }
+      } catch {
+        // Fallback already handled by scrollIntoView
+      }
+    },
+    [editor, session.doc]
+  );
+
+  const handleJumpToAnchor = useCallback(
+    (thread: CommentThread) => {
+      if (!editor || !thread.anchor || thread.anchor.kind !== 'doc') return;
+      const resolved = decodePmRelativeAnchor(editor.state, session.doc, thread.anchor);
+      if (!resolved) return;
+      editor.chain().focus().setTextSelection({ from: resolved.from, to: resolved.to }).scrollIntoView().run();
+    },
+    [editor, session.doc]
+  );
 
   const handleReplaceAll = () => {
     if (!editor || !findText) return;
@@ -1336,7 +1402,9 @@ function DocsEditorInner({
       meta={meta}
       role={role}
       syncStatus={syncStatus}
-      awarenessUsers={awarenessUsers}
+      awarenessStore={session.awarenessStore}
+      onJumpToUser={handleJumpToUser}
+      onRetrySync={onRetrySync}
       openCommentsCount={openCommentsCount}
       actions={actions}
       submenus={DOCS_SUBMENUS}
@@ -1736,10 +1804,12 @@ function DocsEditorInner({
           role={role}
           user={user}
           draftAnchor={draftAnchor}
+          draftAnchorObject={draftAnchorObject}
           onClose={() => setRightPanel('none')}
           onCreate={onCreateComment}
           onReply={onReplyComment}
           onToggleStatus={onToggleCommentStatus}
+          onJumpToAnchor={handleJumpToAnchor}
         />
       )}
       {rightPanel === 'history' && (

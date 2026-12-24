@@ -33,6 +33,7 @@ import {
 import { useDocSession } from '../hooks/useDocSession';
 import { EditorShell, type EditorCoreActions } from '../components/EditorShell';
 import { CommentsPanel } from '../components/CommentsPanel';
+import { SlideWatcherBadges } from '../components/SlideWatcherBadges';
 import { VersionHistoryPanel } from '../components/VersionHistoryPanel';
 import { ShareDialog } from '../components/ShareDialog';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
@@ -69,6 +70,9 @@ import type {
   SlideTransitionKind,
   SyncStatus,
   UserProfile,
+  AwarenessUser,
+  CommentAnchor,
+  CommentThread,
 } from '../lib/types';
 import type { WorkspaceSession } from '../lib/crdt/workspaceDoc';
 
@@ -171,7 +175,6 @@ export default function SlidesEditor({ docId, onNavigate }: SlidesEditorProps) {
       user={state.user}
       session={state.session}
       syncStatus={state.syncStatus}
-      awarenessUsers={state.awarenessUsers}
       threads={state.threads}
       versions={state.versions}
       onNavigate={onNavigate}
@@ -187,6 +190,7 @@ export default function SlidesEditor({ docId, onNavigate }: SlidesEditorProps) {
       onPreviewVersion={state.previewVersion}
       onRestoreVersion={state.restoreVersion}
       onToggleOffline={state.toggleOffline}
+      onRetrySync={state.retrySync}
     />
   );
 }
@@ -505,7 +509,6 @@ interface InnerProps {
   user: UserProfile;
   session: WorkspaceSession;
   syncStatus: SyncStatus;
-  awarenessUsers: ReturnType<typeof useDocSession>['awarenessUsers'];
   threads: ReturnType<typeof useDocSession>['threads'];
   versions: ReturnType<typeof useDocSession>['versions'];
   onNavigate: (path: string) => void;
@@ -521,6 +524,7 @@ interface InnerProps {
   onPreviewVersion: ReturnType<typeof useDocSession>['previewVersion'];
   onRestoreVersion: ReturnType<typeof useDocSession>['restoreVersion'];
   onToggleOffline: () => void;
+  onRetrySync: () => void;
 }
 
 function SlidesEditorInner({
@@ -531,7 +535,6 @@ function SlidesEditorInner({
   user,
   session,
   syncStatus,
-  awarenessUsers,
   threads,
   versions,
   onNavigate,
@@ -547,6 +550,7 @@ function SlidesEditorInner({
   onPreviewVersion,
   onRestoreVersion,
   onToggleOffline,
+  onRetrySync,
 }: InnerProps) {
   const { t } = useI18n();
   const { showSnackbar } = useSnackbar();
@@ -675,9 +679,60 @@ function SlidesEditorInner({
 
   useEffect(() => {
     if (activeSlide) {
-      session.updateSelection({ slideId: activeSlide.id });
+      session.updateSelection({ slideId: activeSlide.id, slideIndex: activeSlideIdx });
     }
-  }, [session, activeSlide]);
+  }, [session, activeSlide, activeSlideIdx]);
+
+  const handleJumpToUser = useCallback(
+    (target: AwarenessUser) => {
+      const sel = target.selection;
+      if (sel?.slideId) {
+        const idx = slides.findIndex((s) => s.id === sel.slideId);
+        if (idx >= 0) {
+          setActiveSlideIdx(idx);
+          return;
+        }
+      }
+      if (typeof sel?.slideIndex === 'number' && sel.slideIndex >= 0 && sel.slideIndex < slides.length) {
+        setActiveSlideIdx(sel.slideIndex);
+      }
+    },
+    [slides]
+  );
+
+  const handleJumpToAnchor = useCallback(
+    (thread: CommentThread) => {
+      const anchor = thread.anchor;
+      if (anchor?.kind === 'slide') {
+        const idx = slides.findIndex((s) => s.id === anchor.slideId);
+        if (idx >= 0) {
+          setActiveSlideIdx(idx);
+          if (anchor.elementId) {
+            const exists = slides[idx].elements.some((el) => el.id === anchor.elementId);
+            setSelectedElId(exists ? anchor.elementId : null);
+          }
+          return;
+        }
+      }
+      if (thread.anchorRef) {
+        const match = /Slide\s+(\d+)/i.exec(thread.anchorRef);
+        if (match) {
+          const idx = Number(match[1]) - 1;
+          if (idx >= 0 && idx < slides.length) setActiveSlideIdx(idx);
+        }
+      }
+    },
+    [slides]
+  );
+
+  const activeSlideAnchorObject: CommentAnchor | undefined = useMemo(() => {
+    if (!activeSlide) return undefined;
+    return {
+      kind: 'slide',
+      slideId: activeSlide.id,
+      elementId: selectedEl?.id,
+    };
+  }, [activeSlide, selectedEl?.id]);
 
   const updateSlideAt = (idx: number, updater: (prev: SlidePage) => SlidePage) => {
     if (!canEdit) return;
@@ -1633,7 +1688,9 @@ function SlidesEditorInner({
       meta={meta}
       role={role}
       syncStatus={syncStatus}
-      awarenessUsers={awarenessUsers}
+      awarenessStore={session.awarenessStore}
+      onJumpToUser={handleJumpToUser}
+      onRetrySync={onRetrySync}
       openCommentsCount={openCommentsCount}
       actions={actions}
       submenus={SLIDES_SUBMENUS}
@@ -1714,7 +1771,6 @@ function SlidesEditorInner({
         {slides.map((s, idx) => {
           const active = idx === activeSlideIdx;
           const isDropTarget = dropSlideIdx === idx && dragSlideIdx !== null && dragSlideIdx !== idx;
-          const watchers = awarenessUsers.filter((u) => u.user.id !== user.id && u.selection?.slideId === s.id);
           return (
             <div
               key={s.id}
@@ -1791,18 +1847,11 @@ function SlidesEditorInner({
                     <Sparkles className="w-2.5 h-2.5" />
                   </span>
                 )}
-                {watchers.length > 0 && (
-                  <div className="absolute bottom-1 right-1 flex -space-x-1">
-                    {watchers.slice(0, 2).map((w) => (
-                      <span
-                        key={w.clientId}
-                        style={{ backgroundColor: w.user.color }}
-                        className="w-3 h-3 rounded-full border border-white"
-                        title={w.user.name}
-                      />
-                    ))}
-                  </div>
-                )}
+                <SlideWatcherBadges
+                  slideId={s.id}
+                  awarenessStore={session.awarenessStore}
+                  currentUserId={user.id}
+                />
               </div>
               {canEdit && (
                 <div className="absolute top-2 right-1 hidden group-hover:flex gap-0.5 bg-white/95 border border-[#E1E3E1] rounded-md p-0.5 shadow-xs">
@@ -2374,11 +2423,19 @@ function SlidesEditorInner({
           role={role}
           user={user}
           draftAnchor={activeSlide ? `Slide ${activeSlideIdx + 1}` : ''}
-          draftAnchorRef={activeSlide ? `Slide ${activeSlideIdx + 1}` : undefined}
+          draftAnchorRef={
+            activeSlide
+              ? selectedEl
+                ? `Slide ${activeSlideIdx + 1} · ${selectedEl.type}`
+                : `Slide ${activeSlideIdx + 1}`
+              : undefined
+          }
+          draftAnchorObject={activeSlideAnchorObject}
           onClose={() => setRightPanel('none')}
           onCreate={onCreateComment}
           onReply={onReplyComment}
           onToggleStatus={onToggleCommentStatus}
+          onJumpToAnchor={handleJumpToAnchor}
         />
       )}
       {rightPanel === 'history' && (

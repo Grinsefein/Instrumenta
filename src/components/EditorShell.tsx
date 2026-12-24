@@ -5,20 +5,18 @@ import {
   MessageSquare,
   History,
   Share2,
-  Cloud,
   CloudOff,
   Wifi,
   WifiOff,
   Lock,
   Folder,
   Search,
-  Loader2,
   Trash2,
   RotateCcw,
 } from 'lucide-react';
 import type { AwarenessUser, DocKind, DocMeta, DocRole, SyncStatus, UserProfile } from '../lib/types';
-import { KindGlyph, formatRelativeTime } from './AppIcons';
-import { getInitials } from '../lib/userProfile';
+import type { AwarenessStore } from '../lib/crdt/workspaceDoc';
+import { KindGlyph } from './AppIcons';
 import { LanguageSwitcher, useI18n } from '../lib/i18n';
 import { CompanionRail, type CompanionTool } from './CompanionRail';
 import { OfflineCacheSheet } from './expressive/OfflineCacheSheet';
@@ -26,6 +24,9 @@ import { MoveToFolderModal } from './MoveToFolderModal';
 import { DetailsActivityModal } from './DetailsActivityModal';
 import { CommandPalette } from './CommandPalette';
 import { MenuBar } from './MenuBar';
+import { PresenceAvatars } from './PresenceAvatars';
+import { SyncStatusPill } from './SyncStatusPill';
+import { NotificationsBell } from './NotificationsBell';
 import {
   EditorSharedDialogs,
   copyTextSafely,
@@ -94,7 +95,10 @@ interface EditorShellProps {
   meta: DocMeta;
   role: DocRole;
   syncStatus: SyncStatus;
-  awarenessUsers: AwarenessUser[];
+  /** External awareness subscription store so cursor moves never re-render EditorShell. */
+  awarenessStore?: AwarenessStore;
+  onJumpToUser?: (user: AwarenessUser) => void;
+  onRetrySync?: () => void;
   openCommentsCount: number;
   /** App-specific actions merged into EditorShell's single ActionRegistry. */
   actions?: ActionDefinition[];
@@ -132,7 +136,9 @@ export function EditorShell({
   meta,
   role,
   syncStatus,
-  awarenessUsers,
+  awarenessStore,
+  onJumpToUser,
+  onRetrySync,
   openCommentsCount,
   actions = [],
   submenus,
@@ -343,10 +349,6 @@ export function EditorShell({
     }
   };
 
-  const uniqueUsers = Array.from(
-    new Map(awarenessUsers.map((u) => [u.user.id || u.user.email || u.user.name, u.user])).values(),
-  );
-
   const fallbackUser: UserProfile = currentUser ?? {
     id: 'local',
     name: meta.ownerName,
@@ -425,53 +427,13 @@ export function EditorShell({
                   <Folder className="w-4 h-4" />
                 </button>
 
-                {/* 4-state Cloud Sync Indicator */}
-                <button
-                  type="button"
-                  data-testid="open-offline-sheet"
-                  data-sync-state={
-                    syncStatus.offlineMode
-                      ? 'offline'
-                      : !syncStatus.connected
-                        ? 'reconnecting'
-                        : syncStatus.lastSavedAt
-                          ? 'saved'
-                          : 'saving'
-                  }
-                  onClick={() => setOfflineSheetOpen(true)}
-                  title={
-                    syncStatus.offlineMode
-                      ? t('offlineBanner')
-                      : !syncStatus.connected
-                        ? 'Reconnecting… changes are queued locally.'
-                        : syncStatus.lastSavedAt
-                          ? `${t('saved')} ${formatRelativeTime(syncStatus.lastSavedAt)}`
-                          : 'Saving…'
-                  }
-                  className="hidden sm:inline-flex items-center gap-1 text-xs text-[#444746] hover:text-[#1F1F1F] px-2 py-1 rounded-full hover:bg-[#E8EDF5] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {syncStatus.offlineMode ? (
-                    <>
-                      <CloudOff className="w-3.5 h-3.5 text-amber-700" />
-                      <span className="text-amber-800 font-medium">Saved offline</span>
-                    </>
-                  ) : !syncStatus.connected ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 text-[#5F6368] animate-spin" />
-                      <span>Reconnecting…</span>
-                    </>
-                  ) : syncStatus.lastSavedAt ? (
-                    <>
-                      <Cloud className="w-3.5 h-3.5 text-[#137333]" />
-                      <span>{`${t('saved')} ${formatRelativeTime(syncStatus.lastSavedAt)}`}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Cloud className="w-3.5 h-3.5 text-[#5F6368]" />
-                      <span>Saving…</span>
-                    </>
-                  )}
-                </button>
+                {/* 4-state Cloud Sync Indicator + interactive popover */}
+                <SyncStatusPill
+                  syncStatus={syncStatus}
+                  accent={accent.primary}
+                  onRetrySync={onRetrySync}
+                  onOpenOfflineDrawer={() => setOfflineSheetOpen(true)}
+                />
 
                 {!canEdit && (
                   <span className="hidden lg:inline-flex items-center gap-1 text-xs font-medium text-[#444746] ml-1 whitespace-nowrap shrink-0">
@@ -496,28 +458,13 @@ export function EditorShell({
               <LanguageSwitcher compact />
             </div>
 
-            {uniqueUsers.length > 0 && (
-              <div
-                className="hidden xl:flex items-center -space-x-2 mr-1"
-                aria-label={`${uniqueUsers.length} active collaborator${uniqueUsers.length > 1 ? 's' : ''}`}
-              >
-                {uniqueUsers.slice(0, 4).map((u, idx) => (
-                  <div
-                    key={u.id || u.email || u.name || idx}
-                    title={`${u.name} (${u.email})`}
-                    style={{ backgroundColor: u.color }}
-                    className="w-7 h-7 rounded-full border-2 border-[#F8FAFD] flex items-center justify-center text-[11px] font-semibold text-white shrink-0"
-                  >
-                    {getInitials(u.name)}
-                  </div>
-                ))}
-                {uniqueUsers.length > 4 && (
-                  <div className="w-7 h-7 rounded-full border-2 border-[#F8FAFD] bg-[#E1E7F0] flex items-center justify-center text-[11px] font-semibold text-[#1F1F1F]">
-                    +{uniqueUsers.length - 4}
-                  </div>
-                )}
-              </div>
-            )}
+            <PresenceAvatars
+              awarenessStore={awarenessStore}
+              currentUser={fallbackUser}
+              onJumpToUser={onJumpToUser}
+            />
+
+            <NotificationsBell onNavigate={onNavigateDoc ?? (() => onBack())} />
 
             <button
               type="button"

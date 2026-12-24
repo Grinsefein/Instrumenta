@@ -40,6 +40,7 @@ import { CommentsPanel } from '../components/CommentsPanel';
 import { VersionHistoryPanel } from '../components/VersionHistoryPanel';
 import { ShareDialog } from '../components/ShareDialog';
 import { ChartView } from '../components/ChartView';
+import { RemoteSheetPresenceOverlay } from '../components/sheets/RemoteSheetPresenceOverlay';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
 import { useI18n } from '../lib/i18n';
@@ -77,9 +78,12 @@ import { parseTsv, serializeTsv } from '../lib/sheets/csv';
 import { exportSheetCsv, extractChartSeries, importSheetFile } from '../lib/export/exporters';
 import { uid } from '../lib/slides/themes';
 import type {
+  AwarenessUser,
   CellData,
   CellStyle,
   ChartType,
+  CommentAnchor,
+  CommentThread,
   ConditionalRule,
   DocMeta,
   DocRole,
@@ -156,7 +160,6 @@ export default function SheetsEditor({ docId, onNavigate }: SheetsEditorProps) {
       user={state.user}
       session={state.session}
       syncStatus={state.syncStatus}
-      awarenessUsers={state.awarenessUsers}
       threads={state.threads}
       versions={state.versions}
       onNavigate={onNavigate}
@@ -172,6 +175,7 @@ export default function SheetsEditor({ docId, onNavigate }: SheetsEditorProps) {
       onPreviewVersion={state.previewVersion}
       onRestoreVersion={state.restoreVersion}
       onToggleOffline={state.toggleOffline}
+      onRetrySync={state.retrySync}
     />
   );
 }
@@ -184,7 +188,6 @@ interface InnerProps {
   user: UserProfile;
   session: WorkspaceSession;
   syncStatus: SyncStatus;
-  awarenessUsers: ReturnType<typeof useDocSession>['awarenessUsers'];
   threads: ReturnType<typeof useDocSession>['threads'];
   versions: ReturnType<typeof useDocSession>['versions'];
   onNavigate: (path: string) => void;
@@ -200,6 +203,7 @@ interface InnerProps {
   onPreviewVersion: ReturnType<typeof useDocSession>['previewVersion'];
   onRestoreVersion: ReturnType<typeof useDocSession>['restoreVersion'];
   onToggleOffline: () => void;
+  onRetrySync: () => void;
 }
 
 function SheetsEditorInner({
@@ -210,7 +214,6 @@ function SheetsEditorInner({
   user,
   session,
   syncStatus,
-  awarenessUsers,
   threads,
   versions,
   onNavigate,
@@ -226,6 +229,7 @@ function SheetsEditorInner({
   onPreviewVersion,
   onRestoreVersion,
   onToggleOffline,
+  onRetrySync,
 }: InnerProps) {
   const { t } = useI18n();
   const { showSnackbar } = useSnackbar();
@@ -393,9 +397,10 @@ function SheetsEditorInner({
   useEffect(() => {
     session.updateSelection({
       sheetId: activeSheet.id,
+      sheetName: activeSheet.name,
       cell: addressFromRowCol(selected.row, selected.col),
     });
-  }, [session, activeSheet.id, selected.row, selected.col]);
+  }, [session, activeSheet.id, activeSheet.name, selected.row, selected.col]);
 
   // Build formula context keyed by sheet name
   const rawBySheetName = useMemo(() => {
@@ -1293,17 +1298,86 @@ function SheetsEditorInner({
     return count > 0 ? { sum, avg: sum / count, count } : null;
   }, [selR1, selR2, selC1, selC2, formulaEngine, activeSheet.name]);
 
-  // Remote collaborator cursors on active sheet
-  const remoteCursors = useMemo(() => {
-    const map = new Map<string, { name: string; color: string }>();
-    for (const u of awarenessUsers) {
-      if (u.user.id === user.id) continue;
-      if (u.selection?.sheetId === activeSheet.id && u.selection.cell) {
-        map.set(u.selection.cell, { name: u.user.name, color: u.user.color });
+  const jumpToSheetCell = useCallback(
+    (targetSheetId: string | undefined, row: number, col: number) => {
+      if (targetSheetId && targetSheetId !== activeSheetId && sheets.some((s) => s.id === targetSheetId)) {
+        setActiveSheetId(targetSheetId);
       }
-    }
-    return map;
-  }, [awarenessUsers, user.id, activeSheet.id]);
+      const targetSheet = sheets.find((s) => s.id === targetSheetId) ?? activeSheet;
+      const safeRow = Math.min(Math.max(0, row), Math.max(0, targetSheet.rowCount - 1));
+      const safeCol = Math.min(Math.max(0, col), Math.max(0, targetSheet.colCount - 1));
+      setSelected({ row: safeRow, col: safeCol });
+      setRangeEnd({ row: safeRow, col: safeCol });
+      requestAnimationFrame(() => {
+        const el = gridContainerRef.current;
+        if (!el) return;
+        let left = 0;
+        for (let c = 0; c < safeCol; c++) {
+          left += targetSheet.colWidths?.[c] ?? DEFAULT_COL_WIDTH;
+        }
+        el.scrollTo({
+          top: Math.max(0, safeRow * ROW_HEIGHT - el.clientHeight / 2),
+          left: Math.max(0, left - el.clientWidth / 2),
+          behavior: 'smooth',
+        });
+      });
+    },
+    [activeSheet, activeSheetId, sheets]
+  );
+
+  const handleJumpToUser = useCallback(
+    (target: AwarenessUser) => {
+      const sel = target.selection;
+      if (!sel?.cell) return;
+      const parsed = parseCellAddress(sel.cell);
+      if (!parsed) return;
+      jumpToSheetCell(sel.sheetId, parsed.row, parsed.col);
+    },
+    [jumpToSheetCell]
+  );
+
+  const handleJumpToAnchor = useCallback(
+    (thread: CommentThread) => {
+      const anchor = thread.anchor;
+      if (anchor?.kind === 'sheet') {
+        const rowFromId = anchor.rowId.startsWith('row:') ? Number(anchor.rowId.slice(4)) : NaN;
+        const colFromId = anchor.colId.startsWith('col:') ? Number(anchor.colId.slice(4)) : NaN;
+        if (Number.isFinite(rowFromId) && Number.isFinite(colFromId)) {
+          jumpToSheetCell(anchor.sheetId, rowFromId, colFromId);
+          return;
+        }
+        if (anchor.fallbackCell) {
+          const parsed = parseCellAddress(anchor.fallbackCell);
+          if (parsed) {
+            jumpToSheetCell(anchor.sheetId, parsed.row, parsed.col);
+            return;
+          }
+        }
+      }
+      if (thread.anchorRef) {
+        const parts = thread.anchorRef.split('!');
+        const sheetName = parts.length > 1 ? parts[0] : undefined;
+        const cellPart = parts.length > 1 ? parts[1] : parts[0];
+        const parsed = parseCellAddress(cellPart);
+        if (parsed) {
+          const matchedSheet = sheetName ? sheets.find((s) => s.name === sheetName) : undefined;
+          jumpToSheetCell(matchedSheet?.id, parsed.row, parsed.col);
+        }
+      }
+    },
+    [jumpToSheetCell, sheets]
+  );
+
+  const activeCellAnchorObject: CommentAnchor = useMemo(
+    () => ({
+      kind: 'sheet',
+      sheetId: activeSheet.id,
+      rowId: `row:${selected.row}`,
+      colId: `col:${selected.col}`,
+      fallbackCell: addressFromRowCol(selected.row, selected.col),
+    }),
+    [activeSheet.id, selected.row, selected.col]
+  );
 
   // Virtual row windowing for smooth 60fps scrolling even at 50,000 rows
   const overscan = 8;
@@ -1947,7 +2021,9 @@ function SheetsEditorInner({
       meta={meta}
       role={role}
       syncStatus={syncStatus}
-      awarenessUsers={awarenessUsers}
+      awarenessStore={session.awarenessStore}
+      onJumpToUser={handleJumpToUser}
+      onRetrySync={onRetrySync}
       openCommentsCount={openCommentsCount}
       actions={actions}
       submenus={SHEETS_SUBMENUS}
@@ -2188,6 +2264,19 @@ function SheetsEditorInner({
               />
             )}
 
+            {/* Isolated awareness presence overlay — never re-renders grid cells */}
+            <RemoteSheetPresenceOverlay
+              awarenessStore={session.awarenessStore}
+              currentUserId={user.id}
+              activeSheetId={activeSheet.id}
+              colLeftOffsets={colLeftOffsets}
+              getColWidth={getColWidth}
+              headerRowHeight={HEADER_ROW_H}
+              rowHeight={ROW_HEIGHT}
+              rowCount={activeSheet.rowCount}
+              colCount={activeSheet.colCount}
+            />
+
             {/* Virtualized rows */}
             {visibleRows.map((r) => {
               const isFrozen = activeSheet.frozenRows > 0 && r === 0;
@@ -2233,7 +2322,6 @@ function SheetsEditorInner({
                     const errFlag = isError(evaluated);
                     const condStyle = raw !== '' ? getConditionalStyle(r, c, evaluated) : {};
                     const addr = addressFromRowCol(r, c);
-                    const remote = remoteCursors.get(addr);
 
                     const textAlign =
                       style.align ??
@@ -2330,21 +2418,6 @@ function SheetsEditorInner({
                             }}
                             className="absolute -right-[4px] -bottom-[4px] w-[8px] h-[8px] bg-[#137333] border border-white cursor-crosshair z-30 hover:scale-125 transition-transform"
                           />
-                        )}
-
-                        {/* Remote collaborator cursor flag */}
-                        {remote && (
-                          <div
-                            style={{ borderColor: remote.color }}
-                            className="pointer-events-none absolute inset-0 border-2 z-20"
-                          >
-                            <span
-                              style={{ backgroundColor: remote.color }}
-                              className="absolute -top-4 left-0 text-[9px] font-semibold text-white px-1 rounded-sm whitespace-nowrap"
-                            >
-                              {remote.name}
-                            </span>
-                          </div>
                         )}
                       </div>
                     );
@@ -2554,10 +2627,12 @@ function SheetsEditorInner({
           user={user}
           draftAnchor={activeCellData?.value ?? ''}
           draftAnchorRef={`${activeSheet.name}!${addressFromRowCol(selected.row, selected.col)}`}
+          draftAnchorObject={activeCellAnchorObject}
           onClose={() => setRightPanel('none')}
           onCreate={onCreateComment}
           onReply={onReplyComment}
           onToggleStatus={onToggleCommentStatus}
+          onJumpToAnchor={handleJumpToAnchor}
         />
       )}
       {rightPanel === 'history' && (
