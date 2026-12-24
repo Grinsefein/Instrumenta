@@ -72,7 +72,12 @@ import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
 import { ExpressiveColorPicker } from '../components/expressive/ExpressiveColorPicker';
 import { LinkInputDialog } from '../components/expressive/ExpressiveDialog';
 import { useSnackbar } from '../components/expressive/SnackbarProvider';
-import { MobileFloatingToolbar } from '../components/expressive/MobileFloatingToolbar';
+import { useVisualViewport } from '../hooks/useVisualViewport';
+import {
+  MobileAccessoryBar,
+  MobileFormatSheet,
+  type MobileFormatTab,
+} from '../components/expressive/MobileFormatSheet';
 import {
   DEFAULT_DOC_CHART_ATTRS,
   DocChartExtension,
@@ -461,6 +466,10 @@ function DocsEditorInner({
   const [docTabs, setDocTabs] = useState<DocTabMeta[]>([]);
   const [activeDocTabId, setActiveDocTabId] = useState<string | null>(null);
   const [moveOpen, setMoveOpen] = useState(false);
+  const viewport = useVisualViewport();
+  const [mobileEditing, setMobileEditing] = useState(false);
+  const [mobileFormatOpen, setMobileFormatOpen] = useState(false);
+  const [mobileFormatTab, setMobileFormatTab] = useState<MobileFormatTab>('text');
   const [shareOpen, setShareOpen] = useState(false);
   const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
@@ -1597,11 +1606,16 @@ function DocsEditorInner({
     };
   }, [listMenuOpen]);
 
-  // Keep editor.editable in sync with mode + role + trash state.
+  // Keep editor.editable in sync with mode + role + trash state + mobile View-Lock.
   useEffect(() => {
     if (!editor) return;
-    editor.setEditable(docMode !== 'viewing' && !meta.trashed && (canEdit || (docMode === 'suggesting' && role === 'commenter')));
-  }, [editor, docMode, canEdit, role, meta.trashed]);
+    const baseEditable =
+      docMode !== 'viewing' &&
+      !meta.trashed &&
+      (canEdit || (docMode === 'suggesting' && role === 'commenter'));
+    const mobileUnlocked = !viewport.isMobile || mobileEditing;
+    editor.setEditable(baseEditable && mobileUnlocked);
+  }, [editor, docMode, canEdit, role, meta.trashed, viewport.isMobile, mobileEditing]);
 
   const bumpSuggestions = useCallback(() => {
     setSuggestionsTick((v) => v + 1);
@@ -2853,7 +2867,179 @@ function DocsEditorInner({
       moveOpen={moveOpen}
       onOpenMove={() => setMoveOpen(true)}
       onCloseMove={() => setMoveOpen(false)}
-      onRestoreEditorFocus={() => editor?.commands.focus()}
+      onRestoreEditorFocus={() => {
+        if (viewport.isMobile && !mobileEditing) return;
+        editor?.commands.focus();
+      }}
+      mobileEditing={mobileEditing}
+      onMobileEditingChange={(editing) => {
+        setMobileEditing(editing);
+        if (editing) {
+          editor?.setEditable(
+            docMode !== 'viewing' &&
+              !meta.trashed &&
+              (canEdit || (docMode === 'suggesting' && role === 'commenter')),
+          );
+          window.requestAnimationFrame(() => editor?.commands.focus());
+        } else {
+          setMobileFormatOpen(false);
+          editor?.commands.blur();
+        }
+      }}
+      hideDesktopToolbarOnMobile
+      mobileAccessoryBar={
+        editor ? (
+          <MobileAccessoryBar
+            accentColor="#0B57D0"
+            onDone={() => {
+              setMobileFormatOpen(false);
+              setMobileEditing(false);
+              editor.commands.blur();
+            }}
+            onUndo={() => editor.chain().focus().undo().run()}
+            onRedo={() => editor.chain().focus().redo().run()}
+            canUndo={editor.can().undo()}
+            canRedo={editor.can().redo()}
+            isBold={editor.isActive('bold')}
+            isItalic={editor.isActive('italic')}
+            isUnderline={editor.isActive('underline')}
+            onBold={() => editor.chain().focus().toggleBold().run()}
+            onItalic={() => editor.chain().focus().toggleItalic().run()}
+            onUnderline={() => editor.chain().focus().toggleUnderline().run()}
+            onColor={() => {
+              setMobileFormatTab('text');
+              setMobileFormatOpen(true);
+            }}
+            onAlign={() => {
+              const next = editor.isActive({ textAlign: 'center' })
+                ? 'right'
+                : editor.isActive({ textAlign: 'right' })
+                  ? 'left'
+                  : 'center';
+              editor.chain().focus().setTextAlign(next).run();
+            }}
+            onList={() => editor.chain().focus().toggleBulletList().run()}
+            onInsert={() => {
+              setMobileFormatTab('secondary');
+              setMobileFormatOpen(true);
+            }}
+            onOpenFormatSheet={() => setMobileFormatOpen((v) => !v)}
+            formatSheetOpen={mobileFormatOpen}
+          />
+        ) : undefined
+      }
+      mobileFormatSheet={
+        editor ? (
+          <MobileFormatSheet
+            open={mobileFormatOpen}
+            onClose={() => setMobileFormatOpen(false)}
+            accentColor="#0B57D0"
+            textTabLabel="Text"
+            secondaryTabLabel="Paragraph"
+            activeTab={mobileFormatTab}
+            onTabChange={setMobileFormatTab}
+            textContent={
+              <div className="space-y-4">
+                <div className="grid grid-cols-5 gap-2">
+                  {[
+                    { id: 'bold', label: 'Bold', active: editor.isActive('bold'), icon: <Bold className="w-5 h-5" />, run: () => editor.chain().focus().toggleBold().run() },
+                    { id: 'italic', label: 'Italic', active: editor.isActive('italic'), icon: <Italic className="w-5 h-5" />, run: () => editor.chain().focus().toggleItalic().run() },
+                    { id: 'underline', label: 'Underline', active: editor.isActive('underline'), icon: <UnderlineIcon className="w-5 h-5" />, run: () => editor.chain().focus().toggleUnderline().run() },
+                    { id: 'strike', label: 'Strike', active: editor.isActive('strike'), icon: <Strikethrough className="w-5 h-5" />, run: () => editor.chain().focus().toggleStrike().run() },
+                    { id: 'code', label: 'Code', active: editor.isActive('code'), icon: <Code className="w-5 h-5" />, run: () => editor.chain().focus().toggleCode().run() },
+                  ].map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-label={item.label}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={item.run}
+                      className={`h-11 rounded-xl flex items-center justify-center border transition-colors cursor-pointer ${
+                        item.active
+                          ? 'bg-[#D3E3FD] border-[#0B57D0]/30 text-[#0B57D0]'
+                          : 'bg-slate-50 border-slate-200 text-[#1F1F1F]'
+                      }`}
+                    >
+                      {item.icon}
+                    </button>
+                  ))}
+                </div>
+                <div>
+                  <p className="text-xs font-medium text-[#5F6368] mb-2">Text color</p>
+                  <div className="flex flex-wrap gap-2">
+                    {['#1F1F1F', '#5F6368', '#0B57D0', '#137333', '#C5221F', '#C2591A', '#673AB7'].map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        aria-label={`Color ${c}`}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => editor.chain().focus().setColor(c).run()}
+                        style={{ backgroundColor: c }}
+                        className="w-9 h-9 rounded-full border-2 border-white shadow-sm ring-1 ring-slate-200 cursor-pointer"
+                      />
+                    ))}
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => editor.chain().focus().unsetAllMarks().run()}
+                      className="h-9 px-3 rounded-full border border-slate-200 text-xs font-medium text-[#444746] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <RemoveFormatting className="w-3.5 h-3.5" />
+                      Clear
+                    </button>
+                  </div>
+                </div>
+              </div>
+            }
+            secondaryContent={
+              <div className="space-y-4">
+                <div>
+                  <p className="text-xs font-medium text-[#5F6368] mb-2">Style</p>
+                  <div className="grid grid-cols-4 gap-2">
+                    {[
+                      { label: 'Normal', active: editor.isActive('paragraph'), run: () => editor.chain().focus().setParagraph().run() },
+                      { label: 'H1', active: editor.isActive('heading', { level: 1 }), run: () => editor.chain().focus().toggleHeading({ level: 1 }).run() },
+                      { label: 'H2', active: editor.isActive('heading', { level: 2 }), run: () => editor.chain().focus().toggleHeading({ level: 2 }).run() },
+                      { label: 'H3', active: editor.isActive('heading', { level: 3 }), run: () => editor.chain().focus().toggleHeading({ level: 3 }).run() },
+                    ].map((s) => (
+                      <button
+                        key={s.label}
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={s.run}
+                        className={`h-10 rounded-xl border text-sm font-medium cursor-pointer ${
+                          s.active
+                            ? 'bg-[#D3E3FD] border-[#0B57D0]/30 text-[#0B57D0]'
+                            : 'bg-slate-50 border-slate-200 text-[#1F1F1F]'
+                        }`}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <p className="text-xs font-medium text-[#5F6368] mb-2">Alignment &amp; lists</p>
+                  <div className="grid grid-cols-6 gap-2">
+                    <button type="button" aria-label="Align left" onMouseDown={(e) => e.preventDefault()} onClick={() => editor.chain().focus().setTextAlign('left').run()} className="h-10 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-center cursor-pointer"><AlignLeft className="w-4 h-4" /></button>
+                    <button type="button" aria-label="Align center" onMouseDown={(e) => e.preventDefault()} onClick={() => editor.chain().focus().setTextAlign('center').run()} className="h-10 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-center cursor-pointer"><AlignCenter className="w-4 h-4" /></button>
+                    <button type="button" aria-label="Align right" onMouseDown={(e) => e.preventDefault()} onClick={() => editor.chain().focus().setTextAlign('right').run()} className="h-10 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-center cursor-pointer"><AlignRight className="w-4 h-4" /></button>
+                    <button type="button" aria-label="Bullet list" onMouseDown={(e) => e.preventDefault()} onClick={() => editor.chain().focus().toggleBulletList().run()} className="h-10 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-center cursor-pointer"><List className="w-4 h-4" /></button>
+                    <button type="button" aria-label="Numbered list" onMouseDown={(e) => e.preventDefault()} onClick={() => editor.chain().focus().toggleOrderedList().run()} className="h-10 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-center cursor-pointer"><ListOrdered className="w-4 h-4" /></button>
+                    <button type="button" aria-label="Checklist" onMouseDown={(e) => e.preventDefault()} onClick={() => editor.chain().focus().toggleTaskList().run()} className="h-10 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-center cursor-pointer"><CheckSquare className="w-4 h-4" /></button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={handleInsertLink} className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"><Link2 className="w-4 h-4" /> Link</button>
+                  <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()} className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"><Table2 className="w-4 h-4" /> Table</button>
+                  <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => editor.chain().focus().toggleBlockquote().run()} className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"><Quote className="w-4 h-4" /> Quote</button>
+                  <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={handleOpenComments} className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"><MessageSquarePlus className="w-4 h-4" /> Comment</button>
+                </div>
+              </div>
+            }
+          />
+        ) : undefined
+      }
     >
       <input ref={fileInputRef} type="file" accept=".docx,.md,.markdown,.html,.htm,.txt" onChange={handleImportDoc} className="hidden" />
       <input ref={imageInputRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={handleInsertImageFile} className="hidden" />
@@ -3205,7 +3391,15 @@ function DocsEditorInner({
                 />
               )}
 
-              <div className="relative z-10">
+              <div
+                className="relative z-10"
+                onDoubleClick={() => {
+                  if (viewport.isMobile && canEdit && !mobileEditing) {
+                    setMobileEditing(true);
+                    window.requestAnimationFrame(() => editor?.commands.focus());
+                  }
+                }}
+              >
                 <EditorContent editor={editor} />
               </div>
 
@@ -3699,26 +3893,6 @@ function DocsEditorInner({
         onCompare={handleCompareDocs}
         onOpenResult={(id) => onNavigate(`/docs/${id}`)}
       />
-
-      {editor && (
-        <MobileFloatingToolbar
-          accent="#0B57D0"
-          accentTint="#D3E3FD"
-          actions={[
-            { id: 'bold', label: 'Bold', icon: <Bold className="w-4 h-4" />, active: editor.isActive('bold'), disabled: !canEdit, onClick: () => editor.chain().focus().toggleBold().run() },
-            { id: 'italic', label: 'Italic', icon: <Italic className="w-4 h-4" />, active: editor.isActive('italic'), disabled: !canEdit, onClick: () => editor.chain().focus().toggleItalic().run() },
-            { id: 'underline', label: 'Underline', icon: <UnderlineIcon className="w-4 h-4" />, active: editor.isActive('underline'), disabled: !canEdit, onClick: () => editor.chain().focus().toggleUnderline().run() },
-            { id: 'list', label: 'Bullet list', icon: <List className="w-4 h-4" />, active: editor.isActive('bulletList'), disabled: !canEdit, onClick: () => editor.chain().focus().toggleBulletList().run() },
-            { id: 'link', label: 'Insert link', icon: <Link2 className="w-4 h-4" />, disabled: !canEdit, onClick: handleInsertLink },
-          ]}
-          primaryAction={{
-            id: 'comment',
-            label: t('addComment'),
-            icon: <MessageSquarePlus className="w-5 h-5" />,
-            onClick: handleOpenComments,
-          }}
-        />
-      )}
     </EditorShell>
   );
 }

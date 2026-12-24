@@ -606,7 +606,7 @@ async function main() {
       { name: 'docs', url: `/docs/${stressDoc.id}`, selector: '[data-testid="docs-paper"]' },
       { name: 'sheets', url: `/sheets/${sheetDoc.id}`, selector: '[data-testid="sheets-grid"]' },
       { name: 'slides', url: `/slides/${slideDoc.id}`, selector: '[data-testid="slides-canvas"]' },
-      { name: 'forms', url: `/forms/${formDoc.id}`, selector: '[data-testid="form-publish-pill"]' },
+      { name: 'forms', url: `/forms/${formDoc.id}`, selector: '[data-testid="form-tab-questions"]' },
     ];
 
     const overflowIssues = [];
@@ -633,6 +633,42 @@ async function main() {
         }
         // Assert sub-100ms input latency budget on Docs editor across desktop & mobile
         if (r.name === 'docs') {
+          if (vp.name === 'mobile') {
+            await vpPage.waitForSelector('[data-testid="mobile-top-bar"]', { timeout: 5000 });
+            await vpPage.waitForSelector('[data-testid="mobile-edit-fab"]', { timeout: 5000 });
+            // Verify mobile drill-down menu sheet & >= 48px touch rows
+            await vpPage.click('[data-testid="mobile-more-menu-btn"]');
+            await vpPage.waitForSelector('[data-testid="mobile-menu-sheet"]', { timeout: 5000 });
+            const firstRowH = await vpPage.evaluate(() => {
+              const btn = document.querySelector('[data-testid^="mobile-menu-item-"]');
+              return btn ? btn.getBoundingClientRect().height : 0;
+            });
+            assert.ok(firstRowH >= 48, `MobileMenuSheet touch row height ${firstRowH}px < 48px`);
+            await vpPage.click('[data-testid="mobile-menu-item-root:file"]');
+            await vpPage.waitForSelector('[data-testid="mobile-menu-back"]', { timeout: 5000 });
+            await vpPage.click('[data-testid="mobile-menu-back"]');
+            await vpPage.keyboard.press('Escape');
+            await vpPage.waitForTimeout(150);
+
+            // Unlock editing via View-Lock Edit Pencil FAB -> verify accessory bar + A_ format sheet
+            await vpPage.click('[data-testid="mobile-edit-fab"]');
+            await vpPage.waitForSelector('[data-testid="mobile-accessory-bar"]', { timeout: 5000 });
+            await vpPage.click('[data-testid="mobile-accessory-format"]');
+            await vpPage.waitForSelector('[data-testid="mobile-format-sheet"]', { timeout: 5000 });
+            await vpPage.click('[data-testid="mobile-format-tab-secondary"]');
+            await vpPage.click('[data-testid="mobile-accessory-done"]');
+            await vpPage.waitForSelector('[data-testid="mobile-edit-fab"]', { timeout: 5000 });
+            console.log(`    ✓ mobile Docs shell: top bar, menu sheet (${Math.round(firstRowH)}px rows), edit FAB, accessory bar, format sheet`);
+          }
+          if (vp.name === 'tablet') {
+            const hasMore = await vpPage.locator('[data-testid="tablet-toolbar-more"]').count();
+            if (hasMore > 0) {
+              await vpPage.click('[data-testid="tablet-toolbar-more"]');
+              await vpPage.waitForSelector('[data-testid="tablet-toolbar-popover"]', { timeout: 5000 });
+              await vpPage.keyboard.press('Escape');
+              console.log('    ✓ tablet Docs toolbar overflow popover verified');
+            }
+          }
           const latencyMs = await vpPage.evaluate(async () => {
             const pm = document.querySelector('[data-testid="docs-paper"] .ProseMirror');
             if (!pm) return 0;

@@ -54,7 +54,11 @@ import { useSnackbar } from '../components/expressive/SnackbarProvider';
 import { apiFetch } from '../lib/auth';
 import { ExpressiveColorPicker } from '../components/expressive/ExpressiveColorPicker';
 import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
-import { MobileFloatingToolbar } from '../components/expressive/MobileFloatingToolbar';
+import {
+  MobileAccessoryBar,
+  MobileFormatSheet,
+  type MobileFormatTab,
+} from '../components/expressive/MobileFormatSheet';
 import {
   SheetsMenuDialogs,
   type SheetsDialogKind,
@@ -303,6 +307,9 @@ function SheetsEditorInner({
   const { showSnackbar } = useSnackbar();
   const canEdit = (role === 'owner' || role === 'editor') && !meta.trashed;
   const [moveOpen, setMoveOpen] = useState(false);
+  const [mobileEditing, setMobileEditing] = useState(false);
+  const [mobileFormatOpen, setMobileFormatOpen] = useState(false);
+  const [mobileFormatTab, setMobileFormatTab] = useState<MobileFormatTab>('text');
   const ydoc = session.doc;
   const undoManagerRef = useRef<Y.UndoManager | null>(null);
 
@@ -2936,6 +2943,166 @@ function SheetsEditorInner({
       onOpenMove={() => setMoveOpen(true)}
       onCloseMove={() => setMoveOpen(false)}
       onRestoreEditorFocus={() => gridContainerRef.current?.focus()}
+      mobileEditing={mobileEditing}
+      onMobileEditingChange={(editing) => {
+        setMobileEditing(editing);
+        if (!editing) setMobileFormatOpen(false);
+      }}
+      hideDesktopToolbarOnMobile
+      mobileAccessoryBar={
+        <MobileAccessoryBar
+          accentColor="#137333"
+          onDone={() => {
+            setMobileFormatOpen(false);
+            setMobileEditing(false);
+            (document.activeElement as HTMLElement | null)?.blur?.();
+          }}
+          onUndo={() => undoManagerRef.current?.undo()}
+          onRedo={() => undoManagerRef.current?.redo()}
+          isBold={Boolean(activeCellStyle.bold)}
+          isItalic={Boolean(activeCellStyle.italic)}
+          isUnderline={Boolean(activeCellStyle.underline)}
+          onBold={() => applyStyleToSelection({ bold: !activeCellStyle.bold })}
+          onItalic={() => applyStyleToSelection({ italic: !activeCellStyle.italic })}
+          onUnderline={() => applyStyleToSelection({ underline: !activeCellStyle.underline })}
+          onColor={() => {
+            setMobileFormatTab('text');
+            setMobileFormatOpen(true);
+          }}
+          onAlign={() => {
+            const next =
+              activeCellStyle.align === 'center'
+                ? 'right'
+                : activeCellStyle.align === 'right'
+                  ? 'left'
+                  : 'center';
+            applyStyleToSelection({ align: next });
+          }}
+          onInsert={() => {
+            setMobileFormatTab('secondary');
+            setMobileFormatOpen(true);
+          }}
+          onOpenFormatSheet={() => setMobileFormatOpen((v) => !v)}
+          formatSheetOpen={mobileFormatOpen}
+          extraActions={[
+            {
+              id: 'currency',
+              label: 'Currency',
+              icon: <DollarSign className="w-[18px] h-[18px]" />,
+              disabled: !canEdit,
+              onClick: () => applyStyleToSelection({ format: 'currency' }),
+            },
+            {
+              id: 'percent',
+              label: 'Percent',
+              icon: <Percent className="w-[18px] h-[18px]" />,
+              disabled: !canEdit,
+              onClick: () => applyStyleToSelection({ format: 'percent' }),
+            },
+          ]}
+        />
+      }
+      mobileFormatSheet={
+        <MobileFormatSheet
+          open={mobileFormatOpen}
+          onClose={() => setMobileFormatOpen(false)}
+          accentColor="#137333"
+          textTabLabel="Text"
+          secondaryTabLabel="Cell"
+          activeTab={mobileFormatTab}
+          onTabChange={setMobileFormatTab}
+          textContent={
+            <div className="space-y-4">
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  { id: 'bold', label: 'Bold', active: Boolean(activeCellStyle.bold), icon: <Bold className="w-5 h-5" />, run: () => applyStyleToSelection({ bold: !activeCellStyle.bold }) },
+                  { id: 'italic', label: 'Italic', active: Boolean(activeCellStyle.italic), icon: <Italic className="w-5 h-5" />, run: () => applyStyleToSelection({ italic: !activeCellStyle.italic }) },
+                  { id: 'underline', label: 'Underline', active: Boolean(activeCellStyle.underline), icon: <Underline className="w-5 h-5" />, run: () => applyStyleToSelection({ underline: !activeCellStyle.underline }) },
+                ].map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-label={item.label}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={item.run}
+                    className={`h-11 rounded-xl flex items-center justify-center border cursor-pointer ${
+                      item.active
+                        ? 'bg-[#CEEAD6] border-[#137333]/30 text-[#137333]'
+                        : 'bg-slate-50 border-slate-200 text-[#1F1F1F]'
+                    }`}
+                  >
+                    {item.icon}
+                  </button>
+                ))}
+              </div>
+              <div>
+                <p className="text-xs font-medium text-[#5F6368] mb-2">Text color</p>
+                <div className="flex flex-wrap gap-2">
+                  {['#1F1F1F', '#5F6368', '#137333', '#0B57D0', '#C5221F', '#C2591A'].map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      aria-label={`Text color ${c}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => applyStyleToSelection({ color: c })}
+                      style={{ backgroundColor: c }}
+                      className="w-9 h-9 rounded-full border-2 border-white shadow-sm ring-1 ring-slate-200 cursor-pointer"
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+          }
+          secondaryContent={
+            <div className="space-y-4">
+              <div>
+                <p className="text-xs font-medium text-[#5F6368] mb-2">Number format</p>
+                <div className="grid grid-cols-4 gap-2">
+                  {[
+                    { id: 'auto', label: 'Auto' },
+                    { id: 'currency', label: '$ Currency' },
+                    { id: 'percent', label: '% Percent' },
+                    { id: 'number', label: '123' },
+                  ].map((fmt) => (
+                    <button
+                      key={fmt.id}
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => applyStyleToSelection({ format: fmt.id === 'auto' ? 'general' : (fmt.id as 'currency' | 'percent' | 'number') })}
+                      className="h-10 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium text-[#1F1F1F] cursor-pointer"
+                    >
+                      {fmt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <p className="text-xs font-medium text-[#5F6368] mb-2">Fill color</p>
+                <div className="flex flex-wrap gap-2">
+                  {['#FFFFFF', '#F8FAFD', '#E6F4EA', '#FEF7E0', '#E8F0FE', '#FCE8E6'].map((bg) => (
+                    <button
+                      key={bg}
+                      type="button"
+                      aria-label={`Fill ${bg}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => applyStyleToSelection({ bg })}
+                      style={{ backgroundColor: bg }}
+                      className="w-9 h-9 rounded-full border border-slate-300 shadow-sm cursor-pointer"
+                    />
+                  ))}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => applyStyleToSelection({ align: 'left' })} className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"><AlignLeft className="w-4 h-4" /> Left</button>
+                <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => applyStyleToSelection({ align: 'center' })} className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"><AlignCenter className="w-4 h-4" /> Center</button>
+                <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => applyStyleToSelection({ align: 'right' })} className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"><AlignRight className="w-4 h-4" /> Right</button>
+                <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={addSheet} className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"><Plus className="w-4 h-4" /> New sheet</button>
+                <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => toggleRightPanel('charts')} className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"><BarChart3 className="w-4 h-4" /> Charts</button>
+              </div>
+            </div>
+          }
+        />
+      }
     >
       <input ref={fileInputRef} type="file" accept=".csv,.xlsx" onChange={handleImportFile} className="hidden" />
 
@@ -3687,24 +3854,6 @@ function SheetsEditorInner({
           }
         }}
         onNotify={(message, tone) => showSnackbar({ message, tone })}
-      />
-
-      <MobileFloatingToolbar
-        accent="#137333"
-        accentTint="#CEEAD6"
-        actions={[
-          { id: 'currency', label: 'Currency', icon: <DollarSign className="w-4 h-4" />, disabled: !canEdit, onClick: () => applyStyleToSelection({ format: 'currency' }) },
-          { id: 'percent', label: 'Percent', icon: <Percent className="w-4 h-4" />, disabled: !canEdit, onClick: () => applyStyleToSelection({ format: 'percent' }) },
-          { id: 'bold', label: 'Bold', icon: <Bold className="w-4 h-4" />, active: Boolean(activeCellStyle.bold), disabled: !canEdit, onClick: () => applyStyleToSelection({ bold: !activeCellStyle.bold }) },
-          { id: 'charts', label: t('sheetsCharts'), icon: <BarChart3 className="w-4 h-4" />, active: rightPanel === 'charts', onClick: () => toggleRightPanel('charts') },
-        ]}
-        primaryAction={{
-          id: 'add-sheet',
-          label: 'Add sheet',
-          icon: <Plus className="w-5 h-5" />,
-          disabled: !canEdit,
-          onClick: addSheet,
-        }}
       />
     </EditorShell>
   );

@@ -46,7 +46,11 @@ import type { CompanionTool } from '../components/CompanionRail';
 import { useI18n } from '../lib/i18n';
 import { ExpressiveColorPicker } from '../components/expressive/ExpressiveColorPicker';
 import { useSnackbar } from '../components/expressive/SnackbarProvider';
-import { MobileFloatingToolbar } from '../components/expressive/MobileFloatingToolbar';
+import {
+  MobileAccessoryBar,
+  MobileFormatSheet,
+  type MobileFormatTab,
+} from '../components/expressive/MobileFormatSheet';
 import {
   SLIDE_HEIGHT,
   SLIDE_THEMES,
@@ -1558,6 +1562,9 @@ function SlidesEditorInner({
   const [connectorMenuOpen, setConnectorMenuOpen] = useState(false);
   const [presentMenuOpen, setPresentMenuOpen] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
+  const [mobileEditing, setMobileEditing] = useState(false);
+  const [mobileFormatOpen, setMobileFormatOpen] = useState(false);
+  const [mobileFormatTab, setMobileFormatTab] = useState<MobileFormatTab>('text');
   const [shareOpen, setShareOpen] = useState(false);
   const [themeBuilderOpen, setThemeBuilderOpen] = useState(false);
   const [importSlidesOpen, setImportSlidesOpen] = useState(false);
@@ -3576,6 +3583,198 @@ function SlidesEditorInner({
       onOpenMove={() => setMoveOpen(true)}
       onCloseMove={() => setMoveOpen(false)}
       onRestoreEditorFocus={() => stageRef.current?.focus()}
+      mobileEditing={mobileEditing}
+      onMobileEditingChange={(editing) => {
+        setMobileEditing(editing);
+        if (!editing) setMobileFormatOpen(false);
+      }}
+      hideDesktopToolbarOnMobile
+      mobileAccessoryBar={
+        <MobileAccessoryBar
+          accentColor="#C2591A"
+          onDone={() => {
+            setMobileFormatOpen(false);
+            setMobileEditing(false);
+            (document.activeElement as HTMLElement | null)?.blur?.();
+          }}
+          onUndo={() => undoManagerRef.current?.undo()}
+          onRedo={() => undoManagerRef.current?.redo()}
+          isBold={selectedEl?.style.fontWeight === 'bold'}
+          isItalic={selectedEl?.style.fontStyle === 'italic'}
+          onBold={() => {
+            if (!selectedEl) return;
+            updateElementStyle(selectedEl.id, {
+              fontWeight: selectedEl.style.fontWeight === 'bold' ? 'normal' : 'bold',
+            });
+          }}
+          onItalic={() => {
+            if (!selectedEl) return;
+            updateElementStyle(selectedEl.id, {
+              fontStyle: selectedEl.style.fontStyle === 'italic' ? 'normal' : 'italic',
+            });
+          }}
+          onColor={() => {
+            setMobileFormatTab(selectedEl?.type === 'text' ? 'text' : 'secondary');
+            setMobileFormatOpen(true);
+          }}
+          onAlign={() => {
+            if (!selectedEl) return;
+            const next =
+              selectedEl.style.textAlign === 'center'
+                ? 'right'
+                : selectedEl.style.textAlign === 'right'
+                  ? 'left'
+                  : 'center';
+            updateElementStyle(selectedEl.id, { textAlign: next });
+          }}
+          onInsert={() => {
+            setMobileFormatTab('secondary');
+            setMobileFormatOpen(true);
+          }}
+          onOpenFormatSheet={() => setMobileFormatOpen((v) => !v)}
+          formatSheetOpen={mobileFormatOpen}
+          extraActions={[
+            {
+              id: 'new-slide',
+              label: t('slidesNewSlide'),
+              icon: <Plus className="w-[18px] h-[18px]" />,
+              disabled: !canEdit,
+              onClick: () => addSlide('title-body'),
+            },
+          ]}
+        />
+      }
+      mobileFormatSheet={
+        <MobileFormatSheet
+          open={mobileFormatOpen}
+          onClose={() => setMobileFormatOpen(false)}
+          accentColor="#C2591A"
+          textTabLabel="Text"
+          secondaryTabLabel="Shape"
+          activeTab={mobileFormatTab}
+          onTabChange={setMobileFormatTab}
+          textContent={
+            <div className="space-y-4">
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  disabled={!selectedEl}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => selectedEl && updateElementStyle(selectedEl.id, { fontWeight: selectedEl.style.fontWeight === 'bold' ? 'normal' : 'bold' })}
+                  className={`h-11 rounded-xl border text-sm font-bold disabled:opacity-40 cursor-pointer ${
+                    selectedEl?.style.fontWeight === 'bold'
+                      ? 'bg-[#FEEFC3] border-[#C2591A]/30 text-[#C2591A]'
+                      : 'bg-slate-50 border-slate-200 text-[#1F1F1F]'
+                  }`}
+                >
+                  B
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedEl}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => selectedEl && updateElementStyle(selectedEl.id, { fontStyle: selectedEl.style.fontStyle === 'italic' ? 'normal' : 'italic' })}
+                  className={`h-11 rounded-xl border text-sm italic disabled:opacity-40 cursor-pointer ${
+                    selectedEl?.style.fontStyle === 'italic'
+                      ? 'bg-[#FEEFC3] border-[#C2591A]/30 text-[#C2591A]'
+                      : 'bg-slate-50 border-slate-200 text-[#1F1F1F]'
+                  }`}
+                >
+                  I
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedEl}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => selectedEl && updateElementStyle(selectedEl.id, { textAlign: selectedEl.style.textAlign === 'center' ? 'left' : 'center' })}
+                  className="h-11 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium disabled:opacity-40 cursor-pointer"
+                >
+                  Center
+                </button>
+              </div>
+              <div>
+                <p className="text-xs font-medium text-[#5F6368] mb-2">Text color</p>
+                <div className="flex flex-wrap gap-2">
+                  {['#1F1F1F', '#FFFFFF', '#C2591A', '#0B57D0', '#137333', '#C5221F'].map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      disabled={!selectedEl}
+                      aria-label={`Color ${c}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => selectedEl && updateElementStyle(selectedEl.id, { color: c })}
+                      style={{ backgroundColor: c }}
+                      className="w-9 h-9 rounded-full border border-slate-300 shadow-sm disabled:opacity-40 cursor-pointer"
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+          }
+          secondaryContent={
+            <div className="space-y-4">
+              <div>
+                <p className="text-xs font-medium text-[#5F6368] mb-2">Insert on slide</p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={!canEdit}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => addElement({ id: uid('el'), type: 'text', x: 120, y: 120, w: 360, h: 72, rotation: 0, z: 10, text: 'Tap to edit text', style: { fontSize: 24, color: theme.text, fontFamily: theme.bodyFont } })}
+                    className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Type className="w-4 h-4" /> Text box
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canEdit}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => addElement({ id: uid('el'), type: 'shape', shape: 'rounded', x: 200, y: 140, w: 200, h: 120, rotation: 0, z: 8, style: { fill: theme.accent, opacity: 0.9 } })}
+                    className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Square className="w-4 h-4" /> Shape
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canEdit}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => addSlide('title-body')}
+                    className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" /> New slide
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => { setMobileFormatOpen(false); setCompanionTool(null); setRightPanel('design'); setDesignTab('transition'); }}
+                    className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Sparkles className="w-4 h-4" /> Transition
+                  </button>
+                </div>
+              </div>
+              {selectedEl && (
+                <div>
+                  <p className="text-xs font-medium text-[#5F6368] mb-2">Shape fill</p>
+                  <div className="flex flex-wrap gap-2">
+                    {[theme.accent, '#0B57D0', '#137333', '#C5221F', '#FEF7E0', '#1F1F1F', '#FFFFFF'].map((fill) => (
+                      <button
+                        key={fill}
+                        type="button"
+                        aria-label={`Fill ${fill}`}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => updateElementStyle(selectedEl.id, { fill })}
+                        style={{ backgroundColor: fill }}
+                        className="w-9 h-9 rounded-full border border-slate-300 shadow-sm cursor-pointer"
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          }
+        />
+      }
       rightActions={
         <div ref={presentMenuRef} className="relative flex items-center shrink-0">
           <div className="inline-flex items-center rounded-full border border-[#DDD4C7] bg-white overflow-hidden">
@@ -4148,23 +4347,6 @@ function SlidesEditorInner({
           onSwitchPreviewRole={setRole}
         />
       )}
-
-      <MobileFloatingToolbar
-        accent="#C2591A"
-        accentTint="#FEEFC3"
-        actions={[
-          { id: 'text', label: 'Add text', icon: <Type className="w-4 h-4" />, disabled: !canEdit, onClick: () => addElement({ id: uid('el'), type: 'text', x: 120, y: 120, w: 360, h: 72, rotation: 0, z: 10, text: 'Tap to edit text', style: { fontSize: 24, color: theme.text, fontFamily: theme.bodyFont } }) },
-          { id: 'shape', label: 'Add shape', icon: <Square className="w-4 h-4" />, disabled: !canEdit, onClick: () => addElement({ id: uid('el'), type: 'shape', shape: 'rounded', x: 200, y: 140, w: 200, h: 120, rotation: 0, z: 8, style: { fill: theme.accent, opacity: 0.9 } }) },
-          { id: 'transition', label: t('slidesTabTransition'), icon: <Sparkles className="w-4 h-4" />, active: rightPanel === 'design' && designTab === 'transition', onClick: () => { setCompanionTool(null); setRightPanel('design'); setDesignTab('transition'); } },
-          { id: 'new-slide', label: t('slidesNewSlide'), icon: <Plus className="w-4 h-4" />, disabled: !canEdit, onClick: () => addSlide('title-body') },
-        ]}
-        primaryAction={{
-          id: 'present',
-          label: t('slidesPresent'),
-          icon: <Play className="w-5 h-5 fill-current" />,
-          onClick: () => onNavigate(`/present/${encodeURIComponent(docId)}`),
-        }}
-      />
       <SlidesMenuDialogs
         active={activeDialog}
         onClose={() => setActiveDialog(null)}

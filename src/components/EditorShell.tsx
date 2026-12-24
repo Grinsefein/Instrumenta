@@ -13,6 +13,10 @@ import {
   Search,
   Trash2,
   RotateCcw,
+  Undo2,
+  Redo2,
+  MoreVertical,
+  Pencil,
 } from 'lucide-react';
 import type { AwarenessUser, DocKind, DocMeta, DocRole, SyncStatus, UserProfile } from '../lib/types';
 import type { AwarenessStore } from '../lib/crdt/workspaceDoc';
@@ -43,6 +47,9 @@ import {
 } from '../lib/actions/actionRegistry';
 import { apiFetch } from '../lib/auth';
 import { useSnackbar } from './expressive/SnackbarProvider';
+import { useVisualViewport } from '../hooks/useVisualViewport';
+import { MobileMenuSheet } from './expressive/MobileMenuSheet';
+import { TabletToolbarOverflow } from './expressive/TabletToolbarOverflow';
 
 export function getAppAccent(kind: DocKind): {
   primary: string;
@@ -138,6 +145,15 @@ interface EditorShellProps {
   onOpenDetails?: () => void;
   onCloseDetails?: () => void;
   onRestoreEditorFocus?: () => void;
+  /** Controlled mobile edit-mode state (< 768px). When false, shows View-Lock Edit Pencil FAB. */
+  mobileEditing?: boolean;
+  onMobileEditingChange?: (editing: boolean) => void;
+  /** Optional keyboard-docked accessory toolbar rendered on mobile while editing. */
+  mobileAccessoryBar?: ReactNode;
+  /** Optional half-height A_ format bottom sheet rendered on mobile. */
+  mobileFormatSheet?: ReactNode;
+  /** Hide the horizontal pill toolbar on mobile (< 768px) when mobile chrome replaces it. */
+  hideDesktopToolbarOnMobile?: boolean;
   children: ReactNode;
 }
 
@@ -175,10 +191,16 @@ export function EditorShell({
   onOpenDetails,
   onCloseDetails,
   onRestoreEditorFocus,
+  mobileEditing,
+  onMobileEditingChange,
+  mobileAccessoryBar,
+  mobileFormatSheet,
+  hideDesktopToolbarOnMobile,
   children,
 }: EditorShellProps) {
   const { t, locale } = useI18n();
   const { showSnackbar } = useSnackbar();
+  const viewport = useVisualViewport();
   const accent = getAppAccent(meta.kind);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(meta.title);
@@ -189,6 +211,17 @@ export function EditorShell({
   const [sharedDialog, setSharedDialog] = useState<SharedDialogKind>(null);
   const [restoringDoc, setRestoringDoc] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [localMobileEditing, setLocalMobileEditing] = useState(false);
+
+  const isMobileEditing = mobileEditing !== undefined ? mobileEditing : localMobileEditing;
+  const setMobileEditing = useCallback(
+    (next: boolean) => {
+      if (onMobileEditingChange) onMobileEditingChange(next);
+      else setLocalMobileEditing(next);
+    },
+    [onMobileEditingChange],
+  );
 
   const isMoveOpen = moveOpen !== undefined ? moveOpen : localMoveOpen;
   const openMoveDialog = useCallback(() => {
@@ -366,10 +399,119 @@ export function EditorShell({
   };
 
   return (
-    <div className="flex flex-col h-screen w-full overflow-hidden print:h-auto print:overflow-visible bg-[#F8FAFD] text-[#1F1F1F]">
+    <div className="flex flex-col h-[var(--vvh,100dvh)] w-full overflow-hidden print:h-auto print:overflow-visible bg-[#F8FAFD] text-[#1F1F1F]">
       {/* Material 3 Editor Header */}
-      <header className="no-print bg-[#F8FAFD] px-3 pt-2 pb-1 shrink-0 relative z-[45]">
-        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 min-h-[44px] relative z-20">
+      <header className="no-print bg-[#F8FAFD] px-2 md:px-3 pt-1.5 md:pt-2 pb-1 shrink-0 relative z-[45]">
+        {/* Mobile Compact Single-Row Top App Bar (< 768px): [←] [Title] [Undo] [Redo] [Comments] [Share] [⋮] */}
+        <div
+          data-testid="mobile-top-bar"
+          className="flex md:hidden items-center gap-0.5 min-h-[44px] w-full min-w-0"
+        >
+          <button
+            type="button"
+            onClick={onBack}
+            aria-label={t('backHome')}
+            className="w-9 h-9 rounded-full flex items-center justify-center text-[#444746] hover:bg-[#E1E7F0] active:bg-[#D3E3FD] transition-colors shrink-0 cursor-pointer"
+          >
+            <ChevronLeft className="w-5 h-5" />
+          </button>
+
+          <div className="min-w-0 flex-1 pr-1">
+            {editingTitle && canEdit ? (
+              <input
+                autoFocus
+                aria-label={t('renameFile')}
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={commitTitle}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') commitTitle();
+                  if (e.key === 'Escape') {
+                    setTitleDraft(meta.title);
+                    setEditingTitle(false);
+                    window.requestAnimationFrame(() => onRestoreEditorFocus?.());
+                  }
+                }}
+                style={{ borderColor: accent.primary }}
+                className="font-display text-[15px] font-medium text-[#1F1F1F] px-2 py-0.5 border-2 rounded-md bg-white outline-none w-full leading-tight"
+              />
+            ) : (
+              <button
+                type="button"
+                data-testid="mobile-editor-title-btn"
+                onClick={() => canEdit && setEditingTitle(true)}
+                className="font-display text-[15px] font-medium text-[#1F1F1F] hover:bg-[#E8EDF5] px-1.5 py-1 rounded-md truncate w-full text-left leading-tight transition-colors cursor-pointer"
+              >
+                {meta.title}
+              </button>
+            )}
+          </div>
+
+          {coreActions?.onUndo && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={coreActions.onUndo}
+              aria-label="Undo"
+              className="w-9 h-9 rounded-full flex items-center justify-center text-[#444746] hover:bg-[#E8EDF5] active:bg-[#D3E3FD] shrink-0 cursor-pointer"
+            >
+              <Undo2 className="w-[18px] h-[18px]" />
+            </button>
+          )}
+
+          {coreActions?.onRedo && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={coreActions.onRedo}
+              aria-label="Redo"
+              className="w-9 h-9 rounded-full flex items-center justify-center text-[#444746] hover:bg-[#E8EDF5] active:bg-[#D3E3FD] shrink-0 cursor-pointer"
+            >
+              <Redo2 className="w-[18px] h-[18px]" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onOpenComments}
+            aria-label={`${t('comments')} (${openCommentsCount})`}
+            className="relative w-9 h-9 rounded-full flex items-center justify-center text-[#444746] hover:bg-[#E8EDF5] active:bg-[#D3E3FD] shrink-0 cursor-pointer"
+          >
+            <MessageSquare className="w-[18px] h-[18px]" />
+            {openCommentsCount > 0 && (
+              <span
+                style={{ backgroundColor: accent.primary }}
+                className="absolute top-1 right-1 min-w-[14px] h-[14px] px-0.5 rounded-full text-white text-[9px] font-semibold flex items-center justify-center tabular-nums"
+              >
+                {openCommentsCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenShare}
+            aria-label={t('share')}
+            style={{ backgroundColor: accent.primary }}
+            className="w-9 h-9 rounded-full flex items-center justify-center text-white hover:opacity-95 active:opacity-90 shrink-0 cursor-pointer"
+          >
+            <Share2 className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            data-testid="mobile-more-menu-btn"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="More options"
+            aria-expanded={mobileMenuOpen}
+            className="w-9 h-9 rounded-full flex items-center justify-center text-[#444746] hover:bg-[#E8EDF5] active:bg-[#D3E3FD] shrink-0 cursor-pointer"
+          >
+            <MoreVertical className="w-[19px] h-[19px]" />
+          </button>
+        </div>
+
+        {/* Desktop & Tablet Header (>= 768px) */}
+        <div className="hidden md:grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 min-h-[44px] relative z-20">
           {/* Left: Back + Glyph + Title/Status */}
           <div className="flex items-center gap-2 min-w-0 col-start-1 row-start-1">
             <button
@@ -553,14 +695,17 @@ export function EditorShell({
           </div>
         </div>
 
-        {/* Rounded Material 3 Pill Formatting Toolbar */}
+        {/* Rounded Material 3 Pill Formatting Toolbar with Tablet ⋯ More Overflow */}
         {toolbar && (
-          <div
-            style={{ backgroundColor: accent.pillBg }}
-            className="relative z-10 mt-1.5 mb-1 min-h-[38px] px-3 py-1 rounded-full flex items-center gap-1 overflow-x-auto thin-scrollbar"
+          <TabletToolbarOverflow
+            accentBg={accent.pillBg}
+            accentColor={accent.primary}
+            isTablet={viewport.isTablet}
+            isMobile={viewport.isMobile}
+            hideOnMobile={Boolean(hideDesktopToolbarOnMobile || (mobileAccessoryBar && isMobileEditing))}
           >
             {toolbar}
-          </div>
+          </TabletToolbarOverflow>
         )}
       </header>
 
@@ -659,6 +804,41 @@ export function EditorShell({
         onClose={() => setPaletteOpen(false)}
         onRestoreFocus={onRestoreEditorFocus}
       />
+
+      {/* Mobile Drill-Down Menu Bottom Sheet (< 768px) */}
+      <MobileMenuSheet
+        open={mobileMenuOpen}
+        onClose={() => setMobileMenuOpen(false)}
+        menus={resolvedMenus}
+        accentColor={accent.primary}
+        title={meta.title}
+        onOpenCommandPalette={() => setPaletteOpen(true)}
+        onRestoreEditorFocus={onRestoreEditorFocus}
+      />
+
+      {/* Mobile View-Lock / Edit Pencil FAB (bottom-right) */}
+      {canEdit && !meta.trashed && !isMobileEditing && !mobileMenuOpen && !viewport.isKeyboardOpen && (
+        <button
+          type="button"
+          data-testid="mobile-edit-fab"
+          onClick={() => {
+            setMobileEditing(true);
+            window.requestAnimationFrame(() => onRestoreEditorFocus?.());
+          }}
+          aria-label="Edit"
+          style={{
+            backgroundColor: accent.primary,
+            bottom: 'calc(1.25rem + env(safe-area-inset-bottom, 0px))',
+          }}
+          className="no-print md:hidden fixed right-4 z-[62] w-14 h-14 rounded-2xl text-white shadow-[0_6px_20px_rgba(15,23,42,0.24)] flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
+        >
+          <Pencil className="w-6 h-6" />
+        </button>
+      )}
+
+      {/* Optional Mobile Keyboard-Docked Accessory Bar & Format Sheet */}
+      {isMobileEditing && mobileAccessoryBar}
+      {isMobileEditing && mobileFormatSheet}
     </div>
   );
 }
