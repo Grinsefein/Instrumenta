@@ -156,7 +156,7 @@ export function seedExtraSheetWorkbook(doc: Y.Doc, templateId: string): boolean 
         's2',
         buildRows(
           [hdr('Category'), hdr('Count', 'right'), hdr('Total Spend', 'right')],
-          catOpts.map((c, idx) => [txt(c), intg(`=COUNTIF(Expenses!C2:C8,"${c}")`), cur(`=SUMIF(Expenses!C2:C8,"${c}",Expenses!D2:D8)`),])
+          catOpts.map((c) => [txt(c), intg(`=COUNTIF(Expenses!C2:C8,"${c}")`), cur(`=SUMIF(Expenses!C2:C8,"${c}",Expenses!D2:D8)`),])
         )
       );
       chartsArr.push([

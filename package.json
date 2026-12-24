@@ -9,9 +9,13 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit",
-    "typecheck": "tsc --noEmit",
-    "test": "node --test --test-force-exit server/test/*.test.ts"
+    "lint": "oxlint --config .oxlintrc.json .",
+    "lint:ci": "oxlint --config .oxlintrc.json --quiet .",
+    "lint:fix": "oxlint --config .oxlintrc.json --fix .",
+    "typecheck": "tsc --noEmit && tsc -p server/tsconfig.json --noEmit",
+    "test": "node --test --test-force-exit server/test/*.test.ts",
+    "test:client": "npx tsx --test src/lib/**/*.test.ts",
+    "test:all": "npm run lint:ci && npm run typecheck && npm test && npm run test:client && npm run build"
   },
   "engines": {
     "node": ">=24"
@@ -77,6 +81,7 @@
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
+    "oxlint": "^1.99.0",
     "playwright": "^1.66.1",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",

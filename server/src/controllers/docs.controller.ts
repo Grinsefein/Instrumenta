@@ -1,5 +1,5 @@
 import type { Express, Request, Response } from 'express';
-import type { DocKind, DocRole, LinkAccessKind, PermissionEntry } from '../../../src/lib/types.ts';
+import type { DocKind, DocRole, LinkAccessKind } from '../../../src/lib/types.ts';
 import { isRoleAtLeast, isValidDocId } from '../../../src/lib/security/sanitize.ts';
 import type { UserRepository } from '../shared/index.ts';
 import type { WorkspaceStore } from '../store.ts';

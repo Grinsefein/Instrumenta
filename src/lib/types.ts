@@ -52,6 +52,7 @@ export interface DocMeta {
   updateCount: number;
   schemaVersion: number;
   templateId?: string;
+  isPublicDemo?: boolean;
   responseCount?: number;
   linkedSheetId?: string | null;
 }

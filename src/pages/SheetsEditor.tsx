@@ -64,7 +64,6 @@ import {
   isError,
   parseCellAddress,
   parseRange,
-  shiftFormulaRefs,
   toNumber,
 } from '../lib/sheets/formulaEngine';
 import {
@@ -75,7 +74,7 @@ import {
 import { FormulaAutocompletePopup, FormulaHelperTooltip } from '../components/sheets/FormulaAssistPopup';
 import { extractFormulaReferences, generateAutoFillValues } from '../lib/sheets/formulaRefs';
 import { parseTsv, serializeTsv } from '../lib/sheets/csv';
-import { exportSheetCsv, exportSheetXlsx, extractChartSeries, importSheetFile } from '../lib/export/exporters';
+import { exportSheetCsv, extractChartSeries, importSheetFile } from '../lib/export/exporters';
 import { uid } from '../lib/slides/themes';
 import type {
   CellData,
@@ -786,22 +785,6 @@ function SheetsEditorInner({
     } else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey && canEdit) {
       e.preventDefault();
       startEditing(e.key);
-    }
-  };
-
-  const handleFillDown = () => {
-    if (!canEdit) return;
-    const r1 = Math.min(selected.row, rangeEnd.row);
-    const r2 = Math.max(selected.row, rangeEnd.row);
-    const c1 = Math.min(selected.col, rangeEnd.col);
-    const c2 = Math.max(selected.col, rangeEnd.col);
-    if (r1 === r2) return;
-    for (let c = c1; c <= c2; c++) {
-      const source = activeSheetCells[cellKey(r1, c)]?.value ?? '';
-      for (let r = r1 + 1; r <= r2; r++) {
-        const nextVal = source.startsWith('=') ? shiftFormulaRefs(source, r - r1, 0) : source;
-        setCellValue(r, c, nextVal);
-      }
     }
   };
 

@@ -163,7 +163,6 @@ export function computeSubBlockBreaks(
   const pageHeightPx = Math.max(120, options.pageHeightPx);
   const marginTopPx = Math.max(0, options.marginTopPx ?? PAGE_MARGIN_TOP_PX);
   const marginBottomPx = Math.max(0, options.marginBottomPx ?? PAGE_MARGIN_BOTTOM_PX);
-  const gapPx = Math.max(0, options.gapPx ?? PAGE_GAP_PX);
   const usableHeight = Math.max(40, pageHeightPx - marginTopPx - marginBottomPx);
 
   const itemSpacerOverrides: (number | null)[] = [];

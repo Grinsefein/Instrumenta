@@ -15,12 +15,13 @@ usage() {
 Usage: ./scripts/test.sh [options]
 
 Runs Workdesk verification checks:
-  1. TypeScript type check (npm run typecheck)
-  2. Server contract, auth & WebSocket tests (server/test/*.test.ts)
-  3. Frontend library unit tests (src/lib/**/*.test.ts)
-  4. Production frontend build (npm run build)
-  5. Optional live HTTP smoke test (--smoke)
-  6. Optional Playwright visual smoke suites (--visual)
+  1. Static lint check (npm run lint:ci)
+  2. TypeScript type check (npm run typecheck)
+  3. Server contract, auth & WebSocket tests (npm test)
+  4. Frontend library unit tests (npm run test:client)
+  5. Production frontend build (npm run build)
+  6. Optional live HTTP smoke test (--smoke)
+  7. Optional Playwright visual smoke suites (--visual)
 
 Options:
   --skip-build     Skip the Vite production build step
@@ -99,29 +100,23 @@ if [[ ! -d node_modules || -n "$MISSING_DEPS" ]]; then
   npm install --legacy-peer-deps
 fi
 
-echo "==> [1/4] Type checking..."
+echo "==> [1/5] Running lint checks..."
+npm run lint:ci
+
+echo "==> [2/5] Type checking..."
 npm run typecheck
 
-echo "==> [2/4] Running server tests..."
+echo "==> [3/5] Running server tests..."
 npm test
 
-echo "==> [3/4] Running client library tests..."
-CLIENT_TESTS=()
-while IFS= read -r file; do
-  CLIENT_TESTS+=("$file")
-done < <(find src -name '*.test.ts' | sort)
-
-if [[ ${#CLIENT_TESTS[@]} -gt 0 ]]; then
-  npx tsx --test "${CLIENT_TESTS[@]}"
-else
-  echo "No client test files found under src/."
-fi
+echo "==> [4/5] Running client library tests..."
+npm run test:client
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  echo "==> [4/4] Building production bundle..."
+  echo "==> [5/5] Building production bundle..."
   npm run build
 else
-  echo "==> [4/4] Skipping production build (--skip-build)."
+  echo "==> [5/5] Skipping production build (--skip-build)."
 fi
 
 if [[ "$RUN_SMOKE" -eq 1 ]]; then
