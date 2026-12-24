@@ -1148,7 +1148,7 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
     const def = store.getFormDefinition(id)!;
     const responseCount = store.listFormResponses(id).length;
     const versions = store.listPublishedFormVersions(id);
-    const latestSnapshot = versions[versions.length - 1] ?? null;
+    const latestSnapshot = store.getLatestPublishedForm(id);
     const hasUnpublishedChanges = Boolean(
       latestSnapshot && def.publish?.published !== false && def.updatedAt > latestSnapshot.publishedAt,
     );

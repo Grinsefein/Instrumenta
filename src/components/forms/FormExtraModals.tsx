@@ -283,6 +283,7 @@ export function FormImportQuestionsModal({
   excludeFormId,
   targetSectionId,
   primaryColor,
+  userEmail,
   onImport,
   onClose,
 }: {
@@ -290,6 +291,7 @@ export function FormImportQuestionsModal({
   excludeFormId: string;
   targetSectionId: string;
   primaryColor: string;
+  userEmail?: string;
   onImport: (questions: FormQuestion[]) => void;
   onClose: () => void;
 }) {
@@ -303,7 +305,8 @@ export function FormImportQuestionsModal({
     setLoading(true);
     setSelectedFormId(null);
     setPickedIds(new Set());
-    apiFetch(`/api/forms/importable?exclude=${encodeURIComponent(excludeFormId)}`)
+    const emailParam = userEmail ? `&userEmail=${encodeURIComponent(userEmail)}` : '';
+    apiFetch(`/api/forms/importable?exclude=${encodeURIComponent(excludeFormId)}${emailParam}`)
       .then((r) => (r.ok ? r.json() : { forms: [] }))
       .then((data: { forms?: ImportableForm[] }) => {
         const list = Array.isArray(data.forms) ? data.forms : [];
@@ -312,7 +315,7 @@ export function FormImportQuestionsModal({
       })
       .catch(() => setForms([]))
       .finally(() => setLoading(false));
-  }, [open, excludeFormId]);
+  }, [open, excludeFormId, userEmail]);
 
   const activeForm = forms.find((f) => f.id === selectedFormId) ?? null;
 

@@ -76,7 +76,7 @@ export function SectionBranchRulesEditor({
 
   const questionOptions = candidateQuestions.map((q) => ({
     value: q.id,
-    label: q.title ? q.title.slice(0, 48) : 'Untitled question',
+    label: q.title ? q.title.slice(0, 64) : 'Untitled question',
   }));
 
   const targetOptions = [
@@ -174,7 +174,7 @@ export function SectionBranchRulesEditor({
                 <div className="flex flex-wrap items-center gap-2 text-[12.5px] text-[#3C4043]">
                   <span className="font-semibold text-[#5F6368] tabular-nums">#{rIdx + 1}</span>
                   <span>If</span>
-                  <div className="w-24">
+                  <div className="min-w-[132px]">
                     <ExpressiveSelect<'all' | 'any'>
                       value={rule.match}
                       options={[
@@ -243,7 +243,7 @@ export function SectionBranchRulesEditor({
                       : [];
 
                   return (
-                    <div key={cIdx} className="grid grid-cols-1 sm:grid-cols-[minmax(0,1.2fr)_145px_minmax(0,1fr)_auto] gap-2 items-center">
+                    <div key={cIdx} className="grid grid-cols-1 sm:grid-cols-[minmax(0,1.4fr)_150px_minmax(0,1fr)_auto] gap-2 items-center">
                       <ExpressiveSelect
                         value={cond.questionId}
                         options={questionOptions}
@@ -415,7 +415,7 @@ export function SectionBranchRulesEditor({
                 <div className="flex items-center gap-2 text-[12.5px] text-[#3C4043]">
                   <ArrowRight className="w-3.5 h-3.5 text-[#5F6368]" />
                   <span>Then:</span>
-                  <div className="w-52">
+                  <div className="w-64 max-w-full">
                     <ExpressiveSelect
                       value={rule.goToSectionId}
                       options={targetOptions}

@@ -366,7 +366,7 @@ export function EditorShell({
   };
 
   return (
-    <div className="flex flex-col h-screen w-full overflow-hidden bg-[#F8FAFD] text-[#1F1F1F]">
+    <div className="flex flex-col h-screen w-full overflow-hidden print:h-auto print:overflow-visible bg-[#F8FAFD] text-[#1F1F1F]">
       {/* Material 3 Editor Header */}
       <header className="no-print bg-[#F8FAFD] px-3 pt-2 pb-1 shrink-0 relative z-[45]">
         <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 min-h-[44px] relative z-20">
@@ -473,7 +473,9 @@ export function EditorShell({
               onJumpToUser={onJumpToUser}
             />
 
-            <NotificationsBell onNavigate={onNavigateDoc ?? (() => onBack())} />
+            <div className="hidden sm:flex">
+              <NotificationsBell onNavigate={onNavigateDoc ?? (() => onBack())} />
+            </div>
 
             <button
               type="button"
@@ -485,7 +487,7 @@ export function EditorShell({
                     ? t('synced')
                     : t('syncing')
               }
-              className="sm:hidden p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] cursor-pointer"
+              className="hidden p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] cursor-pointer"
             >
               {syncStatus.offlineMode ? (
                 <WifiOff className="w-4 h-4 text-amber-700" />
@@ -512,7 +514,7 @@ export function EditorShell({
               onClick={onOpenHistory}
               aria-label={t('versionHistory')}
               title={t('versionHistory')}
-              className="p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F] transition-colors cursor-pointer"
+              className="hidden sm:inline-flex p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F] transition-colors cursor-pointer"
             >
               <History className="w-[18px] h-[18px]" />
             </button>
@@ -522,7 +524,7 @@ export function EditorShell({
               onClick={onOpenComments}
               aria-label={`${t('comments')} (${openCommentsCount})`}
               title={t('comments')}
-              className="relative p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F] transition-colors cursor-pointer"
+              className="hidden sm:inline-flex relative p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F] transition-colors cursor-pointer"
             >
               <MessageSquare className="w-[18px] h-[18px]" />
               {openCommentsCount > 0 && (
@@ -580,8 +582,8 @@ export function EditorShell({
       )}
 
       {/* Main editor surface + shared right Companion Rail */}
-      <div className="flex-1 min-h-0 flex overflow-hidden relative">
-        <main className="flex-1 min-w-0 min-h-0 flex overflow-hidden relative">{children}</main>
+      <div className="flex-1 min-h-0 flex overflow-hidden print:overflow-visible relative">
+        <main className="flex-1 min-w-0 min-h-0 flex overflow-hidden print:overflow-visible relative">{children}</main>
         <CompanionRail
           activeTool={activeCompanion}
           onSelectTool={setCompanion}

@@ -51,6 +51,8 @@ interface FormQuestionCardProps {
   active: boolean;
   isQuiz: boolean;
   primaryColor: string;
+  questionSize?: number;
+  textSize?: number;
   canMoveUp: boolean;
   canMoveDown: boolean;
   onActivate: () => void;
@@ -126,6 +128,8 @@ export function FormQuestionCard({
   active,
   isQuiz,
   primaryColor,
+  questionSize,
+  textSize,
   canMoveUp,
   canMoveDown,
   onActivate,
@@ -299,7 +303,10 @@ export function FormQuestionCard({
                 onChange={(e) => onChange({ ...question, title: e.target.value })}
                 placeholder={question.type === 'title_block' ? 'Title' : question.type === 'image_block' ? 'Image title' : 'Video title'}
                 className="w-full px-3 py-2 bg-[#F8F9FA] border-b border-[#DADCE0] text-[15px] font-medium text-[#202124] outline-none rounded-t-[4px]"
-                style={{ borderBottomColor: primaryColor }}
+                style={{
+                  borderBottomColor: primaryColor,
+                  fontSize: questionSize ? `${questionSize}px` : undefined,
+                }}
               />
               {question.type === 'title_block' && (
                 <textarea
@@ -308,6 +315,7 @@ export function FormQuestionCard({
                   onChange={(e) => onChange({ ...question, description: e.target.value })}
                   placeholder="Description (optional)"
                   className="w-full px-2 py-1.5 border-b border-[#E0E0E0] text-[13px] text-[#5F6368] outline-none resize-y"
+                  style={{ fontSize: textSize ? `${textSize}px` : undefined }}
                 />
               )}
               {question.type === 'image_block' && (
@@ -466,11 +474,19 @@ export function FormQuestionCard({
             </>
           ) : (
             <div className="space-y-2">
-              <div className="text-[16px] font-medium text-[#202124]">
+              <div
+                className="text-[16px] font-medium text-[#202124]"
+                style={questionSize ? { fontSize: `${questionSize}px` } : undefined}
+              >
                 {question.title || (question.type === 'title_block' ? 'Untitled title' : question.type === 'image_block' ? 'Image' : 'Video')}
               </div>
               {question.type === 'title_block' && question.description && (
-                <p className="text-[13px] text-[#5F6368]">{question.description}</p>
+                <p
+                  className="text-[13px] text-[#5F6368]"
+                  style={textSize ? { fontSize: `${textSize}px` } : undefined}
+                >
+                  {question.description}
+                </p>
               )}
               {question.type === 'image_block' && safeBlockImg && (
                 <img src={safeBlockImg} alt={question.mediaCaption || question.title} className="max-h-56 rounded-md border border-[#E0E0E0] object-contain" />
@@ -522,7 +538,10 @@ export function FormQuestionCard({
                 placeholder="Question"
                 aria-label="Question title"
                 className="w-full px-3 py-2.5 bg-[#F8F9FA] border-b border-[#DADCE0] text-[15px] text-[#202124] outline-none rounded-t-[4px]"
-                style={{ borderBottomColor: active ? primaryColor : undefined }}
+                style={{
+                  borderBottomColor: active ? primaryColor : undefined,
+                  fontSize: questionSize ? `${questionSize}px` : undefined,
+                }}
               />
               {showDesc && (
                 <input
@@ -532,6 +551,7 @@ export function FormQuestionCard({
                   placeholder="Description (optional)"
                   aria-label="Question description"
                   className="w-full px-1 py-1 border-b border-[#E0E0E0] text-[13px] text-[#5F6368] outline-none focus:border-[#673AB7]"
+                  style={{ fontSize: textSize ? `${textSize}px` : undefined }}
                 />
               )}
             </div>
@@ -549,7 +569,10 @@ export function FormQuestionCard({
         ) : (
           <div className="space-y-1">
             <div className="flex items-start justify-between gap-2">
-              <div className="text-[15px] text-[#202124] font-normal">
+              <div
+                className="text-[15px] text-[#202124] font-normal"
+                style={questionSize ? { fontSize: `${questionSize}px` } : undefined}
+              >
                 {question.title || <span className="text-[#80868B]">Untitled question</span>}
                 {question.required && <span className="text-[#D93025] ml-1">*</span>}
               </div>
@@ -560,7 +583,12 @@ export function FormQuestionCard({
               )}
             </div>
             {question.description && (
-              <p className="text-[12.5px] text-[#5F6368]">{question.description}</p>
+              <p
+                className="text-[12.5px] text-[#5F6368]"
+                style={textSize ? { fontSize: `${textSize}px` } : undefined}
+              >
+                {question.description}
+              </p>
             )}
           </div>
         )}

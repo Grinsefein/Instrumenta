@@ -187,6 +187,8 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   const saveTimerRef = useRef<number | null>(null);
   const titleRef = useRef<string>('');
   const formRef = useRef<FormDefinition | null>(null);
+  const latestSnapshotRef = useRef(latestSnapshot);
+  const descTextareaRef = useRef<HTMLTextAreaElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
 
   const emptyAwareness = useMemo(() => createEmptyAwarenessStore(), []);
@@ -198,6 +200,22 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   useEffect(() => {
     formRef.current = form;
   }, [form]);
+
+  useEffect(() => {
+    latestSnapshotRef.current = latestSnapshot;
+  }, [latestSnapshot]);
+
+  useEffect(() => {
+    const resize = () => {
+      const el = descTextareaRef.current;
+      if (!el) return;
+      el.style.height = 'auto';
+      el.style.height = `${el.scrollHeight}px`;
+    };
+    resize();
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, [form?.description, form?.theme.textStyle?.fontSize, form?.theme.textStyle?.fontFamily, tab]);
 
   // Close More menu on outside click
   useEffect(() => {
@@ -337,10 +355,15 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   }, [tab, loadResponses]);
 
   const persistForm = useCallback(
-    async (nextDef: FormDefinition, nextTitle?: string) => {
+    async (
+      nextDef: FormDefinition,
+      nextTitle?: string,
+      options?: { markUnpublished?: boolean },
+    ) => {
+      const markUnpublished = options?.markUnpublished ?? true;
       setLocalSaving(true);
       try {
-        const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}`, {
+        const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}${userQs}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -360,14 +383,14 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
         }
         const saved = (await res.json()) as { doc: DocMeta; form: FormDefinition };
         setDoc((prev) => (prev ? { ...prev, ...saved.doc } : saved.doc));
-        if (latestSnapshot && saved.form.publish?.published !== false) {
+        if (markUnpublished && latestSnapshotRef.current && saved.form.publish?.published !== false) {
           setHasUnpublishedChanges(true);
         }
       } finally {
         setLocalSaving(false);
       }
     },
-    [docId, latestSnapshot, showSnackbar],
+    [docId, showSnackbar, userQs],
   );
 
   const scheduleSave = useCallback(
@@ -389,15 +412,15 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
 
   const commitForm = useCallback(
     (updater: (prev: FormDefinition) => FormDefinition) => {
-      setForm((prev) => {
-        if (!prev) return prev;
-        const next = updater(prev);
-        if (sessionRef.current && yMapRef.current) {
-          writeFormToYMap(sessionRef.current.doc, yMapRef.current, next, LOCAL_FORM_ORIGIN);
-        }
-        scheduleSave(next);
-        return next;
-      });
+      const prev = formRef.current;
+      if (!prev) return;
+      const next = updater(prev);
+      formRef.current = next;
+      setForm(next);
+      if (sessionRef.current && yMapRef.current) {
+        writeFormToYMap(sessionRef.current.doc, yMapRef.current, next, LOCAL_FORM_ORIGIN);
+      }
+      scheduleSave(next);
     },
     [scheduleSave],
   );
@@ -410,6 +433,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
     const restored = readFormFromYMap(map);
     if (restored && formRef.current) {
       const merged: FormDefinition = { ...formRef.current, ...restored };
+      formRef.current = merged;
       setForm(merged);
       scheduleSave(merged);
     }
@@ -423,12 +447,13 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
     const restored = readFormFromYMap(map);
     if (restored && formRef.current) {
       const merged: FormDefinition = { ...formRef.current, ...restored };
+      formRef.current = merged;
       setForm(merged);
       scheduleSave(merged);
     }
   }, [scheduleSave]);
 
-  // Reposition floating vertical rail smoothly next to active card
+  // Reposition floating vertical rail smoothly next to active card (tracks card expansions via ResizeObserver)
   useEffect(() => {
     if (tab !== 'questions') return;
     const updateRail = () => {
@@ -445,9 +470,17 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
     };
     const raf = window.requestAnimationFrame(updateRail);
     window.addEventListener('resize', updateRail);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateRail);
+      if (builderContainerRef.current) ro.observe(builderContainerRef.current);
+      const activeEl = activeQuestionId ? cardRefs.current.get(activeQuestionId) : null;
+      if (activeEl) ro.observe(activeEl);
+    }
     return () => {
       window.cancelAnimationFrame(raf);
       window.removeEventListener('resize', updateRail);
+      ro?.disconnect();
     };
   }, [activeQuestionId, form?.questions.length, form?.sections.length, tab, showFlowMap]);
 
@@ -462,7 +495,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
     if (!doc) return;
     const next = !doc.starred;
     setDoc({ ...doc, starred: next });
-    await apiFetch(`/api/docs/${encodeURIComponent(docId)}`, {
+    await apiFetch(`/api/docs/${encodeURIComponent(docId)}${userQs}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ starred: next, userEmail: currentUser.email }),
@@ -598,11 +631,11 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   };
 
   const deleteQuestion = (qid: string) => {
-    commitForm((prev) => {
-      const remaining = prev.questions.filter((q) => q.id !== qid);
-      if (activeQuestionId === qid) setActiveQuestionId(remaining[0]?.id ?? null);
-      return { ...prev, questions: remaining };
-    });
+    const prev = formRef.current;
+    if (!prev) return;
+    const remaining = prev.questions.filter((q) => q.id !== qid);
+    commitForm((curr) => ({ ...curr, questions: curr.questions.filter((q) => q.id !== qid) }));
+    if (activeQuestionId === qid) setActiveQuestionId(remaining[0]?.id ?? null);
   };
 
   const moveQuestion = (qid: string, direction: -1 | 1) => {
@@ -664,11 +697,15 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    await persistForm({
-      ...form,
-      settings: { ...form.settings, ...patch },
-    });
-    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/publish`, {
+    await persistForm(
+      {
+        ...form,
+        settings: { ...form.settings, ...patch },
+      },
+      undefined,
+      { markUnpublished: false },
+    );
+    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/publish${userQs}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -683,6 +720,8 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
       form: FormDefinition;
       snapshot: { version: number; shortSlug: string; publishedAt: number; publishedBy: string };
     };
+    formRef.current = data.form;
+    latestSnapshotRef.current = data.snapshot;
     setForm(data.form);
     setLatestSnapshot(data.snapshot);
     setHasUnpublishedChanges(false);
@@ -690,11 +729,12 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   };
 
   const handleUnpublish = async () => {
-    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/unpublish`, {
+    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/unpublish${userQs}`, {
       method: 'POST',
     });
     if (res.ok) {
       const data = (await res.json()) as { form: FormDefinition };
+      formRef.current = data.form;
       setForm(data.form);
       setHasUnpublishedChanges(false);
       showSnackbar({ message: 'Form unpublished. Respondents will see it as closed.', tone: 'info' });
@@ -712,8 +752,9 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
       ...form,
       settings: { ...form.settings, ...patch },
     };
+    formRef.current = next;
     setForm(next);
-    await persistForm(next);
+    await persistForm(next, undefined, { markUnpublished: false });
     showSnackbar({ message: 'Response availability rules updated.', tone: 'success' });
   };
 
@@ -721,7 +762,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
     responderAccess: 'anyone' | 'restricted';
     allowedResponders: string[];
   }) => {
-    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/responder-access`, {
+    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/responder-access${userQs}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(access),
@@ -737,7 +778,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
 
   const handleMakeCopy = async () => {
     if (!doc) return;
-    const res = await apiFetch(`/api/docs/${encodeURIComponent(docId)}/copy`, {
+    const res = await apiFetch(`/api/docs/${encodeURIComponent(docId)}/copy${userQs}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: `Copy of ${doc.title}`, copyComments: false }),
@@ -750,7 +791,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   };
 
   const handleLinkSheet = async () => {
-    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/link-sheet`, { method: 'POST' });
+    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/link-sheet${userQs}`, { method: 'POST' });
     if (res.ok) {
       const data = (await res.json()) as { sheetId: string; created: boolean };
       setForm((prev) => (prev ? { ...prev, linkedSheetId: data.sheetId } : prev));
@@ -766,7 +807,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   };
 
   const handleExportCsv = async () => {
-    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/export/csv`);
+    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/export/csv${userQs}`);
     if (!res.ok) {
       showSnackbar({ message: 'Could not export CSV.', tone: 'error' });
       return;
@@ -782,7 +823,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   };
 
   const handleDeleteResponse = async (responseId: string) => {
-    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/responses/${encodeURIComponent(responseId)}`, {
+    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/responses/${encodeURIComponent(responseId)}${userQs}`, {
       method: 'DELETE',
     });
     if (res.ok) {
@@ -793,7 +834,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
 
   const handleUpdateGrade = async (responseId: string, questionId: string, earnedPoints: number, feedback?: string) => {
     const res = await apiFetch(
-      `/api/forms/${encodeURIComponent(docId)}/responses/${encodeURIComponent(responseId)}/grade`,
+      `/api/forms/${encodeURIComponent(docId)}/responses/${encodeURIComponent(responseId)}/grade${userQs}`,
       {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -805,7 +846,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
 
   const handleReleaseResponse = async (responseId: string) => {
     const res = await apiFetch(
-      `/api/forms/${encodeURIComponent(docId)}/responses/${encodeURIComponent(responseId)}/release`,
+      `/api/forms/${encodeURIComponent(docId)}/responses/${encodeURIComponent(responseId)}/release${userQs}`,
       { method: 'POST' },
     );
     if (res.ok) {
@@ -817,7 +858,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   };
 
   const handleReleaseGrades = async () => {
-    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/responses/release`, { method: 'POST' });
+    const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/responses/release${userQs}`, { method: 'POST' });
     if (res.ok) {
       showSnackbar({ message: 'Quiz scores released.', tone: 'success' });
       await loadResponses();
@@ -825,7 +866,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   };
 
   const savePermissions = async (sharedWith: PermissionEntry[]) => {
-    const res = await apiFetch(`/api/docs/${encodeURIComponent(docId)}`, {
+    const res = await apiFetch(`/api/docs/${encodeURIComponent(docId)}${userQs}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sharedWith }),
@@ -837,7 +878,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   };
 
   const saveShareSettings = async (patch: ShareSettingsPatch) => {
-    const res = await apiFetch(`/api/docs/${encodeURIComponent(docId)}`, {
+    const res = await apiFetch(`/api/docs/${encodeURIComponent(docId)}${userQs}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -879,6 +920,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   const headerFont = fontFamilyCss(form.theme.headerStyle?.fontFamily ?? form.theme.fontFamily);
   const headerSize = form.theme.headerStyle?.fontSize ?? 28;
   const questionFont = fontFamilyCss(form.theme.questionStyle?.fontFamily ?? form.theme.fontFamily);
+  const questionSize = form.theme.questionStyle?.fontSize ?? 16;
   const textFont = fontFamilyCss(form.theme.textStyle?.fontFamily ?? form.theme.fontFamily);
   const textSize = form.theme.textStyle?.fontSize ?? 14;
 
@@ -942,7 +984,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
         onClick={() => onNavigate(`/forms/${encodeURIComponent(docId)}/view`)}
         aria-label="Preview form"
         title="Preview form"
-        className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] cursor-pointer"
+        className="hidden sm:flex w-9 h-9 rounded-full items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] cursor-pointer"
       >
         <Eye className="w-4.5 h-4.5" />
       </button>
@@ -952,7 +994,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
         onClick={() => setSendOpen(true)}
         aria-label="Copy responder link"
         title="Copy responder link"
-        className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] cursor-pointer"
+        className="hidden sm:flex w-9 h-9 rounded-full items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] cursor-pointer"
       >
         <Link2 className="w-4.5 h-4.5" />
       </button>
@@ -960,7 +1002,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
         type="button"
         data-testid="form-publish-pill"
         onClick={() => setPublishOpen(true)}
-        className={`h-8 px-3 rounded-full text-[12.5px] font-medium inline-flex items-center gap-1.5 border transition-colors cursor-pointer whitespace-nowrap ${
+        className={`h-8 px-2.5 sm:px-3 rounded-full text-[12.5px] font-medium inline-flex items-center gap-1.5 border transition-colors cursor-pointer whitespace-nowrap ${
           !isPublished || hasUnpublishedChanges
             ? 'text-white border-transparent'
             : closedReason
@@ -989,6 +1031,23 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
             role="menu"
             className="absolute right-0 top-full mt-1 w-56 bg-white rounded-xl border border-[#E0E0E0] shadow-[0_8px_24px_rgba(32,33,36,0.16)] py-1.5 z-50"
           >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => { setMoreMenuOpen(false); onNavigate(`/forms/${encodeURIComponent(docId)}/view`); }}
+              className="sm:hidden w-full px-3.5 py-2 text-left text-[13px] text-[#202124] hover:bg-[#F1F3F4] flex items-center gap-2.5 cursor-pointer"
+            >
+              <Eye className="w-4 h-4 text-[#5F6368]" /> Preview form
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => { setMoreMenuOpen(false); setSendOpen(true); }}
+              className="sm:hidden w-full px-3.5 py-2 text-left text-[13px] text-[#202124] hover:bg-[#F1F3F4] flex items-center gap-2.5 cursor-pointer"
+            >
+              <Link2 className="w-4 h-4 text-[#5F6368]" /> Copy responder link
+            </button>
+            <div className="sm:hidden my-1 border-t border-[#ECEEF1]" />
             <button
               type="button"
               role="menuitem"
@@ -1066,9 +1125,9 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
       }}
       onUpdateMeta={(updated) => setDoc((prev) => (prev ? { ...prev, ...updated } : updated))}
     >
-      <div className="flex-1 flex flex-col min-w-0 h-full overflow-y-auto" style={{ backgroundColor: bgTint, fontFamily: textFont }}>
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-y-auto print:h-auto print:overflow-visible" style={{ backgroundColor: bgTint, fontFamily: textFont }}>
         {/* Centered 3-tab strip: Questions | Responses (N) | Settings */}
-        <div className="sticky top-0 z-20 bg-white border-b border-[#E0E0E0] flex items-center justify-center gap-2 sm:gap-6 px-3 shrink-0">
+        <div className="no-print sticky top-0 z-20 bg-white border-b border-[#E0E0E0] flex items-center justify-center gap-2 sm:gap-6 px-3 shrink-0">
           {(
             [
               { key: 'questions' as const, label: 'Questions' },
@@ -1134,12 +1193,17 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
                       className="w-full font-normal text-[#202124] border-b border-transparent focus:border-[#DADCE0] outline-none pb-1"
                       style={{ fontFamily: headerFont, fontSize: `${headerSize}px`, lineHeight: 1.25 }}
                     />
-                    <input
-                      type="text"
+                    <textarea
+                      ref={descTextareaRef}
+                      rows={1}
                       value={form.description}
-                      onChange={(e) => commitForm((prev) => ({ ...prev, description: e.target.value }))}
+                      onChange={(e) => {
+                        e.currentTarget.style.height = 'auto';
+                        e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`;
+                        commitForm((prev) => ({ ...prev, description: e.target.value }));
+                      }}
                       placeholder="Form description"
-                      className="w-full text-[#5F6368] border-b border-transparent focus:border-[#DADCE0] outline-none pb-1"
+                      className="w-full text-[#5F6368] border-b border-transparent focus:border-[#DADCE0] outline-none pb-1 resize-none overflow-hidden leading-relaxed"
                       style={{ fontFamily: textFont, fontSize: `${textSize}px` }}
                     />
                     {form.settings.isQuiz && (
@@ -1291,6 +1355,8 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
                               active={activeQuestionId === q.id}
                               isQuiz={form.settings.isQuiz}
                               primaryColor={primary}
+                              questionSize={questionSize}
+                              textSize={textSize}
                               canMoveUp={globalIdx > 0}
                               canMoveDown={globalIdx < form.questions.length - 1}
                               onActivate={() => setActiveQuestionId(q.id)}
@@ -1315,7 +1381,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
 
               {/* Desktop Floating Vertical Editor Rail (tracks active card smoothly) */}
               <div
-                className="hidden md:flex flex-col gap-1 bg-white rounded-[8px] border border-[#DADCE0] p-1.5 shadow-[0_1px_6px_rgba(32,33,36,0.12)] shrink-0 transition-[transform] duration-200 ease-out"
+                className="no-print hidden md:flex flex-col gap-1 bg-white rounded-[8px] border border-[#DADCE0] p-1.5 shadow-[0_1px_6px_rgba(32,33,36,0.12)] shrink-0 transition-[transform] duration-200 ease-out"
                 style={{ transform: `translateY(${railTop}px)` }}
               >
                 <button
@@ -1399,7 +1465,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
               </div>
 
               {/* Mobile Docked Bottom Action Bar */}
-              <div className="md:hidden fixed bottom-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 bg-white rounded-full border border-[#DADCE0] px-3 py-1.5 shadow-[0_4px_16px_rgba(32,33,36,0.16)]">
+              <div className="no-print md:hidden fixed bottom-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 bg-white rounded-full border border-[#DADCE0] px-3 py-1.5 shadow-[0_4px_16px_rgba(32,33,36,0.16)]">
                 <button
                   type="button"
                   onClick={() => addBlock('multiple_choice')}
@@ -1576,6 +1642,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
         excludeFormId={docId}
         targetSectionId={activeSectionId}
         primaryColor={primary}
+        userEmail={currentUser.email}
         onImport={(imported) => {
           commitForm((prev) => ({
             ...prev,

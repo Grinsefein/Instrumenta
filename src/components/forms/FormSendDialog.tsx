@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, Code2, Copy, ExternalLink, Link2, Sparkles } from 'lucide-react';
 import { ExpressiveDialog } from '../expressive/ExpressiveDialog';
 
@@ -27,6 +27,12 @@ export function FormSendDialog({
 }: FormSendDialogProps) {
   const [copied, setCopied] = useState(false);
   const [shortenUrl, setShortenUrl] = useState(Boolean(shortSlug));
+
+  useEffect(() => {
+    if (open) {
+      setShortenUrl(Boolean(shortSlug));
+    }
+  }, [open, shortSlug]);
 
   const fullUrl = `${window.location.origin}/forms/${encodeURIComponent(formId)}/view`;
   const shortUrl = shortSlug ? `${window.location.origin}/f/${encodeURIComponent(shortSlug)}` : fullUrl;

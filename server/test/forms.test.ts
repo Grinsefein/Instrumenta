@@ -242,6 +242,12 @@ test('Forms enterprise parity: dual-plane snapshot isolation, short slug, close 
     assert.equal(servedV2.description, 'HALF TYPED DRAFT EDIT');
     assert.equal(servedV2.publishedVersion, 2);
 
+    // Editor GET must return the newest snapshot (v2), not v1
+    const getAfterV2 = await (await fetch(`${srv.baseUrl}/api/forms/${f1.id}${ownerQs}`)).json();
+    assert.equal(getAfterV2.latestSnapshot.version, 2);
+    assert.equal(getAfterV2.versionsCount, 2);
+    assert.equal(getAfterV2.hasUnpublishedChanges, false);
+
     // Unpublish blocks public submissions
     const unpub = await fetch(`${srv.baseUrl}/api/forms/${f1.id}/unpublish${ownerQs}`, { method: 'POST' });
     assert.equal(unpub.status, 200);
