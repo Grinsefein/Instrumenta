@@ -1,15 +1,13 @@
 /*
  * Print/PDF parity for Docs.
  *
- * The exact `@page` size (paper format + orientation in mm) is injected by
- * DocsEditor at runtime so printed pages share the on-screen page geometry.
- * The base rule below only zeroes the browser-imposed margins: the paged
- * paper already carries the document's own top/bottom/left/right margins,
- * which keeps every printed sheet aligned with its on-screen counterpart
- * and prevents trailing blank pages.
+ * The exact `@page` size (paper format + orientation + top/right/bottom/left
+ * margins in mm) is injected by DocsEditor at runtime via `getPrintPageCss`
+ * so printed/PDF sheets match the on-screen page geometry without double
+ * margins or extra trailing blank pages.
  */
 @page {
-  margin: 0;
+  margin: 16.9mm;
 }
 
 @media print {
@@ -18,22 +16,22 @@
     margin: 0 !important;
     padding: 0 !important;
     background: #ffffff !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
 
-  /* Paged paper: full-bleed sheet stack, document margins come from the
-     paper's own inline padding (left/right) — top/bottom page margins are
-     reproduced by the browser page box itself at the matching @page size. */
+  /* Paged paper: `@page` supplies exact top/right/bottom/left margins, so
+     zero the paper's inline padding and drop shadows/borders/min-heights. */
   .workdesk-doc-paged {
     box-shadow: none !important;
     border: none !important;
     border-radius: 0 !important;
     margin: 0 !important;
-    padding-top: 0 !important;
-    padding-bottom: 0 !important;
+    padding: 0 !important;
     width: 100% !important;
     max-width: none !important;
     min-height: 0 !important;
-    background: #ffffff !important;
+    height: auto !important;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
@@ -41,31 +39,113 @@
   .workdesk-doc-pageless {
     box-shadow: none !important;
     border: none !important;
+    border-radius: 0 !important;
     margin: 0 !important;
+    padding: 0 !important;
     width: 100% !important;
     max-width: none !important;
     min-height: 0 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  /* Hide screen-only pagination clones, spacers, and repeated header overlays. */
+  .workdesk-doc .ProseMirror .workdesk-line-spacer,
+  .workdesk-doc .ProseMirror .workdesk-repeated-th-cell {
+    display: none !important;
+  }
+
+  /* Widow/orphan prevention and heading keep-with-next in printed output. */
+  .workdesk-doc .ProseMirror p,
+  .workdesk-doc .ProseMirror li {
+    orphans: 2;
+    widows: 2;
+  }
+
+  .workdesk-doc .ProseMirror h1,
+  .workdesk-doc .ProseMirror h2,
+  .workdesk-doc .ProseMirror h3,
+  .workdesk-doc .ProseMirror h4,
+  .workdesk-doc .ProseMirror h5,
+  .workdesk-doc .ProseMirror h6 {
+    break-after: avoid;
+    page-break-after: avoid;
   }
 
   /* Repeating table headers on every printed page a table spans. */
-  .workdesk-doc .ProseMirror thead {
-    display: table-header-group;
+  .workdesk-doc .ProseMirror thead,
+  .workdesk-print-clone thead {
+    display: table-header-group !important;
   }
 
-  .workdesk-doc .ProseMirror tr {
+  .workdesk-doc .ProseMirror tr,
+  .workdesk-print-clone tr {
     break-inside: avoid;
     page-break-inside: avoid;
   }
 
-  /* Manual page breaks are the only hard breaks we invent; everything
-     else flows so no extra blank sheets are emitted. */
-  .workdesk-doc .ProseMirror .workdesk-page-break {
+  /* Allow wide tables to fit cleanly inside printed page width. */
+  .workdesk-doc .ProseMirror .tableWrapper,
+  .workdesk-print-clone .tableWrapper {
+    overflow: visible !important;
+    max-width: 100% !important;
+  }
+
+  /* Reset screen-only cell padding spacers used to jump across desk gaps. */
+  .workdesk-doc .ProseMirror [data-page-cell-pad="1"] {
+    padding-top: 0.45rem !important;
+    background-image: none !important;
+    border-color: #cbd5e1 !important;
+  }
+
+  /* Manual page breaks are the only hard breaks we emit; avoid trailing blanks. */
+  .workdesk-doc .ProseMirror .workdesk-page-break,
+  .workdesk-print-clone .workdesk-page-break {
+    height: 0 !important;
+    margin: 0 !important;
+    border: none !important;
     break-after: page;
     page-break-after: always;
   }
 
-  .workdesk-doc .ProseMirror .workdesk-page-break:last-child {
+  .workdesk-doc .ProseMirror .workdesk-page-break:last-child,
+  .workdesk-print-clone .workdesk-page-break:last-child {
     break-after: auto;
     page-break-after: auto;
   }
+
+  /* Non-destructive print clone with real <thead> promotion when active. */
+  body.wd-printing-clone .workdesk-doc {
+    display: none !important;
+  }
+
+  .workdesk-print-clone {
+    display: block !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: transparent !important;
+  }
+
+  .workdesk-print-clone table {
+    border-collapse: collapse;
+    width: 100%;
+  }
+
+  .workdesk-print-clone th,
+  .workdesk-print-clone td {
+    border: 1px solid #cbd5e1;
+    padding: 0.45rem 0.65rem;
+    vertical-align: top;
+  }
+
+  .workdesk-print-clone th {
+    background-color: #f8fafc !important;
+    font-weight: 600;
+    text-align: left;
+  }
+}
+
+.workdesk-print-clone {
+  display: none;
 }

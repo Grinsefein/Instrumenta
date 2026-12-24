@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   FileText,
@@ -153,7 +153,12 @@ export function DocsMenuDialogs({
   onSavePageDefaults,
   canEdit,
 }: DocsMenuDialogsProps) {
-  const [pageSetupTab, setPageSetupTab] = useState<'pages' | 'pageless'>('pages');
+  const [pageSetupTab, setPageSetupTab] = useState<'pages' | 'pageless'>(settings.pagedMode ? 'pages' : 'pageless');
+  useEffect(() => {
+    if (active === 'pageSetup') {
+      setPageSetupTab(settings.pagedMode ? 'pages' : 'pageless');
+    }
+  }, [active, settings.pagedMode]);
   const [symbolTab, setSymbolTab] = useState(0);
   const [tableHover, setTableHover] = useState<{ r: number; c: number }>({ r: 3, c: 3 });
   const [tableHeaderRow, setTableHeaderRow] = useState(true);
@@ -423,6 +428,19 @@ export function DocsMenuDialogs({
               <p className="text-[11.5px] text-[#80868B]">
                 Pageless shows one continuous flow. Wide tables scroll horizontally instead of squeezing the text column.
               </p>
+              {onSavePageDefaults && (
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <p className="text-[11.5px] text-[#80868B]">Save this pageless width and background as your default.</p>
+                  <button
+                    type="button"
+                    onClick={onSavePageDefaults}
+                    data-testid="page-setup-set-default-pageless"
+                    className="px-3.5 py-1.5 rounded-full border border-[#DADCE0] text-[#0B57D0] text-xs font-medium hover:bg-[#F0F4F9] cursor-pointer shrink-0"
+                  >
+                    Set as default
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

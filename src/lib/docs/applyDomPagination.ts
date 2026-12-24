@@ -1,6 +1,7 @@
 import type { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import {
+  detectPaginationCycle,
   getPageBounds,
   getPageIndexForY,
   PAGE_GAP_PX,
@@ -15,6 +16,7 @@ import {
   type LineSpacerEntry,
   type NodeDecorationEntry,
   type PageLayoutDecorationSpec,
+  type RepeatedHeaderCellEntry,
 } from '../../components/docs/PageLineSpacerExtension.ts';
 
 const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
@@ -24,15 +26,85 @@ const BREAK_TOLERANCE_PX = 1.5;
 export interface DomPaginationResult {
   pageCount: number;
   lineSpacers: LineSpacerEntry[];
+  repeatedHeaders: RepeatedHeaderCellEntry[];
   signature: string;
+  measuredBlockCount: number;
+  reusedBlockCount: number;
+  dirtyFromIndex: number;
+  stoppedEarlyAt: number | null;
+  oscillationGuarded: boolean;
+  durationMs: number;
+}
+
+interface SubItemMeasure {
+  height: number;
+  marginTop: number;
+  marginBottom: number;
+  relTop: number;
+  range: { from: number; to: number } | null;
+}
+
+interface TableRowMeasure {
+  height: number;
+  relTop: number;
+  hasHeaderCells: boolean;
+  rowRange: { from: number; to: number } | null;
+  cells: {
+    basePadTop: number;
+    range: { from: number; to: number } | null;
+    text: string;
+    textAlign: string;
+  }[];
+}
+
+interface LineAnchorMeasure {
+  pos: number;
+  relTop: number;
+  relBottom: number;
+}
+
+interface BlockRawMeasure {
+  tagName: string;
+  isPageBreak: boolean;
+  isHeading: boolean;
+  isList: boolean;
+  isTable: boolean;
+  isFootnoteSection: boolean;
+  natTop: number;
+  natBottom: number;
+  height: number;
+  marginTop: number;
+  marginBottom: number;
+  sig: string;
+  listItems?: SubItemMeasure[];
+  listPadTop?: number;
+  tableRows?: TableRowMeasure[];
+  tableOffsetTop?: number;
+  tableHeaderHeight?: number;
+  tableHeaderCells?: { text: string; textAlign: string }[];
+  tableHasRepeatingHeader?: boolean;
+  lineAnchors?: LineAnchorMeasure[];
+  effectiveBottomOffset?: number;
 }
 
 export interface DomPaginationCacheEntry {
   sig: string;
   from: number;
   to: number;
+  tagName: string;
+  natTop: number;
+  natBottom: number;
+  height: number;
+  marginTop: number;
+  marginBottom: number;
+  pageIndex: number;
+  startShiftY: number;
+  appliedMarginTopDelta: number;
+  appliedSubSpacerSum: number;
+  appliedLineSpacerSum: number;
   decos: NodeDecorationEntry[];
   spacers: LineSpacerEntry[];
+  repeatedHeaders: RepeatedHeaderCellEntry[];
   endShiftY: number;
   endHighestPage: number;
   endMaxBottomY: number;
@@ -42,21 +114,27 @@ export interface DomPaginationCacheEntry {
 
 export interface DomPaginationCache {
   metaKey: string;
+  blockCount: number;
   blocks: Map<number, DomPaginationCacheEntry>;
   states: Map<number, { shiftY: number; forceNextPage: boolean; pendingTargetPage: number }>;
+  signatureHistory: string[];
   lastSignature: string;
   prevSignature: string;
   lastResult: DomPaginationResult | null;
+  lastFootnoteReservePage: number;
 }
 
 export function createDomPaginationCache(): DomPaginationCache {
   return {
     metaKey: '',
+    blockCount: 0,
     blocks: new Map(),
     states: new Map(),
+    signatureHistory: [],
     lastSignature: '',
     prevSignature: '',
     lastResult: null,
+    lastFootnoteReservePage: -1,
   };
 }
 
@@ -100,6 +178,12 @@ function getTableRows(table: HTMLTableElement): HTMLTableRowElement[] {
   return rows;
 }
 
+function isHeaderRow(tr: HTMLTableRowElement): boolean {
+  if (tr.parentElement?.tagName === 'THEAD') return true;
+  const cells = Array.from(tr.children);
+  return cells.length > 0 && cells.every((c) => c.tagName === 'TH');
+}
+
 function getDirectListItems(list: HTMLElement): HTMLLIElement[] {
   return Array.from(list.children).filter((c): c is HTMLLIElement => c.tagName === 'LI');
 }
@@ -109,11 +193,8 @@ function getNodeRangeForDom(
   el: HTMLElement
 ): { from: number; to: number; node: ProseMirrorNode } | null {
   try {
-    // Prefer resolving via the element's parent + offset for block nodes like tableWrapper/ul/h1/li/tr
     const rawPos = editor.view.posAtDOM(el, 0);
     const $pos = editor.state.doc.resolve(rawPos);
-
-    // Check matching node types by tag
     const tag = el.tagName;
     const isTableWrapper = el.classList.contains('tableWrapper') || tag === 'TABLE';
 
@@ -148,7 +229,6 @@ function getNodeRangeForDom(
       }
     }
 
-    // Fallback for atom/leaf nodes (pageBreak, image, docChart, horizontalRule)
     const nodeAt = editor.state.doc.nodeAt(rawPos);
     if (nodeAt) return { from: rawPos, to: rawPos + nodeAt.nodeSize, node: nodeAt };
     const nodeBefore = rawPos > 0 ? editor.state.doc.nodeAt(rawPos - 1) : null;
@@ -173,7 +253,12 @@ function getTopLevelNodeRanges(editor: Editor): { from: number; to: number; node
 export function clearDomPagination(_pm: HTMLElement, editor?: Editor | null): void {
   if (!editor) return;
   const state = pageLineSpacerPluginKey.getState(editor.state);
-  if (state && (state.spec.nodes.length > 0 || state.spec.lineSpacers.length > 0)) {
+  if (
+    state &&
+    (state.spec.nodes.length > 0 ||
+      state.spec.lineSpacers.length > 0 ||
+      (state.spec.repeatedHeaders?.length ?? 0) > 0)
+  ) {
     editor.view.dispatch(editor.state.tr.setMeta(pageLineSpacerPluginKey, EMPTY_PAGE_LAYOUT_SPEC));
   }
 }
@@ -184,58 +269,23 @@ function dispatchDecorations(editor: Editor, spec: PageLayoutDecorationSpec): vo
   editor.view.dispatch(editor.state.tr.setMeta(pageLineSpacerPluginKey, spec));
 }
 
-function getFirstLinesPeekHeight(el: HTMLElement): number {
+function computeBlockSignature(el: HTMLElement, height: number): string {
+  let mediaSig = '';
+  if (el.tagName === 'IMG' || el.querySelector('img,video')) {
+    const media = el.tagName === 'IMG' ? el : el.querySelector('img,video');
+    mediaSig = `|m:${media?.getAttribute('src')?.slice(0, 48) ?? ''}:${(media as HTMLElement | null)?.offsetHeight ?? 0}`;
+  }
+  return `${el.tagName}|${el.childElementCount}|${Math.round(height)}|${hashBlockText(el.textContent ?? '')}${mediaSig}`;
+}
+
+function getFirstLinesPeekHeightFromElement(el: HTMLElement, fullHeight: number): number {
   const style = window.getComputedStyle(el);
   const lineH = Number.parseFloat(style.lineHeight);
   const twoLines = Number.isFinite(lineH) ? lineH * 2 : 44;
-  const fullH = el.getBoundingClientRect().height;
-  return Math.min(fullH, Math.max(36, twoLines));
+  return Math.min(fullHeight, Math.max(36, twoLines));
 }
 
-function getKeepWithNextHeight(children: HTMLElement[], headingIdx: number, usableHeight: number): number {
-  let peek = 0;
-  let cursor = headingIdx + 1;
-  let chainedHeadings = 0;
-
-  while (cursor < children.length) {
-    const next = children[cursor];
-    if (next.getAttribute('data-type') === 'page-break') return 0;
-
-    const natTop = getNumericMargin(next, 'marginTop');
-    const natBottom = getNumericMargin(next, 'marginBottom');
-
-    if (HEADING_TAGS.has(next.tagName) && chainedHeadings < 2) {
-      peek += natTop + next.getBoundingClientRect().height + natBottom;
-      chainedHeadings += 1;
-      cursor += 1;
-      continue;
-    }
-
-    const table = getDirectTable(next);
-    if (table) {
-      const rows = getTableRows(table);
-      const firstTwoHeight = rows
-        .slice(0, rows.length > 1 && rows[0].querySelector('th') ? 2 : 1)
-        .reduce((sum, r) => sum + r.getBoundingClientRect().height, 0);
-      peek += natTop + Math.max(36, firstTwoHeight || getFirstLinesPeekHeight(next));
-      break;
-    }
-
-    if (LIST_TAGS.has(next.tagName)) {
-      const items = getDirectListItems(next);
-      const firstItemH = items[0] ? items[0].getBoundingClientRect().height : getFirstLinesPeekHeight(next);
-      peek += natTop + Math.min(usableHeight * 0.45, Math.max(24, firstItemH));
-      break;
-    }
-
-    peek += natTop + getFirstLinesPeekHeight(next);
-    break;
-  }
-
-  return Math.min(usableHeight * 0.65, peek);
-}
-
-function collectLineClientRects(el: HTMLElement, paperTop: number): LineBoxRect[] {
+function collectLineClientRects(el: HTMLElement, elTop: number): LineBoxRect[] {
   const rects: LineBoxRect[] = [];
   const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
   let node: Text | null;
@@ -245,40 +295,28 @@ function collectLineClientRects(el: HTMLElement, paperTop: number): LineBoxRect[
     range.selectNodeContents(node);
     for (const r of Array.from(range.getClientRects())) {
       if (r.width > 0 && r.height > 0) {
-        rects.push({ top: r.top - paperTop, bottom: r.bottom - paperTop });
+        rects.push({ top: r.top - elTop, bottom: r.bottom - elTop });
       }
     }
   }
   return rects;
 }
 
-function getEffectiveBlockBottom(el: HTMLElement, paperTop: number): number {
-  const rectBottom = el.getBoundingClientRect().bottom - paperTop;
-  const lineRects = collectLineClientRects(el, paperTop);
-  if (!lineRects.length) return rectBottom;
-  const lastLineBottom = Math.max(...lineRects.map((r) => r.bottom));
-  return Math.max(rectBottom, lastLineBottom);
-}
-
-function findOversizedBlockLineSpacers(
-  el: HTMLElement,
-  paperTop: number,
-  shiftY: number,
-  options: PaginationOptions,
-  editor: Editor
-): { entries: LineSpacerEntry[]; addedShift: number } {
-  const entries: LineSpacerEntry[] = [];
+/**
+ * Pure read-only extraction of visual line anchors for blocks taller than one page.
+ * Runs exclusively in Phase 1 (before any ProseMirror decoration writes).
+ */
+function measureLineAnchors(el: HTMLElement, elTop: number, editor: Editor): LineAnchorMeasure[] {
   const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
   let textNode: Text | null;
 
-  interface WordLineAnchor {
+  interface RawAnchor {
     node: Text;
     offset: number;
-    top: number;
-    bottom: number;
+    relTop: number;
+    relBottom: number;
   }
-
-  const anchors: WordLineAnchor[] = [];
+  const rawAnchors: RawAnchor[] = [];
 
   while ((textNode = walker.nextNode() as Text | null)) {
     const raw = textNode.nodeValue ?? '';
@@ -291,56 +329,74 @@ function findOversizedBlockLineSpacers(
       range.setEnd(textNode, match.index + match[0].length);
       for (const r of Array.from(range.getClientRects())) {
         if (r.height <= 0 || r.width <= 0) continue;
-        const top = r.top - paperTop + shiftY;
-        const bottom = r.bottom - paperTop + shiftY;
-        const last = anchors[anchors.length - 1];
-        if (!last || top - last.top > Math.max(6, (last.bottom - last.top) * 0.45)) {
-          anchors.push({ node: textNode, offset: match.index, top, bottom });
-        } else if (bottom > last.bottom) {
-          last.bottom = bottom;
+        const relTop = r.top - elTop;
+        const relBottom = r.bottom - elTop;
+        const last = rawAnchors[rawAnchors.length - 1];
+        if (!last || relTop - last.relTop > Math.max(6, (last.relBottom - last.relTop) * 0.45)) {
+          rawAnchors.push({ node: textNode, offset: match.index, relTop, relBottom });
+        } else if (relBottom > last.relBottom) {
+          last.relBottom = relBottom;
         }
       }
     }
   }
 
-  if (anchors.length < 2) return { entries, addedShift: 0 };
+  const out: LineAnchorMeasure[] = [];
+  for (const a of rawAnchors) {
+    try {
+      const pos = editor.view.posAtDOM(a.node, a.offset);
+      out.push({ pos, relTop: a.relTop, relBottom: a.relBottom });
+    } catch {
+      // Ignore unmapped DOM nodes
+    }
+  }
+  return out;
+}
 
+/**
+ * Phase 2 pure solver for splitting an oversized block (> 1 usable page) between
+ * whole visual lines while enforcing widow/orphan prevention (min 2 lines each side).
+ */
+function solveOversizedLineSpacers(
+  anchors: LineAnchorMeasure[],
+  blockTopY: number,
+  options: PaginationOptions,
+  docSize: number
+): { entries: LineSpacerEntry[]; addedShift: number } {
+  if (anchors.length < 2) return { entries: [], addedShift: 0 };
+
+  const entries: LineSpacerEntry[] = [];
   let addedShift = 0;
-  let activePage = getPageIndexForY(anchors[0].top, options);
+  let activePage = getPageIndexForY(blockTopY + anchors[0].relTop, options);
   let segmentStart = 0;
 
   for (let i = 1; i < anchors.length; i++) {
     const a = anchors[i];
-    const shiftedBottom = a.bottom + addedShift;
+    const shiftedBottom = blockTopY + a.relBottom + addedShift;
     const bounds = getPageBounds(activePage, options);
 
     if (shiftedBottom > bounds.contentBottom - BREAK_TOLERANCE_PX) {
-      // Widow/orphan guard (min 2 lines each side): a lone last line carries
-      // one more line with it; a segment with <2 lines on the page is pushed
-      // wholesale to the next page instead of stranding its first line.
       let breakIdx = i;
       const isLastLine = i === anchors.length - 1;
       if (isLastLine && i - 1 - segmentStart >= 2) {
         breakIdx = i - 1;
-      } else if (i - segmentStart < 2 && anchors[segmentStart].top + addedShift > bounds.contentTop + 4) {
+      } else if (
+        i - segmentStart < 2 &&
+        blockTopY + anchors[segmentStart].relTop + addedShift > bounds.contentTop + 4
+      ) {
         breakIdx = segmentStart;
       }
       const anchor = anchors[breakIdx];
       const nextPage = activePage + 1;
       const nextBounds = getPageBounds(nextPage, options);
-      const shiftedTop = anchor.top + addedShift;
+      const shiftedTop = blockTopY + anchor.relTop + addedShift;
       const spacerHeight = Math.max(0, Math.ceil(nextBounds.contentTop - shiftedTop));
 
-      try {
-        const pos = editor.view.posAtDOM(anchor.node, anchor.offset);
-        if (spacerHeight > 0 && pos > 0 && pos < editor.state.doc.content.size) {
-          entries.push({ pos, heightPx: spacerHeight });
-          addedShift += spacerHeight;
-          activePage = nextPage;
-          segmentStart = breakIdx;
-        }
-      } catch {
-        // Ignore unmapped DOM positions
+      if (spacerHeight > 0 && anchor.pos > 0 && anchor.pos < docSize) {
+        entries.push({ pos: anchor.pos, heightPx: spacerHeight });
+        addedShift += spacerHeight;
+        activePage = nextPage;
+        segmentStart = breakIdx;
       }
     }
   }
@@ -348,25 +404,79 @@ function findOversizedBlockLineSpacers(
   return { entries, addedShift };
 }
 
-function buildNodeDecoKey(nodes: NodeDecorationEntry[], lineSpacers: LineSpacerEntry[]): string {
+function buildNodeDecoKey(
+  nodes: NodeDecorationEntry[],
+  lineSpacers: LineSpacerEntry[],
+  repeatedHeaders: RepeatedHeaderCellEntry[]
+): string {
   const nKey = nodes
     .map((n) => `${n.from}-${n.to}:${Object.entries(n.attrs).map(([k, v]) => `${k}=${v}`).join(';')}`)
     .join('|');
   const lKey = lineSpacers.map((s) => `${s.pos}:${Math.ceil(s.heightPx)}`).join('|');
-  return `${nKey}#${lKey}`;
+  const rKey = repeatedHeaders.map((r) => `${r.pos}:${Math.ceil(r.spacerPx)}:${Math.ceil(r.heightPx)}`).join('|');
+  return `${nKey}#${lKey}#${rKey}`;
+}
+
+function computeKeepWithNextPeek(
+  measures: BlockRawMeasure[],
+  headingIdx: number,
+  usableHeight: number,
+  peekHeights: Map<number, number>
+): number {
+  let peek = 0;
+  let cursor = headingIdx + 1;
+  let chainedHeadings = 0;
+
+  while (cursor < measures.length) {
+    const next = measures[cursor];
+    if (next.isPageBreak) return 0;
+
+    if (next.isHeading && chainedHeadings < 2) {
+      peek += next.marginTop + next.height + next.marginBottom;
+      chainedHeadings += 1;
+      cursor += 1;
+      continue;
+    }
+
+    if (next.isTable && next.tableRows && next.tableRows.length > 0) {
+      const keepCount = next.tableRows.length > 1 && next.tableRows[0].hasHeaderCells ? 2 : 1;
+      const firstTwoH = next.tableRows.slice(0, keepCount).reduce((sum, r) => sum + r.height, 0);
+      peek += next.marginTop + Math.max(36, firstTwoH);
+      break;
+    }
+
+    if (next.isList && next.listItems && next.listItems.length > 0) {
+      peek += next.marginTop + Math.min(usableHeight * 0.45, Math.max(24, next.listItems[0].height));
+      break;
+    }
+
+    const bodyPeek = peekHeights.get(cursor) ?? Math.min(next.height, 44);
+    peek += next.marginTop + bodyPeek;
+    break;
+  }
+
+  return Math.min(usableHeight * 0.65, peek);
 }
 
 /**
- * Computes exact, Google Docs-style pagination purely from natural layout geometry
- * and applies ALL visual spacers via ProseMirror `Decoration.node` and `Decoration.widget`.
+ * Two-phase, incremental DOM pagination engine.
+ *
+ * Performance:
+ *   - Never clears existing ProseMirror decorations during typing (eliminates the
+ *     double full-document forced reflow per keystroke).
+ *   - Phase 1 performs strictly READ-ONLY DOM measurements and skips untouched
+ *     prefix blocks when `dirtyFromPos` points inside a later block.
+ *   - Phase 2 solves placement purely in JS (zero layout reads) with early-stop
+ *     stabilization once break boundaries match the prior pass, then issues at
+ *     most ONE ProseMirror transaction if the decoration signature changed.
  *
  * Guarantees:
- *   - Headings stay paired with their following content (keep-with-next)
- *   - Lists split cleanly between whole `<li>` items (including nested lists)
- *   - Tables split cleanly between whole `<tr>` rows with crisp continuation top rules
- *   - Standard paragraphs never slice mid-line across page boundaries
- *   - Rare giant blocks taller than one page split cleanly between whole visual lines
- *   - Survives Yjs sync, focus, typing, and ProseMirror DOM reconciliation untouched
+ *   - `keepWithNext` for headings (including chained headings)
+ *   - Widow/orphan prevention (min 2 lines each side on split blocks)
+ *   - Repeating table header rows (`<thead>` / leading all-`<th>` row) on split tables
+ *   - Clean splits between whole `<li>` items and `<tr>` rows
+ *   - Oscillation cycle guard for repeating signatures (e.g. footnotes pushing
+ *     their own anchors across page boundaries)
  */
 export function applyDomPagination(
   paper: HTMLElement,
@@ -379,118 +489,364 @@ export function applyDomPagination(
     marginBottomPx?: number;
     gapPx?: number;
     cache?: DomPaginationCache;
+    /** Minimum ProseMirror position changed since the last pass (enables O(tail) incremental pass). */
+    dirtyFromPos?: number | null;
   }
 ): DomPaginationResult | null {
   if (!editor) return null;
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const pm = paper.querySelector('.ProseMirror') as HTMLElement | null;
   if (!pm) return null;
 
+  const marginTopPx = options.marginTopPx ?? PAGE_MARGIN_TOP_PX;
+  const marginBottomPx = options.marginBottomPx ?? PAGE_MARGIN_BOTTOM_PX;
+  const gapPx = options.gapPx ?? PAGE_GAP_PX;
   const opts: PaginationOptions = {
     pageHeightPx: options.pageHeightPx,
-    marginTopPx: options.marginTopPx ?? PAGE_MARGIN_TOP_PX,
-    marginBottomPx: options.marginBottomPx ?? PAGE_MARGIN_BOTTOM_PX,
-    gapPx: options.gapPx ?? PAGE_GAP_PX,
+    marginTopPx,
+    marginBottomPx,
+    gapPx,
   };
   const usableHeight = getPageBounds(0, opts).usableHeight;
 
-  // Step 1: Temporarily measure natural unspaced geometry if decorations exist
-  const prevState = pageLineSpacerPluginKey.getState(editor.state);
-  const hadDecos = Boolean(prevState && (prevState.spec.nodes.length > 0 || prevState.spec.lineSpacers.length > 0));
-  if (hadDecos) {
-    // Use direct synchronous measurement on unspaced state by reading doc nodes after a single clean pass
-    // Keep track of previous signature so we only replace when geometry actually changed
-    editor.view.dispatch(editor.state.tr.setMeta(pageLineSpacerPluginKey, EMPTY_PAGE_LAYOUT_SPEC));
-  }
-
-  const paperTop = paper.getBoundingClientRect().top;
-  const children = Array.from(pm.children) as HTMLElement[];
-  const topRanges = getTopLevelNodeRanges(editor);
-
-  // ---- Phase 1: measure reads only (natural geometry, decorations cleared).
-  // One rect read per top-level block; subtree walks happen lazily only for
-  // blocks at/after the first dirty index during placement below.
   const cache = options.cache ?? null;
-  const metaKey = `${options.pageSize}:${options.pageHeightPx}x${options.pageWidthPx}:${opts.marginTopPx ?? PAGE_MARGIN_TOP_PX}:${opts.marginBottomPx ?? PAGE_MARGIN_BOTTOM_PX}:${opts.gapPx ?? PAGE_GAP_PX}`;
-  if (cache && cache.metaKey !== metaKey) {
+  const metaKey = `${options.pageSize}:${options.pageHeightPx}x${options.pageWidthPx}:${marginTopPx}:${marginBottomPx}:${gapPx}`;
+  const metaChanged = Boolean(cache && cache.metaKey !== metaKey);
+
+  if (metaChanged && cache) {
+    // Only clear decorations when page geometry (size/orientation/margins/width) changes.
+    clearDomPagination(pm, editor);
     cache.metaKey = metaKey;
+    cache.blockCount = 0;
     cache.blocks.clear();
     cache.states.clear();
+    cache.signatureHistory = [];
     cache.lastSignature = '';
     cache.prevSignature = '';
     cache.lastResult = null;
+    cache.lastFootnoteReservePage = -1;
+  } else if (!cache) {
+    // Stateless callers still measure natural unspaced geometry.
+    clearDomPagination(pm, editor);
   }
 
-  interface BlockMeasure {
-    top: number;
-    bottom: number;
-    height: number;
-    marginTop: number;
-    marginBottom: number;
-    sig: string;
-  }
-  const measures: BlockMeasure[] = children.map((el) => {
-    const rect = el.getBoundingClientRect();
-    let mediaSig = '';
-    if (el.tagName === 'IMG' || el.querySelector('img,video')) {
-      const media = el.tagName === 'IMG' ? el : el.querySelector('img,video');
-      mediaSig = `|m:${media?.getAttribute('src')?.slice(0, 48) ?? ''}:${(media as HTMLElement | null)?.offsetHeight ?? 0}`;
-    }
-    return {
-      top: rect.top - paperTop,
-      bottom: rect.bottom - paperTop,
-      height: rect.height,
-      marginTop: getNumericMargin(el, 'marginTop'),
-      marginBottom: getNumericMargin(el, 'marginBottom'),
-      sig: `${el.tagName}|${el.childElementCount}|${Math.round(rect.height)}|${hashBlockText(el.textContent ?? '')}${mediaSig}`,
-    };
-  });
+  const children = Array.from(pm.children) as HTMLElement[];
+  const topRanges = getTopLevelNodeRanges(editor);
+  const blockCount = children.length;
+  const sameBlockCount = Boolean(cache && !metaChanged && cache.blockCount === blockCount && cache.blocks.size > 0);
 
-  // First dirty block: prefix blocks keep identical sigs, so their recorded
-  // decorations replay verbatim and no subtree measurement is needed for them.
-  let dirtyIndex = 0;
-  if (cache) {
-    dirtyIndex = measures.length;
-    for (let i = 0; i < measures.length; i++) {
-      if (cache.blocks.get(i)?.sig !== measures[i].sig) {
-        dirtyIndex = i;
+  // Determine the earliest possible dirty block index from the ProseMirror tx range.
+  let hintDirtyIndex = 0;
+  if (sameBlockCount && typeof options.dirtyFromPos === 'number' && options.dirtyFromPos >= 0) {
+    const pos = options.dirtyFromPos;
+    hintDirtyIndex = blockCount;
+    for (let i = 0; i < topRanges.length; i++) {
+      if (topRanges[i].to >= pos) {
+        hintDirtyIndex = i;
         break;
       }
     }
   }
-  let stabilized = dirtyIndex >= measures.length;
 
+  // If a dirty block currently contains internal sub-spacers or line spacers,
+  // check its live total height first: when typing didn't change the block's
+  // height, skip clearing decorations completely (zero reflow, zero cache wipe).
+  if (cache && sameBlockCount && hintDirtyIndex < blockCount) {
+    const candidate = cache.blocks.get(hintDirtyIndex);
+    const hasInternalSpacers = Boolean(
+      candidate && (candidate.appliedLineSpacerSum > 0 || candidate.appliedSubSpacerSum > 0)
+    );
+    if (hasInternalSpacers && candidate) {
+      const liveRectH = children[hintDirtyIndex]?.getBoundingClientRect().height ?? 0;
+      const expectedTotalH = candidate.height + candidate.appliedLineSpacerSum + candidate.appliedSubSpacerSum;
+      if (Math.abs(liveRectH - expectedTotalH) <= 1.5) {
+        return {
+          ...(cache.lastResult ?? {
+            pageCount: Math.max(1, candidate.endHighestPage + 1),
+            lineSpacers: [],
+            repeatedHeaders: [],
+            signature: cache.lastSignature,
+          }),
+          measuredBlockCount: 1,
+          reusedBlockCount: Math.max(0, blockCount - 1),
+          dirtyFromIndex: hintDirtyIndex,
+          stoppedEarlyAt: hintDirtyIndex,
+          oscillationGuarded: false,
+          durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt,
+        };
+      }
+      // Height genuinely changed inside a block with internal spacers: clear
+      // decorations once to read clean unspaced sub-element heights.
+      clearDomPagination(pm, editor);
+      cache.blocks.clear();
+      cache.states.clear();
+      hintDirtyIndex = 0;
+    }
+  }
+
+  // =========================================================================
+  // PHASE 1: STRICTLY READ-ONLY MEASUREMENTS (zero DOM writes, zero dispatches)
+  // =========================================================================
+  const paperTop = paper.getBoundingClientRect().top;
+  const measures: BlockRawMeasure[] = new Array(blockCount);
+  const peekHeights = new Map<number, number>();
+  let measuredBlockCount = 0;
+  let reusedBlockCount = 0;
+  let dirtyIndex = sameBlockCount ? hintDirtyIndex : 0;
+
+  // Step 1a: If we have a valid prefix hint, reuse prefix entries with ZERO layout reads.
+  const canReusePrefixDirectly =
+    sameBlockCount && typeof options.dirtyFromPos === 'number' && options.dirtyFromPos >= 0 && hintDirtyIndex > 0;
+
+  for (let i = 0; i < blockCount; i++) {
+    const cached = cache?.blocks.get(i);
+    if (canReusePrefixDirectly && i < hintDirtyIndex && cached) {
+      measures[i] = {
+        tagName: cached.tagName,
+        isPageBreak: false,
+        isHeading: HEADING_TAGS.has(cached.tagName),
+        isList: LIST_TAGS.has(cached.tagName),
+        isTable: cached.tagName === 'TABLE' || cached.tagName === 'DIV',
+        isFootnoteSection: false,
+        natTop: cached.natTop,
+        natBottom: cached.natBottom,
+        height: cached.height,
+        marginTop: cached.marginTop,
+        marginBottom: cached.marginBottom,
+        sig: cached.sig,
+      };
+      reusedBlockCount += 1;
+      continue;
+    }
+
+    const el = children[i];
+    const rect = el.getBoundingClientRect();
+    measuredBlockCount += 1;
+
+    const tagName = el.tagName;
+    const isPageBreak = el.getAttribute('data-type') === 'page-break';
+    const isHeading = HEADING_TAGS.has(tagName);
+    const isList = LIST_TAGS.has(tagName);
+    const table = getDirectTable(el);
+    const isTable = Boolean(table);
+    const isFootnoteSection = el.hasAttribute('data-footnote-section');
+
+    // Recover natural unspaced height & margins without stripping decorations.
+    const hasNodeSpacer = el.hasAttribute('data-page-spacer');
+    const marginTop =
+      hasNodeSpacer && cached && cached.tagName === tagName
+        ? cached.marginTop
+        : getNumericMargin(el, 'marginTop');
+    const marginBottom =
+      cached && cached.tagName === tagName && hasNodeSpacer
+        ? cached.marginBottom
+        : getNumericMargin(el, 'marginBottom');
+
+    const internalSpacerSum =
+      cached && cached.tagName === tagName && cached.sig === computeBlockSignature(el, rect.height - cached.appliedLineSpacerSum - cached.appliedSubSpacerSum)
+        ? cached.appliedLineSpacerSum + cached.appliedSubSpacerSum
+        : 0;
+    const height = Math.max(0, rect.height - internalSpacerSum);
+    const sig = computeBlockSignature(el, height);
+
+    // Compute natural unspaced top purely from previous block's natural bottom
+    // when available (immune to subpixel rounding drift and applied shifts).
+    let natTop: number;
+    if (i === 0) {
+      natTop = marginTopPx + marginTop;
+    } else if (measures[i - 1]) {
+      natTop = measures[i - 1].natBottom + measures[i - 1].marginBottom + marginTop;
+    } else {
+      natTop = rect.top - paperTop - (cached?.startShiftY ?? 0);
+    }
+    const natBottom = natTop + height;
+
+    // Detect the earliest block whose signature changed when scanning without a pos hint.
+    if (sameBlockCount && i === dirtyIndex && cached && cached.sig === sig && !canReusePrefixDirectly) {
+      dirtyIndex = i + 1;
+    }
+
+    measures[i] = {
+      tagName,
+      isPageBreak,
+      isHeading,
+      isList,
+      isTable,
+      isFootnoteSection,
+      natTop,
+      natBottom,
+      height,
+      marginTop,
+      marginBottom,
+      sig,
+    };
+
+    // Fast path: if we had a dirtyFromPos hint, this block's height didn't change,
+    // and its cached sig matches, nothing below moved — we can reuse the rest!
+    if (
+      canReusePrefixDirectly &&
+      i === hintDirtyIndex &&
+      cached &&
+      cached.sig === sig &&
+      cached.height === height
+    ) {
+      for (let j = i + 1; j < blockCount; j++) {
+        const tailCached = cache?.blocks.get(j);
+        if (tailCached) {
+          measures[j] = {
+            tagName: tailCached.tagName,
+            isPageBreak: false,
+            isHeading: HEADING_TAGS.has(tailCached.tagName),
+            isList: LIST_TAGS.has(tailCached.tagName),
+            isTable: tailCached.tagName === 'TABLE' || tailCached.tagName === 'DIV',
+            isFootnoteSection: false,
+            natTop: tailCached.natTop,
+            natBottom: tailCached.natBottom,
+            height: tailCached.height,
+            marginTop: tailCached.marginTop,
+            marginBottom: tailCached.marginBottom,
+            sig: tailCached.sig,
+          };
+          reusedBlockCount += 1;
+        }
+      }
+      if (cache?.lastResult) {
+        return {
+          ...cache.lastResult,
+          measuredBlockCount,
+          reusedBlockCount,
+          dirtyFromIndex: hintDirtyIndex,
+          stoppedEarlyAt: hintDirtyIndex,
+          durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt,
+        };
+      }
+      break;
+    }
+
+    // Lazily measure subtree geometry ONLY for dirty/unmatched blocks in Phase 1.
+    const needsSubMeasure = !cached || cached.sig !== sig || i >= dirtyIndex || metaChanged || !sameBlockCount;
+    if (needsSubMeasure && !isPageBreak) {
+      if (isHeading && i + 1 < blockCount) {
+        const nextEl = children[i + 1];
+        if (nextEl && !HEADING_TAGS.has(nextEl.tagName) && nextEl.getAttribute('data-type') !== 'page-break') {
+          peekHeights.set(i + 1, getFirstLinesPeekHeightFromElement(nextEl, nextEl.getBoundingClientRect().height));
+        }
+      }
+      if (!isHeading && !isList && !isTable) {
+        peekHeights.set(i, getFirstLinesPeekHeightFromElement(el, height));
+        const lineRects = collectLineClientRects(el, rect.top);
+        if (lineRects.length > 0) {
+          const maxLineBottom = Math.max(...lineRects.map((r) => r.bottom));
+          measures[i].effectiveBottomOffset = Math.max(height, maxLineBottom);
+        }
+        if (height > usableHeight) {
+          measures[i].lineAnchors = measureLineAnchors(el, rect.top, editor);
+        }
+      } else if (isList) {
+        const items = getDirectListItems(el);
+        const listItems: SubItemMeasure[] = items.map((li) => {
+          const liRect = li.getBoundingClientRect();
+          return {
+            height: liRect.height,
+            marginTop: getNumericMargin(li, 'marginTop'),
+            marginBottom: getNumericMargin(li, 'marginBottom'),
+            relTop: liRect.top - rect.top,
+            range: getNodeRangeForDom(editor, li),
+          };
+        });
+        measures[i].listItems = listItems;
+        measures[i].listPadTop = items[0] ? items[0].getBoundingClientRect().top - rect.top : 0;
+      } else if (table) {
+        const rows = getTableRows(table);
+        const rowMeasures: TableRowMeasure[] = rows.map((tr) => {
+          const trRect = tr.getBoundingClientRect();
+          const hasHeaderCells = isHeaderRow(tr);
+          const cells = (Array.from(tr.children) as HTMLElement[]).map((cell) => ({
+            basePadTop: getNumericPaddingTop(cell),
+            range: getNodeRangeForDom(editor, cell),
+            text: (cell.textContent ?? '').trim(),
+            textAlign: window.getComputedStyle(cell).textAlign || 'left',
+          }));
+          return {
+            height: trRect.height,
+            relTop: trRect.top - rect.top,
+            hasHeaderCells,
+            rowRange: getNodeRangeForDom(editor, tr),
+            cells,
+          };
+        });
+        measures[i].tableRows = rowMeasures;
+        measures[i].tableOffsetTop = rows[0] ? rows[0].getBoundingClientRect().top - rect.top : 0;
+        const hasRepeatingHeader = rowMeasures.length > 1 && rowMeasures[0].hasHeaderCells;
+        measures[i].tableHasRepeatingHeader = hasRepeatingHeader;
+        if (hasRepeatingHeader) {
+          measures[i].tableHeaderHeight = Math.ceil(rowMeasures[0].height);
+          measures[i].tableHeaderCells = rowMeasures[0].cells.map((c) => ({
+            text: c.text,
+            textAlign: c.textAlign,
+          }));
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // PHASE 2: PURE JS PLACEMENT SOLVER (zero layout reads, single write)
+  // =========================================================================
   const nodeDecos: NodeDecorationEntry[] = [];
   const lineSpacers: LineSpacerEntry[] = [];
+  const repeatedHeaders: RepeatedHeaderCellEntry[] = [];
 
-  // Track cumulative vertical shift introduced by all spacers applied above the current element
   let shiftY = 0;
   let highestPage = 0;
   let forceNextPageFromBreak = false;
   let pendingBreakTargetPage = 0;
-  let maxContentBottomY = opts.marginTopPx ?? PAGE_MARGIN_TOP_PX;
+  let maxContentBottomY = marginTopPx;
+  let stabilized = dirtyIndex >= blockCount;
+  let stoppedEarlyAt: number | null = stabilized ? dirtyIndex : null;
+  const docSize = editor.state.doc.content.size;
 
   const pushNodeStyle = (range: { from: number; to: number } | null, attrs: Record<string, string>) => {
     if (!range) return;
     nodeDecos.push({ from: range.from, to: range.to, attrs });
   };
 
-  for (let i = 0; i < children.length; i++) {
-    const el = children[i];
-    const range = topRanges[i] ?? getNodeRangeForDom(editor, el);
-    const isPageBreak = el.getAttribute('data-type') === 'page-break';
-    const measure = measures[i];
-    const stateAtStart = { shiftY, forceNextPage: forceNextPageFromBreak, pendingTargetPage: pendingBreakTargetPage };
+  for (let i = 0; i < blockCount; i++) {
+    const m = measures[i];
+    const range = topRanges[i] ?? null;
+    const stateAtStart = {
+      shiftY,
+      forceNextPage: forceNextPageFromBreak,
+      pendingTargetPage: pendingBreakTargetPage,
+    };
     const blockDecoStart = nodeDecos.length;
     const blockSpacerStart = lineSpacers.length;
+    const blockHeaderStart = repeatedHeaders.length;
+    let appliedMarginTopDelta = 0;
+    let appliedSubSpacerSum = 0;
+    let appliedLineSpacerSum = 0;
+    let placedPage = 0;
 
     const recordEntry = () => {
       if (!cache || !range) return;
       cache.blocks.set(i, {
-        sig: measure.sig,
+        sig: m.sig,
         from: range.from,
         to: range.to,
+        tagName: m.tagName,
+        natTop: m.natTop,
+        natBottom: m.natBottom,
+        height: m.height,
+        marginTop: m.marginTop,
+        marginBottom: m.marginBottom,
+        pageIndex: placedPage,
+        startShiftY: stateAtStart.shiftY,
+        appliedMarginTopDelta,
+        appliedSubSpacerSum,
+        appliedLineSpacerSum,
         decos: nodeDecos.slice(blockDecoStart),
         spacers: lineSpacers.slice(blockSpacerStart),
+        repeatedHeaders: repeatedHeaders.slice(blockHeaderStart),
         endShiftY: shiftY,
         endHighestPage: highestPage,
         endMaxBottomY: maxContentBottomY,
@@ -500,28 +856,35 @@ export function applyDomPagination(
       cache.states.set(i, stateAtStart);
     };
 
-    // Early-stop stabilization: once the incoming state matches the previous
-    // pass at this index, the remaining placements are deterministic replays.
-    if (!stabilized && cache && i > dirtyIndex) {
+    // Early-stop stabilization: once incoming placement state matches the prior
+    // pass after dirtyIndex, every remaining block replays verbatim.
+    if (!stabilized && cache && sameBlockCount && i > dirtyIndex) {
       const prevState = cache.states.get(i);
       if (
         prevState &&
-        prevState.shiftY === shiftY &&
+        Math.abs(prevState.shiftY - shiftY) <= 0.5 &&
         prevState.forceNextPage === forceNextPageFromBreak &&
         prevState.pendingTargetPage === pendingBreakTargetPage
       ) {
         stabilized = true;
+        stoppedEarlyAt = i;
       }
     }
 
     const cachedEntry = cache?.blocks.get(i);
-    if (cache && cachedEntry && cachedEntry.sig === measure.sig && (i < dirtyIndex || stabilized)) {
+    if (cache && sameBlockCount && cachedEntry && cachedEntry.sig === m.sig && (i < dirtyIndex || stabilized)) {
       const posDelta = (range?.from ?? cachedEntry.from) - cachedEntry.from;
       for (const deco of cachedEntry.decos) {
         nodeDecos.push({ from: deco.from + posDelta, to: deco.to + posDelta, attrs: deco.attrs });
       }
       for (const spacer of cachedEntry.spacers) {
         lineSpacers.push({ pos: spacer.pos + posDelta, heightPx: spacer.heightPx });
+      }
+      for (const hdr of cachedEntry.repeatedHeaders) {
+        repeatedHeaders.push({
+          ...hdr,
+          pos: hdr.pos + posDelta,
+        });
       }
       shiftY = cachedEntry.endShiftY;
       highestPage = Math.max(highestPage, cachedEntry.endHighestPage);
@@ -531,26 +894,22 @@ export function applyDomPagination(
       continue;
     }
 
-    const rect = el.getBoundingClientRect();
-    const natTop = measure.top;
-    const natBottom = measure.bottom;
-    const height = measure.height;
-
-    const prevElBottom = i > 0
-      ? measures[i - 1].bottom + shiftY
-      : (opts.marginTopPx ?? PAGE_MARGIN_TOP_PX);
-
-    // Note: in flex-column ProseMirror, natural gap between prevEl.bottom and el.top is prevMB + elMT
-    const cssMarginTop = measure.marginTop;
+    const natTop = m.natTop;
+    const natBottom = m.natBottom;
+    const height = m.height;
+    const prevElBottom = i > 0 ? measures[i - 1].natBottom + shiftY : marginTopPx;
     const prevCssMarginBottom = i > 0 ? measures[i - 1].marginBottom : 0;
 
-    if (isPageBreak) {
+    if (m.isPageBreak) {
       pushNodeStyle(range, { style: 'margin-top: 0px;', 'data-page-spacer': '1' });
       const adjustedBreakTop = prevElBottom + prevCssMarginBottom;
-      shiftY += adjustedBreakTop - natTop;
+      const delta = adjustedBreakTop - natTop;
+      shiftY += delta;
+      appliedMarginTopDelta += delta;
       const brPage = getPageIndexForY(adjustedBreakTop, opts);
       pendingBreakTargetPage = brPage + 1;
       forceNextPageFromBreak = true;
+      placedPage = brPage;
       highestPage = Math.max(highestPage, pendingBreakTargetPage);
       recordEntry();
       continue;
@@ -559,22 +918,22 @@ export function applyDomPagination(
     let curTop = natTop + shiftY;
     let curBottom = natBottom + shiftY;
 
-    // Helper: snap this top-level block cleanly to `targetY`
     const moveBlockTo = (targetY: number) => {
       const override = Math.max(0, Math.ceil(targetY - prevElBottom - prevCssMarginBottom));
       pushNodeStyle(range, { style: `margin-top: ${override}px;`, 'data-page-spacer': '1' });
-      const delta = (prevElBottom + prevCssMarginBottom + override) - curTop;
+      const delta = prevElBottom + prevCssMarginBottom + override - curTop;
       shiftY += delta;
+      appliedMarginTopDelta += delta;
       curTop += delta;
       curBottom += delta;
     };
 
-    // Collapse top margin on very first block of page 1
-    if (i === 0 && cssMarginTop > 0) {
-      const targetTop = opts.marginTopPx ?? PAGE_MARGIN_TOP_PX;
+    if (i === 0 && m.marginTop > 0) {
+      const targetTop = marginTopPx;
       const delta = targetTop - curTop;
       pushNodeStyle(range, { style: 'margin-top: 0px;', 'data-page-spacer': '1' });
       shiftY += delta;
+      appliedMarginTopDelta += delta;
       curTop += delta;
       curBottom += delta;
     } else if (forceNextPageFromBreak) {
@@ -587,7 +946,6 @@ export function applyDomPagination(
     let bounds = getPageBounds(currentPage, opts);
     let isAtTopOfPage = i === 0 || Math.abs(curTop - bounds.contentTop) <= 4;
 
-    // If element starts inside bottom margin or inter-page gutter, snap to next page top
     if (curTop >= bounds.contentBottom - BREAK_TOLERANCE_PX) {
       const nextBounds = getPageBounds(currentPage + 1, opts);
       moveBlockTo(nextBounds.contentTop);
@@ -596,27 +954,35 @@ export function applyDomPagination(
       isAtTopOfPage = true;
     }
 
-    const isHeading = HEADING_TAGS.has(el.tagName);
-    const isList = LIST_TAGS.has(el.tagName);
-    const table = getDirectTable(el);
+    // Footnote section oscillation guard: if a footnote section already pushed
+    // to a new page in the previous cycle, pin it cleanly instead of flip-flopping.
+    if (m.isFootnoteSection && cache && cache.lastFootnoteReservePage >= currentPage) {
+      const pinnedBounds = getPageBounds(cache.lastFootnoteReservePage, opts);
+      if (curTop < pinnedBounds.contentTop) {
+        moveBlockTo(pinnedBounds.contentTop);
+        currentPage = cache.lastFootnoteReservePage;
+        bounds = pinnedBounds;
+        isAtTopOfPage = true;
+      }
+    }
 
-    if (isHeading && !isAtTopOfPage) {
-      const peek = getKeepWithNextHeight(children, i, usableHeight);
-      const natMB = getNumericMargin(el, 'marginBottom');
-      const neededBottom = curBottom + (peek > 0 ? natMB + peek : 0);
-      if (neededBottom > bounds.contentBottom - BREAK_TOLERANCE_PX && height + natMB + peek <= usableHeight) {
+    placedPage = currentPage;
+
+    if (m.isHeading && !isAtTopOfPage) {
+      const peek = computeKeepWithNextPeek(measures, i, usableHeight, peekHeights);
+      const neededBottom = curBottom + (peek > 0 ? m.marginBottom + peek : 0);
+      if (neededBottom > bounds.contentBottom - BREAK_TOLERANCE_PX && height + m.marginBottom + peek <= usableHeight) {
         const nextBounds = getPageBounds(currentPage + 1, opts);
         moveBlockTo(nextBounds.contentTop);
         currentPage += 1;
         bounds = nextBounds;
+        placedPage = currentPage;
       }
-    } else if (isList) {
-      const items = getDirectListItems(el);
-      const firstItem = items[0];
-      const firstItemHeight = firstItem ? firstItem.getBoundingClientRect().height : height;
-      const listPadTop = firstItem ? firstItem.getBoundingClientRect().top - rect.top : 0;
+    } else if (m.isList && m.listItems) {
+      const items = m.listItems;
+      const listPadTop = m.listPadTop ?? 0;
+      const firstItemHeight = items[0]?.height ?? height;
 
-      // Push entire list if even its first item cannot fit on the current page
       if (
         !isAtTopOfPage &&
         curTop + listPadTop + firstItemHeight > bounds.contentBottom - BREAK_TOLERANCE_PX &&
@@ -626,53 +992,42 @@ export function applyDomPagination(
         moveBlockTo(nextBounds.contentTop);
         currentPage += 1;
         bounds = nextBounds;
+        placedPage = currentPage;
       }
 
-      // Walk list items and split cleanly between whole <li> items
       let prevItemBot = curTop;
       let prevItemMB = 0;
 
       for (let liIdx = 0; liIdx < items.length; liIdx++) {
         const li = items[liIdx];
-        const liRect = li.getBoundingClientRect();
-        const liTop = liRect.top - paperTop + shiftY;
-        const liBottom = liRect.bottom - paperTop + shiftY;
-        const liH = liRect.height;
-        const liMB = getNumericMargin(li, 'marginBottom');
+        const liTop = curTop + li.relTop + appliedSubSpacerSum;
+        const liBottom = liTop + li.height;
         const liPage = getPageIndexForY(liTop, opts);
         const liBounds = getPageBounds(liPage, opts);
-        const liRange = getNodeRangeForDom(editor, li);
 
-        if (liIdx > 0 && liBottom > liBounds.contentBottom - BREAK_TOLERANCE_PX && liH <= usableHeight) {
+        if (liIdx > 0 && liBottom > liBounds.contentBottom - BREAK_TOLERANCE_PX && li.height <= usableHeight) {
           const nextPage = liTop >= liBounds.sheetBottom ? liPage : liPage + 1;
           const nextBounds = getPageBounds(nextPage, opts);
-          // In CSS block flow inside <ul>/<ol>, margin-top collapses with prevItemMB -> max(prevItemMB, override) = override
           const override = Math.max(0, Math.ceil(nextBounds.contentTop - prevItemBot));
           const naturalGap = Math.max(liTop - prevItemBot, prevItemMB);
           const addedDelta = override - naturalGap;
-          pushNodeStyle(liRange, { style: `margin-top: ${override}px;`, 'data-page-item-spacer': '1' });
+          pushNodeStyle(li.range, { style: `margin-top: ${override}px;`, 'data-page-item-spacer': '1' });
           shiftY += addedDelta;
-          prevItemBot = nextBounds.contentTop + liH;
-          curBottom = Math.max(curBottom, prevItemBot);
-        } else if (liH > usableHeight) {
-          const res = findOversizedBlockLineSpacers(li, paperTop, shiftY, opts, editor);
-          lineSpacers.push(...res.entries);
-          shiftY += res.addedShift;
-          prevItemBot = liBottom + res.addedShift;
+          appliedSubSpacerSum += addedDelta;
+          prevItemBot = nextBounds.contentTop + li.height;
           curBottom = Math.max(curBottom, prevItemBot);
         } else {
           prevItemBot = liBottom;
           curBottom = Math.max(curBottom, liBottom);
         }
-        prevItemMB = liMB;
+        prevItemMB = li.marginBottom;
       }
-    } else if (table) {
-      const rows = getTableRows(table);
-      const firstKeepRows = rows.slice(0, rows.length > 1 && rows[0].querySelector('th') ? 2 : 1);
-      const firstKeepHeight = firstKeepRows.reduce((sum, r) => sum + r.getBoundingClientRect().height, 0);
-      const tableOffsetTop = rows[0] ? rows[0].getBoundingClientRect().top - rect.top : 0;
+    } else if (m.isTable && m.tableRows) {
+      const rows = m.tableRows;
+      const tableOffsetTop = m.tableOffsetTop ?? 0;
+      const keepCount = rows.length > 1 && rows[0].hasHeaderCells ? 2 : 1;
+      const firstKeepHeight = rows.slice(0, keepCount).reduce((sum, r) => sum + r.height, 0);
 
-      // Push entire table if header + first data row won't fit on the current page
       if (
         !isAtTopOfPage &&
         curTop + tableOffsetTop + firstKeepHeight > bounds.contentBottom - BREAK_TOLERANCE_PX &&
@@ -682,85 +1037,119 @@ export function applyDomPagination(
         moveBlockTo(nextBounds.contentTop);
         currentPage += 1;
         bounds = nextBounds;
+        placedPage = currentPage;
       }
 
-      // Walk table rows and push crossing rows cleanly to next page top via cell padding-top spacer
+      const headerH = m.tableHasRepeatingHeader ? (m.tableHeaderHeight ?? 0) : 0;
+      const headerCells = m.tableHeaderCells ?? [];
+
       for (let r = 0; r < rows.length; r++) {
         const tr = rows[r];
-        const trRect = tr.getBoundingClientRect();
-        const trTop = trRect.top - paperTop + shiftY;
-        const trBottom = trRect.bottom - paperTop + shiftY;
-        const trH = trRect.height;
+        const trTop = curTop + tr.relTop + appliedSubSpacerSum;
+        const trBottom = trTop + tr.height;
         const trPage = getPageIndexForY(trTop, opts);
         const trBounds = getPageBounds(trPage, opts);
 
-        if (r > 0 && (trBottom > trBounds.contentBottom - BREAK_TOLERANCE_PX || trTop >= trBounds.contentBottom - BREAK_TOLERANCE_PX) && trH <= usableHeight) {
+        if (
+          r > 0 &&
+          (trBottom > trBounds.contentBottom - BREAK_TOLERANCE_PX || trTop >= trBounds.contentBottom - BREAK_TOLERANCE_PX) &&
+          tr.height + headerH <= usableHeight
+        ) {
           const nextPage = trTop >= trBounds.sheetBottom ? trPage : trPage + 1;
           const nextBounds = getPageBounds(nextPage, opts);
-          const spacer = Math.max(0, Math.ceil(nextBounds.contentTop - trTop));
+          const rawSpacer = Math.max(0, Math.ceil(nextBounds.contentTop - trTop));
+          const totalPadExtra = rawSpacer + headerH;
 
-          if (spacer > 0) {
-            const prevRowRange = getNodeRangeForDom(editor, rows[r - 1]);
-            const curRowRange = getNodeRangeForDom(editor, tr);
-            pushNodeStyle(prevRowRange, { 'data-page-row-end': '1' });
-            pushNodeStyle(curRowRange, { 'data-page-row-break': '1' });
+          if (rawSpacer > 0) {
+            pushNodeStyle(rows[r - 1].rowRange, { 'data-page-row-end': '1' });
+            pushNodeStyle(tr.rowRange, { 'data-page-row-break': '1' });
 
-            for (const cell of Array.from(tr.children) as HTMLElement[]) {
-              const basePad = getNumericPaddingTop(cell);
-              const cellRange = getNodeRangeForDom(editor, cell);
-              pushNodeStyle(cellRange, {
-                style: `--wd-row-break-spacer: ${spacer}px; padding-top: ${basePad + spacer}px;`,
+            for (let c = 0; c < tr.cells.length; c++) {
+              const cell = tr.cells[c];
+              pushNodeStyle(cell.range, {
+                style: `--wd-row-break-spacer: ${rawSpacer}px; --wd-row-header-height: ${headerH}px; padding-top: ${cell.basePadTop + totalPadExtra}px;`,
                 'data-page-cell-pad': '1',
               });
+
+              if (headerH > 0 && headerCells[c] && cell.range) {
+                repeatedHeaders.push({
+                  pos: cell.range.from + 1,
+                  text: headerCells[c].text,
+                  heightPx: headerH,
+                  spacerPx: rawSpacer,
+                  textAlign: headerCells[c].textAlign,
+                });
+              }
             }
 
-            shiftY += spacer;
-            curBottom = Math.max(curBottom, trBottom + spacer);
+            shiftY += totalPadExtra;
+            appliedSubSpacerSum += totalPadExtra;
+            curBottom = Math.max(curBottom, trBottom + totalPadExtra);
             continue;
           }
         }
         curBottom = Math.max(curBottom, trBottom);
       }
     } else {
-      // Standard block: paragraph, blockquote, pre, image, chart
-      const effectiveBottom = Math.max(curBottom, getEffectiveBlockBottom(el, paperTop) + shiftY);
+      const effectiveBottom = curTop + (m.effectiveBottomOffset ?? height);
       if (effectiveBottom > bounds.contentBottom - BREAK_TOLERANCE_PX) {
         if (!isAtTopOfPage && height <= usableHeight) {
           const nextBounds = getPageBounds(currentPage + 1, opts);
           const beforeTop = curTop;
           moveBlockTo(nextBounds.contentTop);
+          placedPage = currentPage + 1;
           curBottom = Math.max(curBottom, effectiveBottom + (curTop - beforeTop));
-        } else if (height > usableHeight) {
-          const res = findOversizedBlockLineSpacers(el, paperTop, shiftY, opts, editor);
+        } else if (height > usableHeight && m.lineAnchors && m.lineAnchors.length >= 2) {
+          const res = solveOversizedLineSpacers(m.lineAnchors, curTop, opts, docSize);
           lineSpacers.push(...res.entries);
           shiftY += res.addedShift;
+          appliedLineSpacerSum += res.addedShift;
           curBottom = Math.max(effectiveBottom + res.addedShift, curBottom);
         }
       }
     }
 
+    if (m.isFootnoteSection && cache) {
+      cache.lastFootnoteReservePage = getPageIndexForY(Math.max(curTop, curBottom - 2), opts);
+    }
     if (curBottom > maxContentBottomY) maxContentBottomY = curBottom;
     highestPage = Math.max(highestPage, getPageIndexForY(Math.max(curTop, curBottom - 2), opts));
     recordEntry();
   }
 
   const pageCount = Math.max(1, highestPage + 1);
-  const decoSig = buildNodeDecoKey(nodeDecos, lineSpacers);
+  const decoSig = buildNodeDecoKey(nodeDecos, lineSpacers, repeatedHeaders);
   const signature = `${options.pageSize}:${options.pageHeightPx}:${options.pageWidthPx}:${pageCount}:${Math.round(maxContentBottomY)}:${decoSig}`;
+  const durationMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
 
   const result: DomPaginationResult = {
     pageCount,
     lineSpacers,
+    repeatedHeaders,
     signature,
+    measuredBlockCount,
+    reusedBlockCount,
+    dirtyFromIndex: dirtyIndex,
+    stoppedEarlyAt,
+    oscillationGuarded: false,
+    durationMs,
   };
 
-  // Oscillation cycle guard (A-B-A signatures): if this pass reproduces the
-  // signature from two passes ago, the layout is flip-flopping (e.g. a tall
-  // block anchoring itself across the boundary). Lock the previous pass.
-  if (cache && cache.lastResult && signature === cache.prevSignature && signature !== cache.lastSignature) {
-    return cache.lastResult;
-  }
   if (cache) {
+    const cycle = detectPaginationCycle(cache.signatureHistory, signature);
+    cache.signatureHistory = cycle.nextHistory;
+    if (cycle.oscillating && cache.lastResult) {
+      return {
+        ...cache.lastResult,
+        measuredBlockCount,
+        reusedBlockCount,
+        dirtyFromIndex: dirtyIndex,
+        stoppedEarlyAt,
+        oscillationGuarded: true,
+        durationMs,
+      };
+    }
+    cache.blockCount = blockCount;
     cache.prevSignature = cache.lastSignature;
     cache.lastSignature = signature;
     cache.lastResult = result;
@@ -769,6 +1158,7 @@ export function applyDomPagination(
   dispatchDecorations(editor, {
     nodes: nodeDecos,
     lineSpacers,
+    repeatedHeaders,
     signature,
   });
 

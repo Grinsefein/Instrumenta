@@ -149,6 +149,7 @@ import { PageBreakExtension } from '../components/docs/PageBreakExtension';
 import { PageLineSpacerExtension } from '../components/docs/PageLineSpacerExtension';
 import { computeDocStats, WORDS_PER_MINUTE, type DocStats } from '../lib/docs/docStats';
 import { applyDomPagination, clearDomPagination, createDomPaginationCache, type DomPaginationCache } from '../lib/docs/applyDomPagination';
+import { prepareRootForPrint } from '../lib/docs/printHelpers';
 import '../lib/docs/print.css';
 import { buildDocsActions, DOCS_SUBMENUS } from '../lib/docs/docsActions';
 import {
@@ -165,8 +166,8 @@ import {
 import {
   getOrientedPageFormat,
   getPageNumberForOffset,
+  getPrintPageCss,
   PAGE_FORMATS,
-  pageFormatToMm,
   PAGE_GAP_PX,
   type PageSizeKey,
 } from '../lib/docs/pagination';
@@ -467,6 +468,8 @@ function DocsEditorInner({
   pageCountRef.current = pageCount;
   const paginationRafRef = useRef(0);
   const lastPaginationSigRef = useRef('');
+  const dirtyFromPosRef = useRef<number | null>(null);
+  const statsTimerRef = useRef(0);
   const headingsRef = useRef<OutlineHeading[]>([]);
   headingsRef.current = headings;
   const [stats, setStats] = useState<DocStats>(() => computeDocStats('', 0, 0));
@@ -504,21 +507,29 @@ function DocsEditorInner({
   const pageWidthPx = pagedMode ? pageFormat.widthPx : PAGELESS_WIDTHS[pagelessWidth];
   const pageHeightPx = pageFormat.heightPx;
 
-  // Printed/PDF pages share the exact on-screen geometry via a matching
-  // @page rule (size in mm derived from the selected paper format).
+  // Printed/PDF pages share the exact on-screen geometry & margins via a
+  // matching @page rule (size & all 4 margins in mm).
   useEffect(() => {
-    const { widthMm, heightMm } = pageFormatToMm(pageFormat);
     let styleEl = document.getElementById('wd-doc-page-size') as HTMLStyleElement | null;
     if (!styleEl) {
       styleEl = document.createElement('style');
       styleEl.id = 'wd-doc-page-size';
       document.head.appendChild(styleEl);
     }
-    styleEl.textContent = `@page { size: ${widthMm}mm ${heightMm}mm; margin: 0; }`;
+    styleEl.textContent = getPrintPageCss({
+      pagedMode,
+      pageSize,
+      orientation,
+      marginTopPx: pageMarginTopPx,
+      marginRightPx: rulerState.rightIndentPx,
+      marginBottomPx: pageMarginBottomPx,
+      marginLeftPx: rulerState.leftIndentPx,
+      pageColor,
+    });
     return () => {
       styleEl?.remove();
     };
-  }, [pageFormat.widthPx, pageFormat.heightPx]);
+  }, [pagedMode, pageSize, orientation, pageFormat.widthPx, pageFormat.heightPx, pageMarginTopPx, pageMarginBottomPx, rulerState.leftIndentPx, rulerState.rightIndentPx, pageColor]);
   const totalPaperHeightPx = pageCount * pageHeightPx + Math.max(0, pageCount - 1) * PAGE_GAP_PX;
 
   onEditChartRef.current = (attrs, update) => {
@@ -1060,24 +1071,46 @@ function DocsEditorInner({
           getSmartPrefs: () => smartPrefsRef.current,
         }),
       ],
-      onUpdate: ({ editor: ed }) => {
-        const text = ed.getText();
-        const list: { level: number; text: string; pos: number }[] = [];
-        let chartCount = 0;
-        ed.state.doc.descendants((node, pos) => {
-          if (node.type.name === 'heading') {
-            list.push({ level: node.attrs.level as number, text: node.textContent || 'Untitled section', pos });
-          } else if (node.type.name === 'docChart') {
-            chartCount += 1;
+      onUpdate: ({ editor: ed, transaction }) => {
+        if (transaction.docChanged) {
+          let minPos = Number.POSITIVE_INFINITY;
+          transaction.steps.forEach((step, idx) => {
+            const mapped = step.getMap();
+            mapped.forEach((_oldStart, _oldEnd, newStart) => {
+              const after = idx < transaction.mapping.maps.length - 1
+                ? transaction.mapping.slice(idx + 1).map(newStart)
+                : newStart;
+              if (after < minPos) minPos = after;
+            });
+          });
+          if (Number.isFinite(minPos)) {
+            dirtyFromPosRef.current = dirtyFromPosRef.current === null
+              ? minPos
+              : Math.min(dirtyFromPosRef.current, minPos);
           }
-        });
-        const nextStats = computeDocStats(text, list.length, chartCount);
+        }
         queueMicrotask(() => {
-          setStats(nextStats);
-          setHeadings(list);
           setDocTick((v) => v + 1);
           schedulePaginationRef.current();
         });
+        if (statsTimerRef.current) window.clearTimeout(statsTimerRef.current);
+        statsTimerRef.current = window.setTimeout(() => {
+          statsTimerRef.current = 0;
+          if (ed.isDestroyed) return;
+          const text = ed.getText();
+          const list: { level: number; text: string; pos: number }[] = [];
+          let chartCount = 0;
+          ed.state.doc.descendants((node, pos) => {
+            if (node.type.name === 'heading') {
+              list.push({ level: node.attrs.level as number, text: node.textContent || 'Untitled section', pos });
+            } else if (node.type.name === 'docChart') {
+              chartCount += 1;
+            }
+          });
+          const nextStats = computeDocStats(text, list.length, chartCount);
+          setStats(nextStats);
+          setHeadings(list);
+        }, 120);
       },
       onSelectionUpdate: ({ editor: ed }) => {
         const { from, to } = ed.state.selection;
@@ -1735,6 +1768,8 @@ function DocsEditorInner({
       return;
     }
 
+    const dirtyFromPos = dirtyFromPosRef.current;
+    dirtyFromPosRef.current = null;
     const result = applyDomPagination(paper, editor, {
       pageHeightPx,
       pageWidthPx,
@@ -1743,6 +1778,7 @@ function DocsEditorInner({
       marginBottomPx: pageMarginBottomPx,
       gapPx: PAGE_GAP_PX,
       cache: paginationCacheRef.current,
+      dirtyFromPos,
     });
     if (!result) return;
 
@@ -1812,8 +1848,48 @@ function DocsEditorInner({
         cancelAnimationFrame(paginationRafRef.current);
         paginationRafRef.current = 0;
       }
+      if (statsTimerRef.current) {
+        window.clearTimeout(statsTimerRef.current);
+        statsTimerRef.current = 0;
+      }
     };
-  }, [editor, pagedMode, pageSize, orientation, marginPreset, lineSpacing, columns, rulerState.leftIndentPx, rulerState.rightIndentPx, schedulePagination]);
+  }, [editor, pagedMode, pageSize, orientation, marginPreset, pageMarginTopPx, pageMarginBottomPx, pageColor, pagelessBackground, lineSpacing, columns, rulerState.leftIndentPx, rulerState.rightIndentPx, schedulePagination]);
+
+  // Non-destructive synchronous print clone: promotes leading all-<th> rows to real <thead>
+  // and strips screen-only spacers so @media print & PDF match without mutating ProseMirror.
+  useEffect(() => {
+    if (!editor) return;
+    let cloneEl: HTMLDivElement | null = null;
+    const onBeforePrint = () => {
+      const pm = paperRef.current?.querySelector('.ProseMirror') as HTMLElement | null;
+      if (!pm) return;
+      cloneEl?.remove();
+      cloneEl = document.createElement('div');
+      const colClass = columns === 2 ? ' workdesk-doc-cols-2' : columns === 3 ? ' workdesk-doc-cols-3' : '';
+      cloneEl.className = `workdesk-print-clone${colClass}`;
+      cloneEl.style.lineHeight = lineSpacing;
+      cloneEl.style.backgroundColor = pagedMode ? pageColor : pagelessBackground;
+      const clonedPm = pm.cloneNode(true) as HTMLElement;
+      clonedPm.removeAttribute('contenteditable');
+      clonedPm.querySelectorAll('.ProseMirror-yjs-cursor, .collaboration-carets__caret').forEach((n) => n.remove());
+      prepareRootForPrint(clonedPm);
+      cloneEl.appendChild(clonedPm);
+      document.body.appendChild(cloneEl);
+      document.body.classList.add('wd-printing-clone');
+    };
+    const onAfterPrint = () => {
+      document.body.classList.remove('wd-printing-clone');
+      cloneEl?.remove();
+      cloneEl = null;
+    };
+    window.addEventListener('beforeprint', onBeforePrint);
+    window.addEventListener('afterprint', onAfterPrint);
+    return () => {
+      window.removeEventListener('beforeprint', onBeforePrint);
+      window.removeEventListener('afterprint', onAfterPrint);
+      onAfterPrint();
+    };
+  }, [editor, pagedMode, pageColor, pagelessBackground, lineSpacing, columns]);
 
   // Update active outline heading and current page number while scrolling the canvas
   useEffect(() => {

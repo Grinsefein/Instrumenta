@@ -13,15 +13,25 @@ export interface NodeDecorationEntry {
   attrs: Record<string, string>;
 }
 
+export interface RepeatedHeaderCellEntry {
+  pos: number;
+  text: string;
+  heightPx: number;
+  spacerPx: number;
+  textAlign?: string;
+}
+
 export interface PageLayoutDecorationSpec {
   nodes: NodeDecorationEntry[];
   lineSpacers: LineSpacerEntry[];
+  repeatedHeaders?: RepeatedHeaderCellEntry[];
   signature: string;
 }
 
 export const EMPTY_PAGE_LAYOUT_SPEC: PageLayoutDecorationSpec = {
   nodes: [],
   lineSpacers: [],
+  repeatedHeaders: [],
   signature: '',
 };
 
@@ -34,7 +44,8 @@ function buildDecorations(
   doc: Parameters<typeof DecorationSet.create>[0],
   spec: PageLayoutDecorationSpec
 ): DecorationSet {
-  if (!spec.nodes.length && !spec.lineSpacers.length) return DecorationSet.empty;
+  const repeatedHeaders = spec.repeatedHeaders ?? [];
+  if (!spec.nodes.length && !spec.lineSpacers.length && !repeatedHeaders.length) return DecorationSet.empty;
   const decos: Decoration[] = [];
   const docSize = doc.content.size;
 
@@ -66,15 +77,38 @@ function buildDecorations(
     );
   }
 
+  for (const hdr of repeatedHeaders) {
+    if (hdr.pos < 1 || hdr.pos >= docSize || hdr.heightPx <= 0) continue;
+    decos.push(
+      Decoration.widget(
+        hdr.pos,
+        () => {
+          const el = document.createElement('span');
+          el.className = 'workdesk-repeated-th-cell no-print';
+          el.dataset.pageRepeatedHeader = '1';
+          el.setAttribute('aria-hidden', 'true');
+          el.setAttribute('contenteditable', 'false');
+          el.style.top = `${Math.ceil(hdr.spacerPx)}px`;
+          el.style.height = `${Math.ceil(hdr.heightPx)}px`;
+          if (hdr.textAlign) el.style.textAlign = hdr.textAlign;
+          el.textContent = hdr.text;
+          return el;
+        },
+        { side: -1, key: `rh-${hdr.pos}-${Math.ceil(hdr.spacerPx)}-${Math.ceil(hdr.heightPx)}` }
+      )
+    );
+  }
+
   return decos.length ? DecorationSet.create(doc, decos) : DecorationSet.empty;
 }
 
 /**
  * Presentation-only ProseMirror plugin owning all pagination layout attributes
  * via `Decoration.node` (block/list-item/table-row spacers) and `Decoration.widget`
- * (rare single-page-exceeding line splits). Because ProseMirror manages these
- * decorations natively, Yjs sync, focus, cursor moves, and transactions never
- * strip them, and the document AST, history, and HTML export stay untouched.
+ * (rare single-page-exceeding line splits & repeating table header clones). Because
+ * ProseMirror manages these decorations natively, Yjs sync, focus, cursor moves,
+ * and transactions never strip them, and the document AST, history, and HTML export
+ * stay untouched.
  */
 export const PageLineSpacerExtension = Extension.create({
   name: 'pageLineSpacer',

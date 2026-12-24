@@ -5,11 +5,13 @@ import {
   computePagelessLayout,
   computePagination,
   computeSubBlockBreaks,
+  detectPaginationCycle,
   findSafeLineSplit,
   getOrientedPageFormat,
   getPageBounds,
   getPageIndexForY,
   getPageNumberForOffset,
+  getPrintPageCss,
   PAGE_FORMATS,
   PAGE_GAP_PX,
   PAGE_MARGIN_BOTTOM_PX,
@@ -285,5 +287,93 @@ describe('findSafeLineSplit & bounds helpers', () => {
     assert.equal(getPageIndexForY(0, opts), 0);
     assert.equal(getPageIndexForY(1084, opts), 1);
     assert.equal(getPageIndexForY(2200, opts), 2);
+  });
+
+  it('generates exact @page CSS with paper size, orientation, and all 4 margins for Pages vs Pageless', () => {
+    const pagedA4Landscape = getPrintPageCss({
+      pagedMode: true,
+      pageSize: 'a4',
+      orientation: 'landscape',
+      marginTopPx: 48,
+      marginRightPx: 72,
+      marginBottomPx: 64,
+      marginLeftPx: 96,
+    });
+    assert.equal(pagedA4Landscape, '@page { size: 297.1mm 210.1mm; margin: 12.7mm 19.1mm 16.9mm 25.4mm; }');
+
+    const pagedLegalPortrait = getPrintPageCss({
+      pagedMode: true,
+      pageSize: 'legal',
+      orientation: 'portrait',
+      marginTopPx: 64,
+      marginRightPx: 64,
+      marginBottomPx: 64,
+      marginLeftPx: 64,
+    });
+    assert.equal(pagedLegalPortrait, '@page { size: 215.9mm 355.6mm; margin: 16.9mm 16.9mm 16.9mm 16.9mm; }');
+
+    const pageless = getPrintPageCss({
+      pagedMode: false,
+      pageSize: 'letter',
+      orientation: 'portrait',
+      marginTopPx: 64,
+      marginRightPx: 64,
+      marginBottomPx: 64,
+      marginLeftPx: 64,
+    });
+    assert.equal(pageless, '@page { size: auto; margin: 16mm; }');
+  });
+
+  it('detects A->B->A and longer repeating footnote/pagination oscillation cycles', () => {
+    let state = detectPaginationCycle([], 'sig-A');
+    assert.equal(state.oscillating, false);
+    state = detectPaginationCycle(state.nextHistory, 'sig-B');
+    assert.equal(state.oscillating, false);
+    state = detectPaginationCycle(state.nextHistory, 'sig-A');
+    assert.equal(state.oscillating, true);
+
+    // 3-step cycle A -> B -> C -> A
+    let h: string[] = [];
+    for (const s of ['A', 'B', 'C']) {
+      const r = detectPaginationCycle(h, s);
+      assert.equal(r.oscillating, false);
+      h = r.nextHistory;
+    }
+    assert.equal(detectPaginationCycle(h, 'A').oscillating, true);
+    // Repeated identical stable signature is NOT an oscillation
+    assert.equal(detectPaginationCycle(['A', 'B'], 'B').oscillating, false);
+  });
+
+  it('handles 20+ page mixed heading + body + split-table sub-block pagination accurately', () => {
+    const opts = { pageHeightPx: PAGE_FORMATS.a4.heightPx, marginTopPx: 64, marginBottomPx: 64, gapPx: 28 };
+    const blocks: PageBlockMeasure[] = [];
+    for (let i = 0; i < 60; i++) {
+      blocks.push({ height: 32, marginTop: 14, marginBottom: 8, isPageBreak: false, isHeading: true });
+      blocks.push(block(160, 0, 12));
+      blocks.push(block(140, 0, 12));
+    }
+    const base = computePagination(blocks, opts);
+    assert.ok(base.pageCount >= 20, `expected >= 20 pages, got ${base.pageCount}`);
+
+    // Split a 30-row table spanning multiple pages without clipping any row
+    const tableRows = Array.from({ length: 30 }, () => ({ height: 48, marginTop: 0, marginBottom: 0 }));
+    const split = computeSubBlockBreaks(tableRows, 600, opts);
+    assert.ok(split.endPage >= 1);
+    assert.equal(split.itemPages.length, 30);
+    // Every row sits strictly inside its assigned page's usable bounds
+    for (let r = 0; r < tableRows.length; r++) {
+      const p = split.itemPages[r];
+      const b = getPageBounds(p, opts);
+      assert.ok(b.usableHeight >= tableRows[r].height);
+    }
+    const firstJump = split.itemSpacerOverrides.findIndex((o) => o !== null && o > 0);
+    assert.ok(firstJump > 0);
+
+    // Edit near the end of the 20+ page doc and confirm incremental matches full
+    const edited = blocks.map((b, i) => (i === 160 ? { ...b, height: 155 } : b));
+    const inc = computeIncrementalPagination(edited, opts, { blocks, result: base }, 160);
+    const full = computePagination(edited, opts);
+    assert.deepEqual(inc.blockPages, full.blockPages);
+    assert.equal(inc.pageCount, full.pageCount);
   });
 });

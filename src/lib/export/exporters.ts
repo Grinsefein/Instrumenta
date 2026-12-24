@@ -3,6 +3,7 @@ import { FormulaEngine, formatCellValue, parseRange } from '../sheets/formulaEng
 import { serializeCsv } from '../sheets/csv';
 import { escapeHtml, sanitizeHtml } from '../security/sanitize';
 import { SLIDE_HEIGHT, SLIDE_WIDTH } from '../slides/themes';
+import { prepareHtmlForPrint } from '../docs/printHelpers';
 
 function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -22,23 +23,34 @@ function safeFilename(title: string, ext: string): string {
 
 // ---------- DOCS EXPORTS & IMPORTS ----------
 export function exportDocHtml(title: string, htmlContent: string): void {
+  const prepared = prepareHtmlForPrint(htmlContent);
   const full = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <title>${escapeHtml(title)}</title>
 <style>
+  @page { margin: 16.9mm; }
   body { font-family: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 780px; margin: 48px auto; padding: 0 24px; line-height: 1.65; color: #1e293b; }
-  h1, h2, h3 { color: #0f172a; line-height: 1.25; }
+  h1, h2, h3, h4 { color: #0f172a; line-height: 1.25; }
   table { border-collapse: collapse; width: 100%; margin: 16px 0; }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; page-break-inside: avoid; }
   th, td { border: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; }
   th { background: #f8fafc; }
   pre { background: #f1f5f9; padding: 12px; border-radius: 6px; overflow-x: auto; }
   blockquote { border-left: 2px solid #cbd5e1; margin: 16px 0; padding-left: 16px; color: #475569; }
   img { max-width: 100%; height: auto; }
+  @media print {
+    body { max-width: none; margin: 0; padding: 0; }
+    p, li { orphans: 2; widows: 2; }
+    h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; }
+    .workdesk-page-break { height: 0; margin: 0; border: none; break-after: page; page-break-after: always; }
+    .workdesk-page-break:last-child { break-after: auto; page-break-after: auto; }
+  }
 </style>
 </head>
-<body>${htmlContent}</body>
+<body>${prepared}</body>
 </html>`;
   downloadBlob(new Blob([full], { type: 'text/html;charset=utf-8' }), safeFilename(title, 'html'));
 }

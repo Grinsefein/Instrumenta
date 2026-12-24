@@ -64,6 +64,51 @@ export function pageFormatToMm(format: PageFormat): { widthMm: number; heightMm:
   return { widthMm: pxToMm(format.widthPx), heightMm: pxToMm(format.heightPx) };
 }
 
+export interface PrintPageCssOptions {
+  pagedMode: boolean;
+  pageSize: PageSizeKey;
+  orientation: PageOrientation;
+  marginTopPx: number;
+  marginRightPx: number;
+  marginBottomPx: number;
+  marginLeftPx: number;
+  pageColor?: string;
+}
+
+/**
+ * Generates the exact runtime `@page` rule matching the on-screen paper size,
+ * orientation, and margins so `@media print` and browser PDF export share the
+ * rendered page geometry without double margins or trailing blank pages.
+ */
+export function getPrintPageCss(opts: PrintPageCssOptions): string {
+  if (!opts.pagedMode) {
+    return `@page { size: auto; margin: 16mm; }`;
+  }
+  const format = getOrientedPageFormat(opts.pageSize, opts.orientation);
+  const { widthMm, heightMm } = pageFormatToMm(format);
+  const topMm = pxToMm(Math.max(0, opts.marginTopPx));
+  const rightMm = pxToMm(Math.max(0, opts.marginRightPx));
+  const bottomMm = pxToMm(Math.max(0, opts.marginBottomPx));
+  const leftMm = pxToMm(Math.max(0, opts.marginLeftPx));
+  return `@page { size: ${widthMm}mm ${heightMm}mm; margin: ${topMm}mm ${rightMm}mm ${bottomMm}mm ${leftMm}mm; }`;
+}
+
+/**
+ * Detects repeating pagination signature cycles (A->B->A or longer loops such
+ * as a footnote pushing its own anchor across a page boundary).
+ */
+export function detectPaginationCycle(
+  history: string[],
+  nextSignature: string,
+  maxHistory = 6,
+): { oscillating: boolean; nextHistory: string[] } {
+  const oscillating = history.length >= 2 && history.slice(0, -1).includes(nextSignature);
+  const nextHistory = history[history.length - 1] === nextSignature
+    ? history
+    : [...history, nextSignature].slice(-Math.max(3, maxHistory));
+  return { oscillating, nextHistory };
+}
+
 export const PAGE_GAP_PX = 28;
 export const PAGE_MARGIN_TOP_PX = 64;
 export const PAGE_MARGIN_BOTTOM_PX = 64;

@@ -195,7 +195,7 @@ function charRangeAfter(state: EditorState, pos: number): { from: number; to: nu
 export const SuggestionMark = Mark.create({
   name: 'suggestion',
   inclusive: false,
-  excludes: '_suggestion',
+  excludes: 'suggestion',
   addAttributes() {
     return {
       id: { default: '' },
