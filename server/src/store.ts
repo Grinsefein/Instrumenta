@@ -404,6 +404,7 @@ export class WorkspaceStore {
     linkExpiresAt?: number | null;
     disableDownloadCopyPrint?: boolean;
     securityRestrictions?: DocSecurityRestrictions;
+    html?: string;
   }): DocMeta {
     const id = input.id && isValidDocId(input.id) ? input.id : `${input.kind}-${crypto.randomBytes(5).toString('hex')}`;
     const now = Date.now();
@@ -446,7 +447,10 @@ export class WorkspaceStore {
 
     const ydoc = new Y.Doc();
     if (input.kind === 'doc') {
-      const seedHtml = DOC_TEMPLATE_HTML[input.templateId ?? 'doc-blank'] ?? '<p></p>';
+      const seedHtml =
+        typeof input.html === 'string' && input.html.trim()
+          ? input.html.slice(0, 2_000_000)
+          : (DOC_TEMPLATE_HTML[input.templateId ?? 'doc-blank'] ?? '<p></p>');
       ydoc.getMap('meta').set('seedHtml', seedHtml);
       ydoc.getMap('meta').set('hydrated', false);
     } else if (input.kind === 'sheet') {

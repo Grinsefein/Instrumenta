@@ -207,6 +207,31 @@
   height: 18px;
 }
 
+/* Suggesting mode marks (insert/delete/format suggestions) */
+.workdesk-doc .ProseMirror .suggestion {
+  text-decoration-thickness: 2px;
+}
+.workdesk-doc .ProseMirror .suggestion-insert {
+  color: #137333;
+  text-decoration: underline;
+  text-decoration-color: #137333;
+  background: rgba(19, 115, 51, 0.08);
+  border-radius: 2px;
+}
+.workdesk-doc .ProseMirror .suggestion-delete {
+  color: #b3261e;
+  text-decoration: line-through;
+  text-decoration-color: #b3261e;
+  background: rgba(179, 38, 30, 0.06);
+  border-radius: 2px;
+}
+.workdesk-doc .ProseMirror .suggestion-format {
+  text-decoration: underline dotted #0b57d0;
+  text-underline-offset: 3px;
+  background: rgba(11, 87, 208, 0.07);
+  border-radius: 2px;
+}
+
 /* Pageless: wide tables scroll horizontally inside the text column. */
 .workdesk-doc-pageless .ProseMirror .tableWrapper {
   overflow-x: auto;

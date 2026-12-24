@@ -38,6 +38,8 @@ export interface BuildDocsActionsInput {
   onOpenChart: () => void;
   onOpenWordCount: () => void;
   onOpenComments: () => void;
+  onOpenReviewSuggestions?: () => void;
+  onOpenCompareDocs?: () => void;
   onSetMode?: (mode: 'editing' | 'suggesting' | 'viewing') => void;
   viewingPreview?: boolean;
   onNotify: (message: string) => void;
@@ -527,7 +529,8 @@ export function buildDocsActions(ctx: BuildDocsActionsInput): ActionDefinition[]
     { id: 'docs.tools.spell.check', menuPath: ['tools', 'spelling', 'check'], label: 'Spelling & grammar check…', order: 10, run: () => ctx.onOpenDialog('spellcheck') },
     { id: 'docs.tools.spell.underlines', menuPath: ['tools', 'spelling', 'underlines'], label: 'Show spelling underlines', order: 20, isChecked: () => settings.spellcheckEnabled, run: () => ctx.onUpdateSettings({ spellcheckEnabled: !settings.spellcheckEnabled }) },
     { id: 'docs.tools.wordCount', menuPath: ['tools', 'wordCount'], label: 'Word count', shortcut: 'Mod+Shift+C', order: 20, run: ctx.onOpenWordCount },
-    { id: 'docs.tools.review', menuPath: ['tools', 'review'], label: 'Review suggested edits', order: 30, run: ctx.onOpenComments },
+    { id: 'docs.tools.review', menuPath: ['tools', 'review'], label: 'Review suggested edits', order: 30, run: () => (ctx.onOpenReviewSuggestions ? ctx.onOpenReviewSuggestions() : ctx.onOpenComments()) },
+    { id: 'docs.tools.compare', menuPath: ['tools', 'compare'], label: 'Compare documents…', order: 35, run: () => ctx.onOpenCompareDocs?.() },
     { id: 'docs.tools.linkedObjects', menuPath: ['tools', 'linkedObjects'], label: 'Linked objects', order: 50, dividerBefore: true, run: () => ctx.onOpenDialog('linkedObjects') },
     { id: 'docs.tools.prefs', menuPath: ['tools', 'prefs'], label: 'Preferences', order: 60, dividerBefore: true, run: () => ctx.onOpenDialog('preferences') },
 

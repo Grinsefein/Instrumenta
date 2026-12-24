@@ -15,6 +15,7 @@ interface DocOutlineSidebarProps {
   activePos: number | null;
   onJump: (pos: number) => void;
   onClose: () => void;
+  headerSlot?: React.ReactNode;
 }
 
 export function DocOutlineSidebar({
@@ -25,6 +26,7 @@ export function DocOutlineSidebar({
   activePos,
   onJump,
   onClose,
+  headerSlot,
 }: DocOutlineSidebarProps) {
   const [filter, setFilter] = useState('');
   const [isDesktop, setIsDesktop] = useState(() =>
@@ -66,6 +68,8 @@ export function DocOutlineSidebar({
           <X className="w-4 h-4" />
         </button>
       </div>
+
+      {headerSlot}
 
       {headings.length >= 6 && (
         <div className="px-3 pb-2.5 shrink-0">

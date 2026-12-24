@@ -73,6 +73,22 @@ import {
 } from '../components/docs/DocChartExtension';
 import { DocChartModal } from '../components/docs/DocChartModal';
 import { DocOutlineSidebar, type OutlineHeading } from '../components/docs/DocOutlineSidebar';
+import { DocTabsSidebar, type DocTabMeta } from '../components/docs/DocTabsSidebar';
+import {
+  SuggestionExtension,
+  SuggestionMark,
+  acceptSuggestion,
+  collectSuggestions,
+  rejectSuggestion,
+  resolveAllSuggestions,
+  suggestionAtCaret,
+  type CollectedSuggestion,
+  type DocEditMode,
+} from '../components/docs/SuggestionExtension';
+import { SuggestionReviewModal } from '../components/docs/SuggestionReviewModal';
+import { CompareDocsModal, type ComparableDoc } from '../components/docs/CompareDocsModal';
+import { buildCompareHtml, diffLines, normalizeDocLines } from '../lib/docs/suggestionDiff';
+import { DOMParser as PmDOMParser } from '@tiptap/pm/model';
 import {
   DocsMenuDialogs,
   type DocsDialogKind,
@@ -336,8 +352,22 @@ function DocsEditorInner({
   const [activeDialog, setActiveDialog] = useState<DocsDialogKind>(null);
   const [pageCount, setPageCount] = useState(1);
   const [currentPage, setCurrentPage] = useState(1);
-  const [suggestionMode, setSuggestionMode] = useState(false);
+  const [docMode, setDocMode] = useState<DocEditMode>(() =>
+    role === 'viewer' ? 'viewing' : role === 'commenter' ? 'suggesting' : 'editing',
+  );
+  const docModeRef = useRef<DocEditMode>(docMode);
+  docModeRef.current = docMode;
+  const suggestionMode = docMode === 'suggesting';
   const [viewingPreview, setViewingPreview] = useState(false);
+  const [activeSuggestion, setActiveSuggestion] = useState<CollectedSuggestion | null>(null);
+  const activeSuggestionIdRef = useRef<string | null>(null);
+  const [reviewSuggestionsOpen, setReviewSuggestionsOpen] = useState(false);
+  const [suggestionsTick, setSuggestionsTick] = useState(0);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [compareDocs, setCompareDocs] = useState<ComparableDoc[]>([]);
+  const [compareDocsLoading, setCompareDocsLoading] = useState(false);
+  const [docTabs, setDocTabs] = useState<DocTabMeta[]>([]);
+  const [activeDocTabId, setActiveDocTabId] = useState<string | null>(null);
   const [moveOpen, setMoveOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [linkDialogOpen, setLinkDialogOpen] = useState(false);
@@ -447,6 +477,24 @@ function DocsEditorInner({
       const plWidth = metaMap.get('pagelessWidth');
       if (plWidth === 'narrow' || plWidth === 'medium' || plWidth === 'wide') setPagelessWidth(plWidth);
       if (typeof metaMap.get('pagelessBackground') === 'string') setPagelessBackground(metaMap.get('pagelessBackground') as string);
+      const rawTabs = metaMap.get('docTabs');
+      if (typeof rawTabs === 'string') {
+        try {
+          const parsed = JSON.parse(rawTabs) as unknown;
+          if (Array.isArray(parsed)) {
+            const valid = parsed.filter(
+              (t): t is DocTabMeta =>
+                !!t && typeof t === 'object' &&
+                typeof (t as DocTabMeta).id === 'string' &&
+                typeof (t as DocTabMeta).title === 'string',
+            ).map((t) => ({ id: t.id, title: t.title, parentId: typeof t.parentId === 'string' ? t.parentId : null }));
+            setDocTabs(valid);
+          }
+        } catch {
+          // ignore malformed tab metadata
+        }
+      }
+      if (typeof metaMap.get('activeDocTabId') === 'string') setActiveDocTabId(metaMap.get('activeDocTabId') as string);
       const pPos = metaMap.get('pageNumberPos');
       if (pPos === 'off' || pPos === 'bottom-right' || pPos === 'bottom-center' || pPos === 'top-right') {
         setPageNumberPos(pPos);
@@ -670,7 +718,7 @@ function DocsEditorInner({
 
   const editor = useEditor(
     {
-      editable: canEdit,
+      editable: canEdit || role === 'commenter',
       extensions: [
         StarterKit.configure({
           undoRedo: false,
@@ -707,6 +755,11 @@ function DocsEditorInner({
         CollaborationCaret.configure({
           provider: session.provider,
           user: { id: user.id, email: user.email, name: user.name, color: user.color },
+        }),
+        SuggestionMark,
+        SuggestionExtension.configure({
+          getMode: () => docModeRef.current,
+          getAuthor: () => ({ id: user.id || user.email, name: user.name }),
         }),
       ],
       onUpdate: ({ editor: ed }) => {
@@ -750,6 +803,13 @@ function DocsEditorInner({
           });
         } else {
           setSelectionStats({ words: 0, chars: 0 });
+        }
+        // Floating suggestion review card follows the caret.
+        const caretSuggestion = suggestionAtCaret(ed.state);
+        const caretId = caretSuggestion?.id ?? null;
+        if (caretId !== activeSuggestionIdRef.current) {
+          activeSuggestionIdRef.current = caretId;
+          setActiveSuggestion(caretSuggestion);
         }
         if (to > from && ed.isFocused) {
           try {
@@ -808,6 +868,19 @@ function DocsEditorInner({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [wordCountOpen]);
 
+  // Replace the whole editor body with parsed HTML, bypassing suggestion
+  // conversion (used for seed hydration and document-tab switches).
+  function replaceEditorContent(html: string) {
+    if (!editor) return;
+    const container = document.createElement('div');
+    container.innerHTML = html || '<p></p>';
+    const slice = PmDOMParser.fromSchema(editor.schema).parseSlice(container);
+    const tr = editor.state.tr
+      .replace(0, editor.state.doc.content.size, slice)
+      .setMeta('workdeskSuggestionInternal', true);
+    editor.view.dispatch(tr);
+  }
+
   // Seed initial template HTML or imported HTML once synced
   useEffect(() => {
     if (!editor || seededRef.current) return;
@@ -818,7 +891,7 @@ function DocsEditorInner({
       if (imported) {
         sessionStorage.removeItem(`workdesk_import_doc_${docId}`);
         seededRef.current = true;
-        editor.commands.setContent(imported);
+        replaceEditorContent(imported);
         session.doc.getMap('meta').set('hydrated', true);
         return;
       }
@@ -831,9 +904,21 @@ function DocsEditorInner({
       if (!alreadyHydrated && frag.length === 0 && seedHtml) {
         seededRef.current = true;
         metaMap.set('hydrated', true);
-        editor.commands.setContent(seedHtml);
+        replaceEditorContent(seedHtml);
       } else if (frag.length > 0 || alreadyHydrated) {
         seededRef.current = true;
+      }
+
+      // Document Tabs auto-migration: legacy single-body docs get one tab
+      // whose content is the existing live fragment (no content move).
+      if (!metaMap.has('docTabs')) {
+        const mainTab: DocTabMeta = { id: 'tab_main', title: 'Main', parentId: null };
+        session.doc.transact(() => {
+          metaMap.set('docTabs', JSON.stringify([mainTab]));
+          metaMap.set('activeDocTabId', mainTab.id);
+        });
+        setDocTabs([mainTab]);
+        setActiveDocTabId(mainTab.id);
       }
 
       // Compute initial stats & outline
@@ -860,6 +945,208 @@ function DocsEditorInner({
       clearTimeout(timer);
     };
   }, [editor, session, docId]);
+
+  // ---- Document Tabs (Yjs meta: docTabs JSON + docTabContents map) ----
+  function persistDocTabs(nextTabs: DocTabMeta[], nextActiveId: string | null) {
+    const metaMap = session.doc.getMap('meta');
+    session.doc.transact(() => {
+      metaMap.set('docTabs', JSON.stringify(nextTabs));
+      metaMap.set('activeDocTabId', nextActiveId);
+    });
+    setDocTabs(nextTabs);
+    setActiveDocTabId(nextActiveId);
+  }
+
+  function switchDocTab(nextId: string) {
+    if (!editor || nextId === activeDocTabId) return;
+    if (!docTabs.some((t) => t.id === nextId)) return;
+    const contents = session.doc.getMap<string>('docTabContents');
+    session.doc.transact(() => {
+      if (activeDocTabId) contents.set(activeDocTabId, editor.getHTML());
+    });
+    const html = contents.get(nextId) ?? '<p></p>';
+    replaceEditorContent(html);
+    persistDocTabs(docTabs, nextId);
+    editor.commands.focus('start');
+    lastPaginationSigRef.current = '';
+    schedulePaginationRef.current();
+  }
+
+  function addDocTab(parentId: string | null) {
+    const base = parentId
+      ? docTabs.find((t) => t.id === parentId)?.title ?? 'Tab'
+      : 'Tab';
+    const tab: DocTabMeta = {
+      id: `tab_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      title: parentId ? `${base} subtab` : `Tab ${docTabs.length + 1}`,
+      parentId,
+    };
+    const nextTabs = [...docTabs, tab];
+    persistDocTabs(nextTabs, activeDocTabId);
+    // Switch into the fresh (empty) tab.
+    session.doc.getMap<string>('docTabContents').set(tab.id, '<p></p>');
+    // activeDocTabId state updates async via persist; switch explicitly:
+    if (editor && activeDocTabId) {
+      session.doc.getMap<string>('docTabContents').set(activeDocTabId, editor.getHTML());
+      replaceEditorContent('<p></p>');
+      persistDocTabs(nextTabs, tab.id);
+      editor.commands.focus('start');
+    }
+  }
+
+  function renameDocTab(id: string, title: string) {
+    persistDocTabs(docTabs.map((t) => (t.id === id ? { ...t, title } : t)), activeDocTabId);
+  }
+
+  function duplicateDocTab(id: string) {
+    const source = docTabs.find((t) => t.id === id);
+    if (!source) return;
+    const copy: DocTabMeta = {
+      id: `tab_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      title: `${source.title} copy`,
+      parentId: source.parentId,
+    };
+    const contents = session.doc.getMap<string>('docTabContents');
+    const html = id === activeDocTabId && editor ? editor.getHTML() : (contents.get(id) ?? '<p></p>');
+    contents.set(copy.id, html);
+    persistDocTabs([...docTabs, copy], activeDocTabId);
+  }
+
+  function deleteDocTab(id: string) {
+    if (docTabs.length <= 1) return;
+    const remaining = docTabs.filter((t) => t.id !== id);
+    const contents = session.doc.getMap<string>('docTabContents');
+    const wasActive = id === activeDocTabId;
+    const nextActive = (wasActive ? remaining[0]?.id : activeDocTabId) ?? remaining[0]?.id ?? null;
+    if (!nextActive) return;
+    if (wasActive && editor) {
+      // Load the replacement tab's saved content before dropping the old one.
+      const html = contents.get(nextActive) ?? '<p></p>';
+      replaceEditorContent(html);
+    }
+    session.doc.transact(() => {
+      contents.delete(id);
+    });
+    persistDocTabs(remaining, nextActive);
+    if (wasActive) editor?.commands.focus('start');
+  }
+
+  // ---- Editing modes (Editing | Suggesting | Viewing) ----
+  function applyDocMode(next: DocEditMode) {
+    if (role === 'viewer' && next !== 'viewing') {
+      handleNotify('Viewers are locked to viewing mode.');
+      return;
+    }
+    if (role === 'commenter' && next === 'editing') {
+      handleNotify('Commenters can suggest edits but cannot switch to editing mode.');
+      return;
+    }
+    if (next === 'editing' && !canEdit) {
+      handleNotify('You need editor access to edit this document directly.');
+      return;
+    }
+    if (next === 'suggesting' && role === 'viewer') {
+      handleNotify('Viewers cannot suggest edits.');
+      return;
+    }
+    setDocMode(next);
+    docModeRef.current = next;
+    setViewingPreview(next === 'viewing');
+    editor?.setEditable(next !== 'viewing' && !meta.trashed && (canEdit || (next === 'suggesting' && role === 'commenter')));
+    handleNotify(
+      next === 'viewing' ? 'Switched to viewing mode' : next === 'suggesting' ? 'Switched to suggesting mode' : 'Switched to editing mode',
+    );
+  }
+
+  // Role locks: viewer always viewing; commenter never editing.
+  useEffect(() => {
+    if (role === 'viewer' && docModeRef.current !== 'viewing') {
+      setDocMode('viewing');
+      docModeRef.current = 'viewing';
+      setViewingPreview(true);
+      editor?.setEditable(false);
+    } else if (role === 'commenter' && docModeRef.current === 'editing') {
+      setDocMode('suggesting');
+      docModeRef.current = 'suggesting';
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [role, editor]);
+
+  // Keep editor.editable in sync with mode + role + trash state.
+  useEffect(() => {
+    if (!editor) return;
+    editor.setEditable(docMode !== 'viewing' && !meta.trashed && (canEdit || (docMode === 'suggesting' && role === 'commenter')));
+  }, [editor, docMode, canEdit, role, meta.trashed]);
+
+  const bumpSuggestions = useCallback(() => {
+    setSuggestionsTick((v) => v + 1);
+    activeSuggestionIdRef.current = null;
+    setActiveSuggestion(null);
+  }, []);
+
+  const reviewSuggestions = useMemo(() => {
+    if (!editor || !reviewSuggestionsOpen) return [] as CollectedSuggestion[];
+    void suggestionsTick;
+    return collectSuggestions(editor.state.doc);
+  }, [editor, reviewSuggestionsOpen, suggestionsTick]);
+
+  // ---- Compare Documents ----
+  useEffect(() => {
+    if (!compareOpen) return;
+    let cancelled = false;
+    setCompareDocsLoading(true);
+    const qs = user.email ? `?userEmail=${encodeURIComponent(user.email)}` : '';
+    apiFetch(`/api/docs${qs}`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error('list failed');
+        const data = (await res.json()) as { docs?: Array<DocMeta> };
+        if (cancelled) return;
+        setCompareDocs(
+          (data.docs ?? [])
+            .filter((d) => d.kind === 'doc' && d.id !== docId && !d.trashed)
+            .map((d) => ({ id: d.id, title: d.title, updatedAt: d.updatedAt })),
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setCompareDocs([]);
+      })
+      .finally(() => {
+        if (!cancelled) setCompareDocsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [compareOpen, docId, user.email]);
+
+  const handleCompareDocs = useCallback(
+    async (targetId: string): Promise<{ id: string; title: string } | null> => {
+      if (!editor) return null;
+      const target = compareDocs.find((d) => d.id === targetId);
+      const qs = user.email ? `?userEmail=${encodeURIComponent(user.email)}` : '';
+      const exportRes = await apiFetch(`/api/docs/${encodeURIComponent(targetId)}/export?format=txt${qs ? `&${qs.slice(1)}` : ''}`);
+      if (!exportRes.ok) return null;
+      const targetText = await exportRes.text();
+      const ops = diffLines(normalizeDocLines(editor.getText()), normalizeDocLines(targetText));
+      const html = buildCompareHtml({
+        currentTitle: meta.title,
+        targetTitle: target?.title ?? 'Target document',
+        ops,
+      });
+      const title = `Comparison: ${meta.title} vs ${target?.title ?? 'Target'}`;
+      const createRes = await apiFetch('/api/docs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'doc', title, html, ownerEmail: user.email }),
+      });
+      if (!createRes.ok) return null;
+      const created = (await createRes.json()) as { doc?: { id: string; title: string } };
+      if (!created.doc) return null;
+      handleNotify(`Comparison document created: ${created.doc.title}`);
+      return { id: created.doc.id, title: created.doc.title };
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [editor, compareDocs, user.email, meta.title],
+  );
 
   const applyPagination = useCallback(() => {
     const paper = paperRef.current;
@@ -1260,32 +1547,17 @@ function DocsEditorInner({
         t,
         onNavigate,
         onUpdateSettings: handleUpdateSettings,
-        onToggleSuggestionMode: () => setSuggestionMode((v) => !v),
+        onToggleSuggestionMode: () => applyDocMode(suggestionMode ? 'editing' : 'suggesting'),
         onOpenDialog: setActiveDialog,
         onOpenImageUpload: () => imageInputRef.current?.click(),
         onOpenLink: handleInsertLink,
         onOpenChart: handleOpenInsertChart,
         onOpenWordCount: () => setWordCountOpen(true),
         onOpenComments: handleOpenComments,
+        onOpenReviewSuggestions: () => setReviewSuggestionsOpen(true),
+        onOpenCompareDocs: () => setCompareOpen(true),
         viewingPreview,
-        onSetMode: (mode) => {
-          if (mode === 'viewing') {
-            setViewingPreview(true);
-            setSuggestionMode(false);
-            editor?.setEditable(false);
-            handleNotify('Switched to viewing mode');
-          } else if (mode === 'suggesting') {
-            setViewingPreview(false);
-            setSuggestionMode(true);
-            editor?.setEditable(canEdit);
-            handleNotify('Switched to suggesting mode');
-          } else {
-            setViewingPreview(false);
-            setSuggestionMode(false);
-            editor?.setEditable(canEdit);
-            handleNotify('Switched to editing mode');
-          }
-        },
+        onSetMode: (mode) => applyDocMode(mode),
         onNotify: handleNotify,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1529,12 +1801,24 @@ function DocsEditorInner({
       {toolbarBtn(showOutline, t('docsOutline'), () => setShowOutline((v) => !v), <ListTree className="w-4 h-4" />, false, 'docs-outline-toggle')}
       {toolbarBtn(showRuler, t('docsRulerToggle'), () => setShowRuler((v) => !v), <Ruler className="w-4 h-4" />, false)}
       {toolbarBtn(findOpen, t('findReplace'), () => setFindOpen((v) => !v), <Search className="w-4 h-4" />, false)}
-      {toolbarBtn(
-        suggestionMode,
-        t('docsSuggest'),
-        () => setSuggestionMode((v) => !v),
-        <FilePenLine className="w-4 h-4" />
-      )}
+      <label className="flex items-center gap-1.5 shrink-0" title={t('docsSuggest')}>
+        <FilePenLine className="w-4 h-4 text-[#5F6368]" />
+        <select
+          value={docMode}
+          data-testid="docs-mode-switcher"
+          aria-label="Editing mode"
+          onChange={(e) => applyDocMode(e.target.value as DocEditMode)}
+          className="h-8 rounded-full border border-[#DADCE0] bg-white px-2.5 text-[12.5px] font-medium text-[#202124] outline-none focus:border-[#0B57D0] cursor-pointer"
+        >
+          <option value="editing" disabled={!canEdit || (role as string) === 'commenter' || (role as string) === 'viewer'}>
+            Editing
+          </option>
+          <option value="suggesting" disabled={(role as string) === 'viewer'}>
+            Suggesting
+          </option>
+          <option value="viewing">Viewing</option>
+        </select>
+      </label>
     </div>
   );
 
@@ -1590,6 +1874,18 @@ function DocsEditorInner({
         activePos={activeHeadingPos}
         onJump={handleJumpToHeading}
         onClose={() => setShowOutline(false)}
+        headerSlot={
+          <DocTabsSidebar
+            tabs={docTabs}
+            activeId={activeDocTabId}
+            canManage={canEdit}
+            onSwitch={switchDocTab}
+            onAdd={addDocTab}
+            onRename={renameDocTab}
+            onDuplicate={duplicateDocTab}
+            onDelete={deleteDocTab}
+          />
+        }
       />
 
       {/* Document Canvas Well with Horizontal Ruler */}
@@ -1608,10 +1904,61 @@ function DocsEditorInner({
 
         <div ref={canvasScrollRef} className="flex-1 min-h-0 overflow-y-auto thin-scrollbar relative">
           {suggestionMode && (
-            <div className="no-print sticky top-0 z-10 bg-[#E6F4EA] border-b border-[#CEEAD6] px-4 py-1.5 flex items-center justify-between text-xs text-[#0D5524]">
-              <span>{t('docsSuggest')} — highlight text &amp; add comments for review.</span>
-              <button type="button" onClick={() => setSuggestionMode(false)} className="font-semibold underline">
-                OK
+            <div className="no-print sticky top-0 z-10 bg-[#E6F4EA] border-b border-[#CEEAD6] px-4 py-1.5 flex items-center justify-between gap-3 text-xs text-[#0D5524]">
+              <span>{t('docsSuggest')} — typing, deleting, and formatting now create suggestions for review.</span>
+              <span className="flex items-center gap-3 shrink-0">
+                <button type="button" onClick={() => setReviewSuggestionsOpen(true)} className="font-semibold underline cursor-pointer">
+                  Review suggestions
+                </button>
+                <button type="button" onClick={() => applyDocMode('editing')} className="font-semibold underline cursor-pointer">
+                  Done
+                </button>
+              </span>
+            </div>
+          )}
+
+          {activeSuggestion && editor && (
+            <div
+              className="no-print sticky top-10 z-10 mx-auto w-fit max-w-[92%] bg-white border border-[#DADCE0] shadow-[0_2px_10px_rgba(60,64,67,0.18)] rounded-xl px-3.5 py-2.5 flex items-center gap-3 text-xs"
+              data-testid="suggestion-floating-card"
+            >
+              <span className="min-w-0">
+                <span className="font-semibold text-[#202124] capitalize">{activeSuggestion.type} suggestion</span>
+                <span className="text-[#5F6368]"> by {activeSuggestion.authorName}: </span>
+                <span className="text-[#3C4043]">“{activeSuggestion.text.slice(0, 60)}{activeSuggestion.text.length > 60 ? '…' : ''}”</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  acceptSuggestion(editor.view, activeSuggestion.id);
+                  bumpSuggestions();
+                }}
+                data-testid="suggestion-accept-btn"
+                className="h-7 px-3 rounded-full bg-[#137333] text-white font-semibold shrink-0 cursor-pointer"
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  rejectSuggestion(editor.view, activeSuggestion.id);
+                  bumpSuggestions();
+                }}
+                data-testid="suggestion-reject-btn"
+                className="h-7 px-3 rounded-full border border-[#DADCE0] text-[#B3261E] font-semibold shrink-0 cursor-pointer"
+              >
+                Reject
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  activeSuggestionIdRef.current = null;
+                  setActiveSuggestion(null);
+                }}
+                aria-label="Dismiss suggestion card"
+                className="text-[#5F6368] hover:text-[#202124] font-semibold shrink-0 cursor-pointer"
+              >
+                ×
               </button>
             </div>
           )}
@@ -2082,6 +2429,50 @@ function DocsEditorInner({
         onUpdateSettings={handleUpdateSettings}
         onSavePageDefaults={handleSavePageDefaults}
         canEdit={canEdit}
+      />
+
+      <SuggestionReviewModal
+        open={reviewSuggestionsOpen}
+        suggestions={reviewSuggestions}
+        onClose={() => setReviewSuggestionsOpen(false)}
+        onAccept={(id) => {
+          if (editor) acceptSuggestion(editor.view, id);
+          bumpSuggestions();
+        }}
+        onReject={(id) => {
+          if (editor) rejectSuggestion(editor.view, id);
+          bumpSuggestions();
+        }}
+        onAcceptAll={() => {
+          if (editor) resolveAllSuggestions(editor.view, 'accept');
+          bumpSuggestions();
+        }}
+        onRejectAll={() => {
+          if (editor) resolveAllSuggestions(editor.view, 'reject');
+          bumpSuggestions();
+        }}
+        onJump={(pos) => {
+          if (!editor) return;
+          setReviewSuggestionsOpen(false);
+          editor.commands.setTextSelection(pos);
+          editor.commands.focus();
+          try {
+            const dom = editor.view.domAtPos(pos).node as HTMLElement | null;
+            dom?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          } catch {
+            // ignore scroll failures
+          }
+        }}
+      />
+
+      <CompareDocsModal
+        open={compareOpen}
+        currentTitle={meta.title}
+        docs={compareDocs}
+        loadingDocs={compareDocsLoading}
+        onClose={() => setCompareOpen(false)}
+        onCompare={handleCompareDocs}
+        onOpenResult={(id) => onNavigate(`/docs/${id}`)}
       />
 
       {editor && (

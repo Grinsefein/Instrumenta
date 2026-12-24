@@ -447,6 +447,7 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     }
     const identity = resolveIdentity(req, users);
     const safeTitle = typeof title === 'string' && title.trim() ? title.trim().slice(0, 140) : `Untitled ${kind}`;
+    const { html } = req.body ?? {};
     const meta = store.createDoc({
       kind: kind as DocKind,
       title: safeTitle,
@@ -454,6 +455,7 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       ownerEmail: identity.email || 'anonymous@workdesk.local',
       templateId: typeof templateId === 'string' ? templateId : undefined,
       folderId: typeof folderId === 'string' && folderId.trim() ? folderId.trim() : null,
+      html: kind === 'doc' && typeof html === 'string' ? html.slice(0, 2_000_000) : undefined,
     });
     res.status(201).json({ doc: store.projectDocForUser(meta, identity.email) });
   });
