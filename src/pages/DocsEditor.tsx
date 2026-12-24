@@ -137,6 +137,14 @@ const DocImage = Image.extend({
         renderHTML: (attributes: Record<string, unknown>) =>
           attributes.width ? { width: String(attributes.width) } : {},
       },
+      crop: {
+        default: 'none',
+        parseHTML: (element: HTMLElement) => element.getAttribute('data-crop') ?? 'none',
+        renderHTML: (attributes: Record<string, unknown>) => {
+          const c = String(attributes.crop ?? 'none');
+          return c !== 'none' ? { 'data-crop': c } : {};
+        },
+      },
     };
   },
 });
@@ -970,7 +978,8 @@ function DocsEditorInner({
       } else if (typeof wAttr === 'number') {
         widthPct = 100;
       }
-      setImageBar({ pos, x: coords.left, y: coords.top, align, widthPct });
+      const crop = typeof node.attrs.crop === 'string' ? node.attrs.crop : 'none';
+      setImageBar({ pos, x: coords.left, y: coords.top, align, widthPct, crop });
     } catch {
       setImageBar(null);
     }
@@ -982,14 +991,17 @@ function DocsEditorInner({
   const smartPrefsRef = useRef<SmartTextPreferences>({ smartQuotes: true, substitutions: DEFAULT_SUBSTITUTIONS });
   const paintFormatRef = useRef<{ marks: { type: string; attrs: Record<string, unknown> }[]; textAlign?: string; sticky: boolean } | null>(null);
   const paintApplyingRef = useRef(false);
+  const isPointerDownRef = useRef(false);
+  const applyPaintFormatRef = useRef<(ed: TiptapEditor, from: number, to: number) => void>(() => {});
   const [paintActive, setPaintActive] = useState(false);
   const [mixedStyles, setMixedStyles] = useState<SelectionStyleSummary | null>(null);
   const [tableOverlay, setTableOverlay] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
-  const [imageBar, setImageBar] = useState<{ pos: number; x: number; y: number; align: string; widthPct: number } | null>(null);
+  const [imageBar, setImageBar] = useState<{ pos: number; x: number; y: number; align: string; widthPct: number; crop: string } | null>(null);
   const canEditRef = useRef(canEdit);
   canEditRef.current = canEdit;
   const [fontSizeDraft, setFontSizeDraft] = useState('');
   const [listMenuOpen, setListMenuOpen] = useState<'bullet' | 'ordered' | null>(null);
+  const [listMenuPos, setListMenuPos] = useState<{ left: number; top: number } | null>(null);
   const [paraStyles, setParaStyles] = useState<Record<number, { fontFamily?: string; fontSize?: string; color?: string; bold?: boolean }>>({});
   const paraStyleVars = useMemo(() => {
     const vars: Record<string, string> = {};
@@ -1174,36 +1186,10 @@ function DocsEditorInner({
           setMentionPopup(null);
         }
         // Paint Format: apply captured formatting to the next selection.
+        // Defer single-shot application until pointer release so dragging across words formats the full range.
         const paint = paintFormatRef.current;
-        if (paint && !paintApplyingRef.current && to > from) {
-          paintApplyingRef.current = true;
-          try {
-            const tr = ed.state.tr;
-            for (const typeName of ['bold', 'italic', 'underline', 'strike', 'code', 'highlight', 'subscript', 'superscript', 'textStyle']) {
-              const mt = ed.schema.marks[typeName];
-              if (mt) tr.removeMark(from, to, mt);
-            }
-            for (const m of paint.marks) {
-              if (m.type === 'suggestion') continue;
-              const mt = ed.schema.marks[m.type];
-              if (mt) tr.addMark(from, to, mt.create(m.attrs));
-            }
-            if (paint.textAlign) {
-              const $from = ed.state.doc.resolve(from);
-              if ($from.depth > 0) {
-                const blockPos = $from.before($from.depth);
-                const blockNode = ed.state.doc.nodeAt(blockPos);
-                if (blockNode) tr.setNodeMarkup(blockPos, undefined, { ...blockNode.attrs, textAlign: paint.textAlign });
-              }
-            }
-            ed.view.dispatch(tr);
-          } finally {
-            paintApplyingRef.current = false;
-          }
-          if (!paint.sticky) {
-            paintFormatRef.current = null;
-            queueMicrotask(() => setPaintActive(false));
-          }
+        if (paint && !paintApplyingRef.current && to > from && (!isPointerDownRef.current || paint.sticky)) {
+          applyPaintFormatRef.current(ed, from, to);
         }
         // Floating suggestion review card follows the caret (and refreshes when
         // coalesced typing/backspacing grows the same suggestion id).
@@ -1523,6 +1509,61 @@ function DocsEditorInner({
     return () => window.removeEventListener('keydown', onKey);
   }, [editor]);
 
+  // Paint format helper + pointer-release flush + Escape cancel.
+  applyPaintFormatRef.current = (ed: TiptapEditor, from: number, to: number) => {
+    const paint = paintFormatRef.current;
+    if (!paint || paintApplyingRef.current || to <= from) return;
+    paintApplyingRef.current = true;
+    try {
+      const tr = ed.state.tr;
+      for (const typeName of ['bold', 'italic', 'underline', 'strike', 'code', 'highlight', 'subscript', 'superscript', 'textStyle']) {
+        const mt = ed.schema.marks[typeName];
+        if (mt) tr.removeMark(from, to, mt);
+      }
+      for (const m of paint.marks) {
+        if (m.type === 'suggestion') continue;
+        const mt = ed.schema.marks[m.type];
+        if (mt) tr.addMark(from, to, mt.create(m.attrs));
+      }
+      if (paint.textAlign) {
+        const $from = ed.state.doc.resolve(from);
+        if ($from.depth > 0) {
+          const blockPos = $from.before($from.depth);
+          const blockNode = ed.state.doc.nodeAt(blockPos);
+          if (blockNode) tr.setNodeMarkup(blockPos, undefined, { ...blockNode.attrs, textAlign: paint.textAlign });
+        }
+      }
+      ed.view.dispatch(tr);
+    } finally {
+      paintApplyingRef.current = false;
+    }
+    if (!paint.sticky) {
+      paintFormatRef.current = null;
+      queueMicrotask(() => setPaintActive(false));
+    }
+  };
+
+  useEffect(() => {
+    if (!editor) return;
+    const dom = editor.view.dom;
+    const onDown = () => { isPointerDownRef.current = true; };
+    const onUp = () => {
+      if (!isPointerDownRef.current) return;
+      isPointerDownRef.current = false;
+      const paint = paintFormatRef.current;
+      if (paint && !paintApplyingRef.current) {
+        const { from, to } = editor.state.selection;
+        if (to > from) applyPaintFormatRef.current(editor, from, to);
+      }
+    };
+    dom.addEventListener('mousedown', onDown);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      dom.removeEventListener('mousedown', onDown);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [editor]);
+
   // Esc exits sticky paint-format mode.
   useEffect(() => {
     if (!paintActive) return;
@@ -1535,6 +1576,26 @@ function DocsEditorInner({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [paintActive]);
+
+  // Close split list-style dropdowns on Escape or outside click.
+  useEffect(() => {
+    if (!listMenuOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setListMenuOpen(null);
+    };
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('[data-testid="bullet-style-menu"], [data-testid="ordered-style-menu"], [aria-label="Bullet style"], [aria-label="Numbering style"]')) {
+        setListMenuOpen(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('mousedown', onClick);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mousedown', onClick);
+    };
+  }, [listMenuOpen]);
 
   // Keep editor.editable in sync with mode + role + trash state.
   useEffect(() => {
@@ -2521,7 +2582,7 @@ function DocsEditorInner({
             editor.chain().focus().setFontFamily(val).run();
           }}
           options={[
-            ...(mixedStyles && mixedStyles.fontFamilies.length > 1 ? [{ value: '', label: 'Mixed fonts' }] : []),
+            ...(mixedStyles && mixedStyles.fontFamily === null && mixedStyles.fontFamilies.length >= 1 ? [{ value: '', label: 'Mixed fonts' }] : []),
             { value: 'DM Sans', label: 'DM Sans', stylePreview: { fontFamily: 'DM Sans' } },
             { value: 'Plus Jakarta Sans', label: 'Plus Jakarta Sans', stylePreview: { fontFamily: 'Plus Jakarta Sans' } },
             { value: 'Lora', label: 'Lora (Serif)', stylePreview: { fontFamily: 'Lora' } },
@@ -2539,7 +2600,7 @@ function DocsEditorInner({
         title="Font size"
         disabled={!canEdit}
         value={fontSizeDraft}
-        placeholder={mixedStyles && mixedStyles.fontSizes.length > 1 ? '—' : ''}
+        placeholder={mixedStyles && mixedStyles.fontSize === null && mixedStyles.fontSizes.length >= 1 ? '—' : ''}
         onChange={(e) => setFontSizeDraft(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
@@ -2611,13 +2672,21 @@ function DocsEditorInner({
           aria-label="Bullet style"
           title="Bullet style"
           disabled={!canEdit}
-          onClick={() => setListMenuOpen((v) => (v === 'bullet' ? null : 'bullet'))}
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            setListMenuPos({ left: Math.max(8, Math.min(rect.left - 16, window.innerWidth - 188)), top: rect.bottom + 4 });
+            setListMenuOpen((v) => (v === 'bullet' ? null : 'bullet'));
+          }}
           className="p-0.5 -ml-1 rounded-full text-[#444746] hover:bg-[#DCE4F0] disabled:opacity-35 cursor-pointer"
         >
           <ChevronDown className="w-3 h-3" />
         </button>
-        {listMenuOpen === 'bullet' && (
-          <div className="absolute top-full left-0 mt-1 z-40 bg-white border border-[#DADCE0] rounded-xl shadow-[0_4px_16px_rgba(60,64,67,0.18)] p-1 w-44" data-testid="bullet-style-menu">
+        {listMenuOpen === 'bullet' && listMenuPos && (
+          <div
+            style={{ left: listMenuPos.left, top: listMenuPos.top }}
+            className="fixed z-50 bg-white border border-[#DADCE0] rounded-xl shadow-[0_4px_16px_rgba(60,64,67,0.18)] p-1 w-44"
+            data-testid="bullet-style-menu"
+          >
             {(['•', '◦', '▪'] as BulletChar[]).map((ch) => (
               <button
                 key={ch}
@@ -2643,13 +2712,21 @@ function DocsEditorInner({
           aria-label="Numbering style"
           title="Numbering style"
           disabled={!canEdit}
-          onClick={() => setListMenuOpen((v) => (v === 'ordered' ? null : 'ordered'))}
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            setListMenuPos({ left: Math.max(8, Math.min(rect.left - 16, window.innerWidth - 220)), top: rect.bottom + 4 });
+            setListMenuOpen((v) => (v === 'ordered' ? null : 'ordered'));
+          }}
           className="p-0.5 -ml-1 rounded-full text-[#444746] hover:bg-[#DCE4F0] disabled:opacity-35 cursor-pointer"
         >
           <ChevronDown className="w-3 h-3" />
         </button>
-        {listMenuOpen === 'ordered' && (
-          <div className="absolute top-full left-0 mt-1 z-40 bg-white border border-[#DADCE0] rounded-xl shadow-[0_4px_16px_rgba(60,64,67,0.18)] p-1 w-52" data-testid="ordered-style-menu">
+        {listMenuOpen === 'ordered' && listMenuPos && (
+          <div
+            style={{ left: listMenuPos.left, top: listMenuPos.top }}
+            className="fixed z-50 bg-white border border-[#DADCE0] rounded-xl shadow-[0_4px_16px_rgba(60,64,67,0.18)] p-1 w-52"
+            data-testid="ordered-style-menu"
+          >
             {([
               ['1', '1. 2. 3.'],
               ['a', 'a. b. c.'],
@@ -2685,18 +2762,31 @@ function DocsEditorInner({
       {toolbarBtn(
         false,
         'Insert date chip',
-        () =>
+        () => {
+          const label = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
           editor
             .chain()
             .focus()
-            .insertContent(` ${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })} `)
-            .run(),
+            .insertContent([
+              { type: 'smartChip', attrs: { kind: 'date', label, refId: new Date().toISOString().slice(0, 10) } },
+              { type: 'text', text: ' ' },
+            ])
+            .run();
+        },
         <CalendarDays className="w-4 h-4" />
       )}
       {toolbarBtn(
         false,
         'Mention collaborator',
-        () => editor.chain().focus().insertContent(` @${user.name} `).run(),
+        () =>
+          editor
+            .chain()
+            .focus()
+            .insertContent([
+              { type: 'smartChip', attrs: { kind: 'person', label: user.name, email: user.email } },
+              { type: 'text', text: ' ' },
+            ])
+            .run(),
         <AtSign className="w-4 h-4" />
       )}
 
@@ -2874,7 +2964,16 @@ function DocsEditorInner({
                 type="text"
                 value={findText}
                 onChange={(e) => setFindText(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleFindNext(); } }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (e.shiftKey) handleFindPrev();
+                    else handleFindNext();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setFindOpen(false);
+                  }
+                }}
                 placeholder={t('findReplace')}
                 aria-label="Find text"
                 data-testid="docs-find-input"
@@ -2967,7 +3066,7 @@ function DocsEditorInner({
                   paddingBottom: `${pageMarginBottomPx}px`,
                   paddingLeft: `${rulerState.leftIndentPx}px`,
                   paddingRight: `${rulerState.rightIndentPx}px`,
-                  textIndent: `${rulerState.firstLineIndentPx}px`,
+                  '--wd-first-line-indent': `${rulerState.firstLineIndentPx}px`,
                   '--wd-line-height': lineSpacing,
                   backgroundColor: pagedMode ? pageColor : pagelessBackground,
                 } as React.CSSProperties
@@ -3212,7 +3311,7 @@ function DocsEditorInner({
           onClick={() => setWordCountOpen(true)}
           data-testid="docs-wordcount-hud"
           title="Word count (Ctrl+Shift+C toggles this HUD)"
-          className="no-print fixed bottom-3 left-3 z-40 bg-white/95 backdrop-blur border border-[#DADCE0] shadow-[0_2px_10px_rgba(60,64,67,0.16)] rounded-full px-3.5 py-1.5 text-[11.5px] text-[#3C4043] tabular-nums hover:bg-white cursor-pointer"
+          className="no-print fixed bottom-11 left-3 z-40 bg-white/95 backdrop-blur border border-[#DADCE0] shadow-[0_2px_10px_rgba(60,64,67,0.16)] rounded-full px-3.5 py-1.5 text-[11.5px] text-[#3C4043] tabular-nums hover:bg-white cursor-pointer"
         >
           {stats.words} words · {stats.chars} chars · {pagedMode ? `${currentPage}/${pageCount} pages` : 'Pageless'} · {stats.readingTimeLabel}
         </button>
@@ -3228,6 +3327,21 @@ function DocsEditorInner({
           {toolbarBtn(imageBar.align === 'left', 'Wrap left', () => { editor.chain().focus().updateAttributes('image', { align: 'left' }).run(); setImageBar((v) => (v ? { ...v, align: 'left' } : v)); }, <AlignLeft className="w-3.5 h-3.5" />)}
           {toolbarBtn(imageBar.align === 'center', 'Center', () => { editor.chain().focus().updateAttributes('image', { align: 'center' }).run(); setImageBar((v) => (v ? { ...v, align: 'center' } : v)); }, <AlignCenter className="w-3.5 h-3.5" />)}
           {toolbarBtn(imageBar.align === 'right', 'Wrap right', () => { editor.chain().focus().updateAttributes('image', { align: 'right' }).run(); setImageBar((v) => (v ? { ...v, align: 'right' } : v)); }, <AlignRight className="w-3.5 h-3.5" />)}
+          <button
+            type="button"
+            data-testid="docs-image-crop"
+            aria-label="Cycle image crop"
+            title="Cycle crop aspect ratio (None / 16:9 / 4:3 / 1:1)"
+            onClick={() => {
+              const order = ['none', '16:9', '4:3', '1:1'];
+              const next = order[(order.indexOf(imageBar.crop) + 1) % order.length];
+              editor.chain().focus().updateAttributes('image', { crop: next }).run();
+              setImageBar((v) => (v ? { ...v, crop: next } : v));
+            }}
+            className="px-2 py-1 rounded-full text-[11px] font-medium text-[#444746] hover:bg-[#EDF2FA] cursor-pointer tabular-nums"
+          >
+            {imageBar.crop === 'none' ? 'Crop' : imageBar.crop}
+          </button>
           <input
             type="range"
             min={15}

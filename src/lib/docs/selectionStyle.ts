@@ -48,9 +48,28 @@ function distinctAttrValues(sets: MarkLike[][], markType: string, attr: string):
   return Array.from(values).sort();
 }
 
+function uniformAttrValue(sets: MarkLike[][], markType: string, attr: string): { value: string | null; values: string[] } {
+  const values = new Set<string>();
+  let seenUnset = false;
+  for (const set of sets) {
+    const mark = set.find((m) => m.type === markType);
+    const v = mark?.attrs?.[attr];
+    if (typeof v === 'string' && v.trim()) {
+      values.add(v.trim());
+    } else {
+      seenUnset = true;
+    }
+  }
+  const list = Array.from(values).sort();
+  return {
+    value: list.length === 1 && !seenUnset ? list[0] : null,
+    values: list,
+  };
+}
+
 export function summarizeMarkSets(sets: MarkLike[][]): SelectionStyleSummary {
-  const fontFamilies = distinctAttrValues(sets, 'textStyle', 'fontFamily');
-  const fontSizes = distinctAttrValues(sets, 'textStyle', 'fontSize');
+  const fam = uniformAttrValue(sets, 'textStyle', 'fontFamily');
+  const size = uniformAttrValue(sets, 'textStyle', 'fontSize');
   return {
     bold: triState(sets, 'bold'),
     italic: triState(sets, 'italic'),
@@ -58,10 +77,10 @@ export function summarizeMarkSets(sets: MarkLike[][]): SelectionStyleSummary {
     strike: triState(sets, 'strike'),
     code: triState(sets, 'code'),
     highlight: triState(sets, 'highlight'),
-    fontFamily: fontFamilies.length === 1 ? fontFamilies[0] : null,
-    fontFamilies,
-    fontSize: fontSizes.length === 1 ? fontSizes[0] : null,
-    fontSizes,
+    fontFamily: fam.value,
+    fontFamilies: fam.values,
+    fontSize: size.value,
+    fontSizes: size.values,
     colors: distinctAttrValues(sets, 'textStyle', 'color'),
   };
 }

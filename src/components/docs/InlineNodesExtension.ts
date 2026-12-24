@@ -3,7 +3,7 @@ import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import { Decoration, DecorationSet, type NodeView } from '@tiptap/pm/view';
 import type { Node as PmNode } from '@tiptap/pm/model';
 import { formatBibliographyEntry, type CslItem } from '../../lib/docs/bibtex';
-import { transformTypedText, type SmartTextPreferences } from '../../lib/docs/smartQuotes';
+import { computeSubstitutionEdit, type SmartTextPreferences } from '../../lib/docs/smartQuotes';
 
 export const footnoteSyncPluginKey = new PluginKey('workdeskFootnoteSync');
 export const invisiblesPluginKey = new PluginKey<{ decos: DecorationSet }>('workdeskInvisibles');
@@ -89,13 +89,22 @@ export const FootnoteBody = Node.create({
   content: 'block+',
   defining: true,
   addAttributes() {
-    return { footnoteId: { default: '' } };
+    return {
+      footnoteId: { default: '' },
+      label: { default: '' },
+    };
   },
   parseHTML() {
-    return [{ tag: 'div[data-footnote-body-id]', getAttrs: (node) => ({ footnoteId: (node as HTMLElement).getAttribute('data-footnote-body-id') ?? '' }) }];
+    return [{
+      tag: 'div[data-footnote-body-id]',
+      getAttrs: (node) => ({
+        footnoteId: (node as HTMLElement).getAttribute('data-footnote-body-id') ?? '',
+        label: (node as HTMLElement).getAttribute('data-label') ?? '',
+      }),
+    }];
   },
   renderHTML({ node }) {
-    return ['div', { 'data-footnote-body-id': node.attrs.footnoteId, class: 'footnote-body' }, 0];
+    return ['div', { 'data-footnote-body-id': node.attrs.footnoteId, 'data-label': node.attrs.label || undefined, class: 'footnote-body' }, 0];
   },
 });
 
@@ -616,7 +625,17 @@ export const InlineNodesExtension = Extension.create<InlineNodesOptions>({
               tr.setNodeMarkup(ref.pos, undefined, { ...node.attrs, label });
               changed = true;
             }
+            const bodyPos = bodies.get(ref.id);
+            if (bodyPos !== undefined) {
+              const bNode = doc.nodeAt(bodyPos);
+              if (bNode && String(bNode.attrs.label ?? '') !== label) {
+                tr.setNodeMarkup(tr.mapping.map(bodyPos), undefined, { ...bNode.attrs, label });
+                changed = true;
+              }
+            }
           });
+        }
+        if (refs.length > 0 || bodies.size > 0) {
           const refIds = new Set(refs.map((r) => r.id));
           // Remove orphan bodies (descending).
           const orphans = Array.from(bodies.entries())
@@ -625,7 +644,9 @@ export const InlineNodesExtension = Extension.create<InlineNodesOptions>({
           for (const [, pos] of orphans) {
             const bodyNode = doc.nodeAt(pos);
             if (bodyNode) {
-              tr.delete(pos, pos + bodyNode.nodeSize);
+              const mappedFrom = tr.mapping.map(pos);
+              const mappedTo = tr.mapping.map(pos + bodyNode.nodeSize);
+              tr.delete(mappedFrom, mappedTo);
               changed = true;
             }
           }
@@ -636,6 +657,15 @@ export const InlineNodesExtension = Extension.create<InlineNodesOptions>({
               const bodyNode = schema.nodes.footnoteBody.create({ footnoteId: ref.id }, schema.nodes.paragraph.create());
               const insertAt = tr.mapping.map(sectionPos + 1 + sectionContentSize);
               tr.insert(insertAt, bodyNode);
+              changed = true;
+            }
+          }
+          // Remove empty footnoteSection once all refs are gone.
+          if (refs.length === 0 && sectionPos !== null && missing.length === 0) {
+            const secNode = tr.doc.nodeAt(tr.mapping.map(sectionPos));
+            if (secNode && secNode.type.name === 'footnoteSection' && secNode.childCount === 0) {
+              const from = tr.mapping.map(sectionPos);
+              tr.delete(from, from + secNode.nodeSize);
               changed = true;
             }
           }
@@ -681,6 +711,18 @@ export const InlineNodesExtension = Extension.create<InlineNodesOptions>({
           if (!toggled && !tr.docChanged) return prev;
           const decos: Decoration[] = [];
           newState.doc.descendants((node, pos) => {
+            if (node.type.name === 'hardBreak') {
+              decos.push(
+                Decoration.widget(pos, () => {
+                  const s = document.createElement('span');
+                  s.className = 'wd-br';
+                  s.textContent = '↵';
+                  s.setAttribute('aria-hidden', 'true');
+                  return s;
+                }, { side: -1 }),
+              );
+              return false;
+            }
             if (!node.isText || !node.text) return true;
             for (let i = 0; i < node.text.length; i++) {
               const ch = node.text[i];
@@ -705,13 +747,14 @@ export const InlineNodesExtension = Extension.create<InlineNodesOptions>({
     const smartTyping = new Plugin({
       key: new PluginKey('workdeskSmartTyping'),
       props: {
-        handleTextInput: (view, from, _to, text) => {
+        handleTextInput: (view, from, to, text) => {
           const prefs = this.options.getSmartPrefs?.();
           if (!prefs) return false;
           const prevText = view.state.doc.textBetween(Math.max(0, from - 80), from, '');
-          const transformed = transformTypedText(prevText, text, prefs);
-          if (transformed === text) return false;
-          const tr = view.state.tr.insertText(transformed, from, _to);
+          const edit = computeSubstitutionEdit(prevText, text, prefs);
+          if (edit.deleteBack === 0 && edit.text === text) return false;
+          const replaceFrom = Math.max(0, from - edit.deleteBack);
+          const tr = view.state.tr.insertText(edit.text, replaceFrom, to);
           view.dispatch(tr);
           return true;
         },
@@ -762,12 +805,14 @@ export function insertFootnoteAtCaret(editor: Editor): boolean {
   if (sectionPos !== null) {
     const insertAt = sectionPos + 1 + sectionSize;
     tr.insert(insertAt, bodyNode);
+    // +1 enters footnoteBody, +1 enters its inner paragraph
     bodyContentPos = tr.mapping.map(insertAt) + 2;
   } else {
     const sectionNode = schema.nodes.footnoteSection.create(null, bodyNode);
     const insertAt = tr.doc.content.size;
     tr.insert(insertAt, sectionNode);
-    bodyContentPos = tr.mapping.map(insertAt) + 2;
+    // +1 enters footnoteSection, +1 enters footnoteBody, +1 enters its inner paragraph
+    bodyContentPos = insertAt + 3;
   }
   const clamped = Math.max(0, Math.min(bodyContentPos, tr.doc.content.size - 1));
   tr.setSelection(TextSelection.create(tr.doc, clamped));

@@ -58,22 +58,7 @@
   column-span: all;
 }
 
-/* Non-printing formatting marks (Ctrl+Shift+P) */
-.workdesk-show-invisibles .ProseMirror p::after,
-.workdesk-show-invisibles .ProseMirror h1::after,
-.workdesk-show-invisibles .ProseMirror h2::after,
-.workdesk-show-invisibles .ProseMirror h3::after,
-.workdesk-show-invisibles .ProseMirror h4::after,
-.workdesk-show-invisibles .ProseMirror blockquote::after {
-  content: "¶";
-  color: #94a3b8;
-  font-family: var(--font-sans);
-  font-size: 0.78em;
-  font-weight: 400;
-  margin-left: 2px;
-  pointer-events: none;
-  user-select: none;
-}
+/* Non-printing formatting marks (Ctrl+Shift+P) are defined in the Chunk 5.3 section below to avoid double pilcrows on blockquotes. */
 
 /* Subtle left-margin line numbers */
 .workdesk-line-numbers .ProseMirror {
@@ -314,6 +299,9 @@
 .workdesk-doc .ProseMirror p {
   margin-top: 0.5em;
   margin-bottom: 0.7em;
+}
+.workdesk-doc .ProseMirror > p {
+  text-indent: var(--wd-first-line-indent, 0px);
 }
 
 .workdesk-doc .ProseMirror ul {
@@ -720,7 +708,18 @@
 .workdesk-doc .ProseMirror h5 { font-size: 0.95rem; }
 .workdesk-doc .ProseMirror h6 { font-size: 0.88rem; }
 
-/* Non-printing spaces/tabs (decorations added by InlineNodesExtension) */
+/* Non-printing spaces/tabs/line breaks/pilcrows (decorations added by InlineNodesExtension) */
+.workdesk-doc .ProseMirror .wd-br {
+  display: none;
+}
+.workdesk-doc.workdesk-show-invisibles .ProseMirror .wd-br {
+  display: inline;
+  color: #94a3b8;
+  font-size: 0.85em;
+  pointer-events: none;
+  user-select: none;
+  margin-right: 1px;
+}
 .workdesk-doc.workdesk-show-invisibles .ProseMirror .wd-space,
 .workdesk-doc.workdesk-show-invisibles .ProseMirror .wd-tab {
   position: relative;
@@ -740,6 +739,27 @@
   color: #94a3b8;
   pointer-events: none;
 }
+.workdesk-doc.workdesk-show-invisibles .ProseMirror > p::after,
+.workdesk-doc.workdesk-show-invisibles .ProseMirror > h1::after,
+.workdesk-doc.workdesk-show-invisibles .ProseMirror > h2::after,
+.workdesk-doc.workdesk-show-invisibles .ProseMirror > h3::after,
+.workdesk-doc.workdesk-show-invisibles .ProseMirror > h4::after,
+.workdesk-doc.workdesk-show-invisibles .ProseMirror > h5::after,
+.workdesk-doc.workdesk-show-invisibles .ProseMirror > h6::after,
+.workdesk-doc.workdesk-show-invisibles .ProseMirror > blockquote > p::after,
+.workdesk-doc.workdesk-show-invisibles .ProseMirror > ul > li > p::after,
+.workdesk-doc.workdesk-show-invisibles .ProseMirror > ol > li > p::after {
+  content: "¶";
+  color: #94a3b8;
+  font-size: 0.82em;
+  margin-left: 2px;
+  pointer-events: none;
+  user-select: none;
+  font-weight: 400;
+}
+.workdesk-doc .ProseMirror img[data-crop="16:9"] { aspect-ratio: 16 / 9; object-fit: cover; }
+.workdesk-doc .ProseMirror img[data-crop="4:3"] { aspect-ratio: 4 / 3; object-fit: cover; }
+.workdesk-doc .ProseMirror img[data-crop="1:1"] { aspect-ratio: 1 / 1; object-fit: cover; }
 
 /* Split list chevrons: bullet characters + ordered list types */
 .workdesk-doc .ProseMirror ul[data-bullet="◦"] { list-style-type: none; }
@@ -775,7 +795,23 @@
   font-size: 0.82rem;
   color: #5f6368;
 }
-.workdesk-doc .ProseMirror .footnote-body p { margin: 0.2em 0; }
+.workdesk-doc .ProseMirror .footnote-body {
+  display: flex;
+  align-items: baseline;
+  gap: 0.35rem;
+}
+.workdesk-doc .ProseMirror .footnote-body[data-label]::before {
+  content: attr(data-label) ".";
+  font-weight: 600;
+  color: #0b57d0;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  user-select: none;
+}
+.workdesk-doc .ProseMirror .footnote-body p {
+  flex: 1 1 auto;
+  margin: 0.2em 0;
+}
 
 /* Equations */
 .workdesk-doc .ProseMirror .equation-inline {

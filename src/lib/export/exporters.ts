@@ -194,7 +194,7 @@ export async function exportDocDocx(title: string, htmlContent: string, options:
     Document, Packer, Paragraph, TextRun, HeadingLevel, ExternalHyperlink,
     InsertedTextRun, DeletedTextRun, FootnoteReferenceRun, Comment,
     CommentRangeStart, CommentRangeEnd, CommentReference, Header, Footer,
-    Table, TableRow, TableCell, Bookmark, WidthType,
+    Table, TableRow, TableCell, Bookmark, WidthType, PageBreak,
   } = await import('docx');
 
   interface Desc {
@@ -369,6 +369,7 @@ export async function exportDocDocx(title: string, htmlContent: string, options:
     heading?: number;
     bulletPrefix?: string;
     tableEl?: Element;
+    pageBreak?: boolean;
   }
   const blocks: BlockOut[] = [];
 
@@ -378,13 +379,20 @@ export async function exportDocDocx(title: string, htmlContent: string, options:
       const child = node as Element;
       const tag = child.tagName.toLowerCase();
       if (child.hasAttribute('data-footnote-section')) return;
+      if (child.hasAttribute('data-section-break')) {
+        if (child.getAttribute('data-kind') === 'nextPage') blocks.push({ pageBreak: true });
+        return;
+      }
       if (tag === 'table') {
         blocks.push({ tableEl: child });
       } else if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') {
         blocks.push({ descs: collectRuns(child), heading: Number(tag.slice(1)) });
       } else if (tag === 'ul' || tag === 'ol') {
+        const isTask = child.getAttribute('data-type') === 'taskList';
         Array.from(child.querySelectorAll(':scope > li')).forEach((li, i) => {
-          blocks.push({ descs: collectRuns(li), bulletPrefix: tag === 'ol' ? `${i + 1}. ` : '• ' });
+          const checked = li.getAttribute('data-checked') === 'true';
+          const prefix = isTask ? (checked ? '☑ ' : '☐ ') : tag === 'ol' ? `${i + 1}. ` : '• ';
+          blocks.push({ descs: collectRuns(li), bulletPrefix: prefix });
         });
       } else if (tag === 'blockquote' || tag === 'pre' || tag === 'p') {
         const descs = collectRuns(child, tag === 'blockquote' ? { italic: true } : {});
@@ -425,6 +433,10 @@ export async function exportDocDocx(title: string, htmlContent: string, options:
 
   const flowChildren: unknown[] = [];
   for (const block of blocks) {
+    if (block.pageBreak) {
+      flowChildren.push(new Paragraph({ children: [new PageBreak()] }));
+      continue;
+    }
     if (block.tableEl) {
       const rows: InstanceType<typeof TableRow>[] = [];
       block.tableEl.querySelectorAll('tr').forEach((tr) => {

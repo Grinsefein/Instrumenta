@@ -37,27 +37,36 @@ function curlQuotes(text: string, prevChar: string): string {
   return out;
 }
 
+export interface SubstitutionEdit {
+  /** Number of characters immediately preceding the caret to delete before inserting `text`. */
+  deleteBack: number;
+  text: string;
+}
+
 /**
- * Transform newly typed text: custom substitution pairs (longest first,
- * applied when the inserted text ends with the pattern), built-in dash /
- * ellipsis / symbol replacements, and smart quotes. `prevText` is the text
- * immediately before the insertion point (used for quote direction and for
- * patterns that span the boundary).
+ * Compute the replacement edit for newly typed text, including how many
+ * preceding characters to remove when a multi-keystroke substitution completes
+ * across the boundary (e.g. typing "-" after "a-" deletes the prior "-" and
+ * inserts "–", producing "a–" instead of "a-–").
  */
-export function transformTypedText(prevText: string, inserted: string, prefs: SmartTextPreferences): string {
-  if (!inserted) return inserted;
+export function computeSubstitutionEdit(
+  prevText: string,
+  inserted: string,
+  prefs: SmartTextPreferences,
+): SubstitutionEdit {
+  if (!inserted) return { deleteBack: 0, text: inserted };
   let result = inserted;
+  let deleteBack = 0;
   const combined = prevText + result;
 
   const pairs = [...prefs.substitutions]
     .filter((p) => p.from.length > 0)
     .sort((a, b) => b.from.length - a.from.length);
   for (const pair of pairs) {
-    if (combined.endsWith(pair.from) && result.endsWith(pair.from.slice(Math.max(0, pair.from.length - result.length)))) {
-      // Replacement applies to the tail of the combined buffer; only the
-      // portion inside `result` can be produced by this insertion.
+    if (combined.endsWith(pair.from)) {
       const overlap = Math.min(result.length, pair.from.length);
       if (result.endsWith(pair.from.slice(pair.from.length - overlap))) {
+        deleteBack = Math.min(prevText.length, pair.from.length - overlap);
         result = result.slice(0, result.length - overlap) + pair.to;
         break;
       }
@@ -65,8 +74,19 @@ export function transformTypedText(prevText: string, inserted: string, prefs: Sm
   }
 
   if (prefs.smartQuotes) {
-    const prevChar = prevText.length > 0 ? prevText.charAt(prevText.length - 1) : '';
+    const effectivePrev = deleteBack > 0 ? prevText.slice(0, prevText.length - deleteBack) : prevText;
+    const prevChar = effectivePrev.length > 0 ? effectivePrev.charAt(effectivePrev.length - 1) : '';
     result = curlQuotes(result, prevChar);
   }
-  return result;
+  return { deleteBack, text: result };
+}
+
+/**
+ * Transform newly typed text: custom substitution pairs (longest first,
+ * applied when the inserted text ends with the pattern), built-in dash /
+ * ellipsis / symbol replacements, and smart quotes. `prevText` is the text
+ * immediately before the insertion point.
+ */
+export function transformTypedText(prevText: string, inserted: string, prefs: SmartTextPreferences): string {
+  return computeSubstitutionEdit(prevText, inserted, prefs).text;
 }

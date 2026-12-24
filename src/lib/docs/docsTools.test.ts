@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { summarizeMarkSets } from './selectionStyle.ts';
 import { findMatches } from './findReplace.ts';
 import { bibtexEntryToCsl, formatBibliographyEntry, formatCitation, parseBibtex } from './bibtex.ts';
-import { DEFAULT_SUBSTITUTIONS, transformTypedText } from './smartQuotes.ts';
+import { DEFAULT_SUBSTITUTIONS, computeSubstitutionEdit, transformTypedText } from './smartQuotes.ts';
 
 describe('summarizeMarkSets (mixed-selection display)', () => {
   const bold = { type: 'bold' };
@@ -19,13 +19,17 @@ describe('summarizeMarkSets (mixed-selection display)', () => {
     assert.equal(s.italic, false);
   });
 
-  it('reports uniform states and blank (null) font size when mixed', () => {
+  it('reports uniform states and blank (null) font size when mixed or partially unset', () => {
     const uniform = summarizeMarkSets([[bold, ts('14px')], [bold, ts('14px')]]);
     assert.equal(uniform.bold, true);
     assert.equal(uniform.fontSize, '14px');
     const mixed = summarizeMarkSets([[ts('14px')], [ts('16px')]]);
     assert.equal(mixed.fontSize, null);
     assert.deepEqual(mixed.fontSizes, ['14px', '16px']);
+    const partial = summarizeMarkSets([[ts('18px', 'Lora')], plain]);
+    assert.equal(partial.fontSize, null);
+    assert.equal(partial.fontFamily, null);
+    assert.deepEqual(partial.fontSizes, ['18px']);
   });
 });
 
@@ -43,10 +47,17 @@ describe('findMatches', () => {
     assert.equal(matches[1].from, 12);
   });
 
-  it('matches diacritics-insensitively when enabled', () => {
-    const { matches } = findMatches(segments, { query: 'cafe', matchCase: false, useRegex: false, matchDiacritics: true });
-    assert.equal(matches.length, 1);
-    assert.equal(matches[0].text, 'Café');
+  it('matches accents insensitively when matchDiacritics is false and strictly when true', () => {
+    const insensitive = findMatches(segments, { query: 'cafe', matchCase: false, useRegex: false, matchDiacritics: false });
+    assert.equal(insensitive.matches.length, 1);
+    assert.equal(insensitive.matches[0].text, 'Café');
+
+    const strictMiss = findMatches(segments, { query: 'cafe', matchCase: false, useRegex: false, matchDiacritics: true });
+    assert.equal(strictMiss.matches.length, 0);
+
+    const strictHit = findMatches(segments, { query: 'café', matchCase: false, useRegex: false, matchDiacritics: true });
+    assert.equal(strictHit.matches.length, 1);
+    assert.equal(strictHit.matches[0].text, 'Café');
   });
 
   it('supports regex with whole-word boundaries and reports bad patterns', () => {
@@ -87,9 +98,11 @@ describe('smartQuotes + substitutions', () => {
     assert.equal(transformTypedText('', "it's", prefs), 'it\u2019s');
   });
 
-  it('applies dash/ellipsis/symbol substitutions at the insertion tail', () => {
-    assert.equal(transformTypedText('a', '-', prefs), '-');
-    assert.equal(transformTypedText('a-', '-', prefs), '\u2013');
+  it('computes deleteBack so multi-keystroke substitutions replace the full trigger', () => {
+    assert.deepEqual(computeSubstitutionEdit('a', '-', prefs), { deleteBack: 0, text: '-' });
+    assert.deepEqual(computeSubstitutionEdit('a-', '-', prefs), { deleteBack: 1, text: '\u2013' });
+    assert.deepEqual(computeSubstitutionEdit('..', '.', prefs), { deleteBack: 2, text: '\u2026' });
+    assert.deepEqual(computeSubstitutionEdit('(c', ')', prefs), { deleteBack: 2, text: '\u00a9' });
     assert.equal(transformTypedText('', '...', prefs), '\u2026');
     assert.equal(transformTypedText('', '(c)', prefs), '\u00a9');
   });

@@ -22,41 +22,67 @@ export interface FindResult {
   error?: string;
 }
 
-function stripDiacritics(s: string): string {
-  return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-}
+const COMBINING_RE = /[\u0300-\u036f]/g;
 
-function normalizeText(s: string, opts: FindOptions): string {
-  let out = s;
-  if (opts.matchDiacritics) out = stripDiacritics(out);
-  if (!opts.matchCase) out = out.toLowerCase();
-  return out;
+function stripDiacritics(s: string): string {
+  return s.normalize('NFD').replace(COMBINING_RE, '');
 }
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function buildNormalizedHaystack(
+  segments: TextSegmentInput[],
+  stripAccents: boolean,
+  lowerCase: boolean,
+): { raw: string; normalized: string; indexToPos: number[] } {
+  const rawParts: string[] = [];
+  const normParts: string[] = [];
+  const indexToPos: number[] = [];
+
+  for (const seg of segments) {
+    rawParts.push(seg.text);
+    for (let i = 0; i < seg.text.length; i++) {
+      const ch = seg.text[i];
+      let norm = ch;
+      if (stripAccents) norm = stripDiacritics(norm);
+      if (lowerCase) norm = norm.toLowerCase();
+      if (norm.length === 0) continue; // dropped combining mark
+      normParts.push(norm);
+      for (let k = 0; k < norm.length; k++) {
+        indexToPos.push(seg.from + i);
+      }
+    }
+  }
+
+  return { raw: rawParts.join(''), normalized: normParts.join(''), indexToPos };
+}
+
 /**
  * Find matches across text segments (e.g. ProseMirror text nodes with their
- * document positions). Segments are concatenated for searching; matches are
- * mapped back to per-segment document ranges. A match spanning segments is
- * reported once with from/to in document coordinates (start of first segment
- * run to end of last), assuming segments are contiguous in text order.
+ * document positions). `matchDiacritics: true` enforces exact accent matching;
+ * `matchDiacritics: false` matches accent-insensitively (e.g. "cafe" -> "Café").
  */
 export function findMatches(segments: TextSegmentInput[], opts: FindOptions): FindResult {
   const query = opts.query;
   if (!query) return { matches: [] };
 
+  const stripAccents = !opts.matchDiacritics;
+  const lowerCase = !opts.matchCase;
+
   let pattern: string;
   try {
-    pattern = opts.useRegex ? query : escapeRegExp(query);
+    if (opts.useRegex) {
+      pattern = stripAccents ? stripDiacritics(query) : query;
+    } else {
+      const normQuery = stripAccents ? stripDiacritics(query) : query;
+      pattern = escapeRegExp(normQuery);
+    }
   } catch {
     return { matches: [], error: 'Invalid search pattern.' };
   }
-  if (opts.matchDiacritics && opts.useRegex) {
-    pattern = stripDiacritics(pattern);
-  }
+
   if (opts.wholeWord) {
     pattern = `(?<![\\p{L}\\p{N}_])(?:${pattern})(?![\\p{L}\\p{N}_])`;
   }
@@ -68,21 +94,12 @@ export function findMatches(segments: TextSegmentInput[], opts: FindOptions): Fi
     return { matches: [], error: e instanceof Error ? e.message : 'Invalid search pattern.' };
   }
 
-  const haystackParts: string[] = [];
-  const indexToPos: number[] = [];
-  for (const seg of segments) {
-    for (let i = 0; i < seg.text.length; i++) {
-      indexToPos.push(seg.from + i);
-    }
-    haystackParts.push(seg.text);
-  }
-  const haystackRaw = haystackParts.join('');
-  if (!haystackRaw) return { matches: [] };
-  const haystack = normalizeText(haystackRaw, opts);
+  const { raw, normalized, indexToPos } = buildNormalizedHaystack(segments, stripAccents, lowerCase);
+  if (!normalized) return { matches: [] };
 
   const matches: FindMatch[] = [];
   let guard = 0;
-  for (const m of haystack.matchAll(regex)) {
+  for (const m of normalized.matchAll(regex)) {
     guard++;
     if (guard > 10000) break;
     const start = m.index;
@@ -93,7 +110,20 @@ export function findMatches(segments: TextSegmentInput[], opts: FindOptions): Fi
     }
     const from = indexToPos[start];
     const to = indexToPos[end - 1] + 1;
-    matches.push({ from, to, text: haystackRaw.slice(start, end) });
+    // Slice raw text by mapping doc-space offset relative to first segment when possible.
+    matches.push({ from, to, text: extractRawSlice(segments, from, to, raw) });
   }
   return { matches };
+}
+
+function extractRawSlice(segments: TextSegmentInput[], from: number, to: number, fallback: string): string {
+  let out = '';
+  for (const seg of segments) {
+    const segEnd = seg.from + seg.text.length;
+    if (segEnd <= from || seg.from >= to) continue;
+    const start = Math.max(0, from - seg.from);
+    const end = Math.min(seg.text.length, to - seg.from);
+    out += seg.text.slice(start, end);
+  }
+  return out || fallback.slice(0, Math.max(0, to - from));
 }

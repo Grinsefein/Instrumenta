@@ -109,6 +109,7 @@ export function DocsRuler({ pageWidthPx, state, editable, onChange, onGuideChang
     <div className="no-print h-[26px] bg-[#F8FAFD] border-b border-[#E1E3E1] flex items-center justify-center overflow-hidden shrink-0 select-none">
       <div
         ref={rulerRef}
+        data-testid="docs-ruler"
         onClick={handleRulerClick}
         title={t('docsTabHint')}
         style={{ width: pageWidthPx }}
