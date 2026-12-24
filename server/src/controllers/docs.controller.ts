@@ -1087,4 +1087,66 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     const count = store.markAllNotificationsRead(identity.email);
     res.json({ ok: true, count });
   });
+
+  // Read-only presentation payload for Import Slides (checks viewer permission on source deck)
+  app.get('/api/docs/:id/slides-content', (req, res) => {
+    const { id } = req.params;
+    const access = requireRole(req, res, id, 'viewer');
+    if (!access) return;
+    const meta = store.getDocMeta(id)!;
+    if (meta.kind !== 'slide') {
+      res.status(400).json({ error: 'Document is not a presentation' });
+      return;
+    }
+    const ydoc = store.getYDoc(id);
+    const slides = ydoc.getArray('slides').toArray();
+    const metaMap = ydoc.getMap<unknown>('meta');
+    const themeId = typeof metaMap.get('themeId') === 'string' ? (metaMap.get('themeId') as string) : 'editorial-light';
+    const themeBundle = metaMap.get('themeBundle') ?? null;
+    res.json({
+      docId: meta.id,
+      title: meta.title,
+      updatedAt: meta.updatedAt,
+      themeId,
+      themeBundle,
+      slides,
+    });
+  });
+
+  // Read-only spreadsheet payload for Linked Charts/Tables in Slides (checks viewer permission on source sheet)
+  app.get('/api/docs/:id/sheet-content', (req, res) => {
+    const { id } = req.params;
+    const access = requireRole(req, res, id, 'viewer');
+    if (!access) return;
+    const meta = store.getDocMeta(id)!;
+    if (meta.kind !== 'sheet') {
+      res.status(400).json({ error: 'Document is not a spreadsheet' });
+      return;
+    }
+    const ydoc = store.getYDoc(id);
+    const sheets = ydoc.getArray<{ id: string; name: string; rowCount: number; colCount: number }>('sheets').toArray();
+    const charts = ydoc.getArray<{ id: string; title: string; type: string; sheetId: string; labelRange: string; valueRange: string; color: string }>('charts').toArray();
+    const cellsRoot = ydoc.getMap<{ forEach: (cb: (val: { value?: unknown }, key: string) => void) => void }>('cells');
+    const cellsBySheet: Record<string, Record<string, string>> = {};
+    for (const sh of sheets) {
+      const tab = cellsRoot.get(sh.id);
+      const out: Record<string, string> = {};
+      if (tab && typeof tab.forEach === 'function') {
+        tab.forEach((cell, key) => {
+          if (cell && cell.value !== undefined && cell.value !== null && String(cell.value) !== '') {
+            out[key] = String(cell.value);
+          }
+        });
+      }
+      cellsBySheet[sh.name] = out;
+    }
+    res.json({
+      docId: meta.id,
+      title: meta.title,
+      updatedAt: meta.updatedAt,
+      sheets,
+      charts,
+      cellsBySheet,
+    });
+  });
 }

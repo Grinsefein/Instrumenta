@@ -3,7 +3,8 @@ import { ChevronLeft, ChevronRight, X, Pause, Play, RotateCcw, CircleDot } from 
 import { useDocSession } from '../hooks/useDocSession';
 import { SlideSurface } from './SlidesEditor';
 import { SLIDE_HEIGHT, SLIDE_WIDTH, getThemeById } from '../lib/slides/themes';
-import type { SlidePage } from '../lib/types';
+import { normalizeThemeBundle } from '../lib/slides/themeCascade';
+import type { SlidePage, SlideThemeBundle } from '../lib/types';
 
 interface PresentModeProps {
   docId: string;
@@ -15,6 +16,7 @@ export default function PresentMode({ docId, presenterView = false, onNavigate }
   const state = useDocSession(docId);
   const [slides, setSlides] = useState<SlidePage[]>([]);
   const [themeId, setThemeId] = useState('editorial-light');
+  const [themeBundle, setThemeBundle] = useState<SlideThemeBundle>(() => normalizeThemeBundle(null, 'editorial-light'));
   const [index, setIndex] = useState(0);
   const [blackScreen, setBlackScreen] = useState(false);
   const [laser, setLaser] = useState(false);
@@ -30,13 +32,21 @@ export default function PresentMode({ docId, presenterView = false, onNavigate }
     const ydoc = state.session.doc;
     const sync = () => {
       setSlides(ydoc.getArray<SlidePage>('slides').toArray());
-      const tid = ydoc.getMap<unknown>('meta').get('themeId');
+      const metaMap = ydoc.getMap<unknown>('meta');
+      const tid = metaMap.get('themeId');
+      const resolvedTid = typeof tid === 'string' ? tid : 'editorial-light';
       if (typeof tid === 'string') setThemeId(tid);
+      setThemeBundle(normalizeThemeBundle(metaMap.get('themeBundle'), resolvedTid));
     };
     const arr = ydoc.getArray<SlidePage>('slides');
+    const metaMap = ydoc.getMap<unknown>('meta');
     arr.observe(sync);
+    metaMap.observe(sync);
     sync();
-    return () => arr.unobserve(sync);
+    return () => {
+      arr.unobserve(sync);
+      metaMap.unobserve(sync);
+    };
   }, [state.session]);
 
   // BroadcastChannel synchronization between Slideshow and Presenter View windows
@@ -153,7 +163,7 @@ export default function PresentMode({ docId, presenterView = false, onNavigate }
             <div className="flex-1 flex items-center justify-center bg-black/40 rounded-xl p-4 overflow-hidden">
               <div style={{ width: 640, height: 360 }} className="rounded overflow-hidden shadow-lg shrink-0">
                 <div style={{ transform: 'scale(0.666667)', transformOrigin: 'top left' }}>
-                  <SlideSurface slide={current} themeBackground={theme.background} />
+                  <SlideSurface slide={current} themeBackground={theme.background} themeBundle={themeBundle} slideNumber={index + 1} />
                 </div>
               </div>
             </div>
@@ -173,7 +183,7 @@ export default function PresentMode({ docId, presenterView = false, onNavigate }
               {next ? (
                 <div style={{ width: 320, height: 180 }} className="rounded overflow-hidden border border-slate-800 bg-black">
                   <div style={{ transform: 'scale(0.333333)', transformOrigin: 'top left' }}>
-                    <SlideSurface slide={next} themeBackground={theme.background} />
+                    <SlideSurface slide={next} themeBackground={theme.background} themeBundle={themeBundle} slideNumber={index + 2} />
                   </div>
                 </div>
               ) : (
@@ -211,7 +221,7 @@ export default function PresentMode({ docId, presenterView = false, onNavigate }
           className="relative overflow-hidden shadow-2xl"
         >
           <div style={{ transform: `scale(${scale})`, transformOrigin: 'top left' }}>
-            <SlideSurface slide={current} themeBackground={theme.background} />
+            <SlideSurface slide={current} themeBackground={theme.background} themeBundle={themeBundle} slideNumber={index + 1} />
           </div>
         </div>
       )}

@@ -1,8 +1,12 @@
-import type { SheetChart, SheetMeta, SlidePage, SlideTheme } from '../types';
+import type { SheetChart, SheetMeta, SlidePage, SlideTheme, SlideThemeBundle } from '../types';
 import { FormulaEngine, formatCellValue, parseRange } from '../sheets/formulaEngine';
 import { serializeCsv } from '../sheets/csv';
 import { escapeHtml, sanitizeHtml } from '../security/sanitize';
 import { SLIDE_HEIGHT, SLIDE_WIDTH } from '../slides/themes';
+import { buildThemeBundle, resolveSlideElements } from '../slides/themeCascade';
+import { resolveConnector } from '../slides/connectors';
+import { computeFittedFontSize } from '../slides/textFit';
+import { renderSlideToSvgString } from '../slides/slideThumbnails';
 import { prepareHtmlForPrint } from '../docs/printHelpers';
 
 function downloadBlob(blob: Blob, filename: string): void {
@@ -761,41 +765,93 @@ export function extractChartSeries(
 }
 
 // ---------- SLIDES EXPORTS ----------
-export async function exportSlidesPptx(title: string, slides: SlidePage[], theme: SlideTheme): Promise<void> {
+export async function exportSlidesPptx(
+  title: string,
+  slides: SlidePage[],
+  theme: SlideTheme,
+  themeBundle?: SlideThemeBundle,
+): Promise<void> {
   const PptxGenJS = (await import('pptxgenjs')).default;
   const pptx = new PptxGenJS();
   pptx.layout = 'LAYOUT_16x9';
   pptx.title = title;
 
+  const bundle = themeBundle ?? buildThemeBundle(theme);
+  pptx.theme = {
+    headFontFace: bundle.master.fontMajor || bundle.theme.headingFont,
+    bodyFontFace: bundle.master.fontMinor || bundle.theme.bodyFont,
+  };
+
   const sx = 10 / SLIDE_WIDTH;
   const sy = 5.625 / SLIDE_HEIGHT;
 
-  for (const slidePage of slides) {
-    const slide = pptx.addSlide();
-    const bg = (slidePage.background ?? theme.background).replace('#', '');
-    slide.background = { color: bg };
+  const toHex6 = (raw?: string, fallback = '0F172A') => {
+    const clean = (raw || '').replace('#', '').trim();
+    if (/^[0-9a-fA-F]{6}$/.test(clean)) return clean.toUpperCase();
+    if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+      return clean.split('').map((c) => c + c).join('').toUpperCase();
+    }
+    return fallback;
+  };
 
-    const sorted = [...slidePage.elements].sort((a, b) => a.z - b.z);
+  for (let sIdx = 0; sIdx < slides.length; sIdx++) {
+    const slidePage = slides[sIdx];
+    const slide = pptx.addSlide();
+    const resolved = resolveSlideElements(slidePage, bundle, {
+      slideNumber: sIdx + 1,
+      showSlideNumber: bundle.master.showSlideNumber,
+      includeMaster: true,
+    });
+    slide.background = { color: toHex6(resolved.background, 'FFFFFF') };
+
+    const sorted = [...resolved.allElements].sort((a, b) => a.z - b.z);
     for (const el of sorted) {
       const x = el.x * sx;
       const y = el.y * sy;
       const w = el.w * sx;
       const h = el.h * sy;
+      const opacity = typeof el.style.opacity === 'number' ? el.style.opacity : 1;
+      const shadowObj = el.style.dropShadow?.enabled
+        ? {
+            type: 'outer' as const,
+            color: toHex6(el.style.dropShadow.color, '0F172A'),
+            opacity: Math.max(0.05, Math.min(1, el.style.dropShadow.opacity ?? 0.25)),
+            angle: el.style.dropShadow.angle ?? 45,
+            offset: Math.max(1, (el.style.dropShadow.distance ?? 4) * 0.75),
+            blur: Math.max(1, (el.style.dropShadow.blur ?? 8) * 0.75),
+          }
+        : undefined;
 
-      if (el.type === 'text') {
+      if (el.type === 'text' || el.type === 'wordart') {
+        const baseFs = el.style.fontSize ?? (el.type === 'wordart' ? 56 : 18);
+        const effFs =
+          el.type === 'text' && el.style.autofit === 'shrink' && el.text
+            ? computeFittedFontSize({
+                text: el.text,
+                boxWidth: el.w,
+                boxHeight: el.h,
+                baseFontSize: baseFs,
+                lineHeight: el.style.lineHeight ?? 1.4,
+                padding: el.style.padding ?? 4,
+              })
+            : baseFs;
+        const fillColor = el.type === 'wordart' ? el.style.gradientFrom ?? el.style.color : el.style.color;
         slide.addText(el.text ?? '', {
           x,
           y,
           w,
           h,
-          fontFace: el.style.fontFamily ?? theme.bodyFont,
-          fontSize: Math.max(8, Math.round((el.style.fontSize ?? 18) * 0.72)),
-          bold: el.style.fontWeight === 'bold' || el.style.fontWeight === 'semibold',
+          fontFace: el.style.fontFamily ?? bundle.theme.bodyFont,
+          fontSize: Math.max(8, Math.round(effFs * 0.72)),
+          bold: el.type === 'wordart' || el.style.fontWeight === 'bold' || el.style.fontWeight === 'semibold',
           italic: el.style.fontStyle === 'italic',
-          color: (el.style.color ?? theme.text).replace('#', ''),
-          align: el.style.textAlign ?? 'left',
-          valign: 'top',
+          color: toHex6(fillColor, '1E293B'),
+          align: el.type === 'wordart' ? 'center' : (el.style.textAlign ?? 'left'),
+          valign: el.type === 'wordart' ? 'middle' : 'top',
           rotate: el.rotation || 0,
+          shadow: shadowObj,
+          transparency: Math.round((1 - opacity) * 100),
+          fit: el.style.autofit === 'shrink' ? 'shrink' : 'none',
         });
       } else if (el.type === 'shape') {
         const shapeName =
@@ -807,17 +863,28 @@ export async function exportSlidesPptx(title: string, slides: SlidePage[], theme
                 ? pptx.ShapeType.roundRect
                 : el.shape === 'diamond'
                   ? pptx.ShapeType.diamond
-                  : pptx.ShapeType.rect;
+                  : el.shape === 'arrow'
+                    ? pptx.ShapeType.rightArrow
+                    : el.shape === 'callout'
+                      ? pptx.ShapeType.wedgeRoundRectCallout
+                      : pptx.ShapeType.rect;
         slide.addShape(shapeName, {
           x,
           y,
           w,
           h,
-          fill: el.style.fill ? { color: el.style.fill.replace('#', '') } : undefined,
-          line: el.style.stroke
-            ? { color: el.style.stroke.replace('#', ''), width: el.style.strokeWidth ?? 1 }
-            : { type: 'none' },
+          fill:
+            el.style.fill && el.style.fill !== 'transparent'
+              ? { color: toHex6(el.style.fill, 'E2E8F0'), transparency: Math.round((1 - opacity) * 100) }
+              : undefined,
+          line:
+            el.style.stroke && (el.style.strokeWidth ?? 0) > 0
+              ? { color: toHex6(el.style.stroke, '334155'), width: el.style.strokeWidth ?? 1 }
+              : { type: 'none' },
           rotate: el.rotation || 0,
+          shadow: shadowObj,
+          flipH: Boolean(el.style.flipH),
+          flipV: Boolean(el.style.flipV),
         });
       } else if (el.type === 'line') {
         slide.addShape(pptx.ShapeType.line, {
@@ -825,15 +892,123 @@ export async function exportSlidesPptx(title: string, slides: SlidePage[], theme
           y,
           w,
           h: 0.01,
-          line: { color: (el.style.stroke ?? theme.accent).replace('#', ''), width: el.style.strokeWidth ?? 2 },
+          line: {
+            color: toHex6(el.style.stroke ?? bundle.theme.accent, '1A73E8'),
+            width: el.style.strokeWidth ?? 2,
+          },
+          rotate: el.rotation || 0,
         });
+      } else if (el.type === 'connector') {
+        const conn = resolveConnector(el, resolved.allElements);
+        const pts = conn.points;
+        const lineColor = toHex6(el.style.stroke ?? '#334155', '334155');
+        const lw = el.style.strokeWidth ?? 2;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const p0 = pts[i];
+          const p1 = pts[i + 1];
+          const lx = Math.min(p0.x, p1.x) * sx;
+          const ly = Math.min(p0.y, p1.y) * sy;
+          const lwBox = Math.max(0.01, Math.abs(p1.x - p0.x) * sx);
+          const lhBox = Math.max(0.01, Math.abs(p1.y - p0.y) * sy);
+          const flipH = p1.x < p0.x;
+          const flipV = p1.y < p0.y;
+          const isLast = i === pts.length - 2;
+          const isFirst = i === 0;
+          slide.addShape(pptx.ShapeType.line, {
+            x: lx,
+            y: ly,
+            w: lwBox,
+            h: lhBox,
+            flipH,
+            flipV,
+            line: {
+              color: lineColor,
+              width: lw,
+              beginArrowType: isFirst && el.connector?.startArrow === 'arrow' ? 'triangle' : isFirst && el.connector?.startArrow === 'dot' ? 'oval' : undefined,
+              endArrowType: isLast && el.connector?.endArrow === 'arrow' ? 'triangle' : isLast && el.connector?.endArrow === 'dot' ? 'oval' : undefined,
+            },
+          });
+        }
+      } else if (el.type === 'table' && el.tableData?.length) {
+        const rows = el.tableData.map((r, ri) =>
+          r.map((cell) => ({
+            text: cell,
+            options: {
+              bold: ri === 0,
+              fill: { color: ri === 0 ? 'F1F5F9' : 'FFFFFF' },
+              color: toHex6(el.style.color, '0F172A'),
+              fontSize: Math.max(8, Math.round((el.style.fontSize ?? 13) * 0.72)),
+              border: { color: toHex6(el.style.stroke, 'CBD5E1'), pt: Math.max(0.5, el.style.strokeWidth ?? 1) },
+            },
+          })),
+        );
+        slide.addTable(rows as never, { x, y, w, h });
+      } else if (el.type === 'chart' && el.chartData && el.chartData.series.length > 0) {
+        try {
+          const chartType =
+            el.chartData.type === 'pie'
+              ? pptx.ChartType.pie
+              : el.chartData.type === 'line'
+                ? pptx.ChartType.line
+                : el.chartData.type === 'area'
+                  ? pptx.ChartType.area
+                  : el.chartData.type === 'scatter'
+                    ? pptx.ChartType.scatter
+                    : pptx.ChartType.bar;
+          slide.addChart(
+            chartType,
+            [
+              {
+                name: el.chartData.title,
+                labels: el.chartData.series.map((d) => d.label),
+                values: el.chartData.series.map((d) => d.value),
+              },
+            ],
+            {
+              x,
+              y,
+              w,
+              h,
+              showTitle: true,
+              title: el.chartData.title,
+              chartColors: [toHex6(el.chartData.color ?? bundle.theme.accent, '1A73E8')],
+            },
+          );
+        } catch {
+          // ignore chart render issues
+        }
       } else if (el.type === 'image' && el.src) {
         try {
-          slide.addImage({ path: el.src, x, y, w, h, rotate: el.rotation || 0 });
+          const opts: Record<string, unknown> = {
+            x,
+            y,
+            w,
+            h,
+            rotate: el.rotation || 0,
+            flipH: Boolean(el.style.flipH),
+            flipV: Boolean(el.style.flipV),
+            transparency: Math.round((1 - opacity) * 100),
+            shadow: shadowObj,
+          };
+          if (el.src.startsWith('data:')) opts.data = el.src;
+          else opts.path = el.src;
+          slide.addImage(opts as never);
         } catch {
           // Skip images blocked by browser CORS when exporting
         }
       }
+    }
+
+    if (bundle.master.showSlideNumber) {
+      slide.addText(String(sIdx + 1), {
+        x: 9.2,
+        y: 5.25,
+        w: 0.6,
+        h: 0.25,
+        fontSize: 9,
+        align: 'right',
+        color: '64748B',
+      });
     }
 
     if (slidePage.notes) {
@@ -844,48 +1019,75 @@ export async function exportSlidesPptx(title: string, slides: SlidePage[], theme
   await pptx.writeFile({ fileName: safeFilename(title, 'pptx') });
 }
 
-export function exportSlideSvg(title: string, slide: SlidePage, theme: SlideTheme, index: number): void {
-  const bg = slide.background ?? theme.background;
-  const parts: string[] = [
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${SLIDE_WIDTH}" height="${SLIDE_HEIGHT}" viewBox="0 0 ${SLIDE_WIDTH} ${SLIDE_HEIGHT}">`,
-    `<rect width="${SLIDE_WIDTH}" height="${SLIDE_HEIGHT}" fill="${escapeHtml(bg)}" />`,
-  ];
-
-  const sorted = [...slide.elements].sort((a, b) => a.z - b.z);
-  for (const el of sorted) {
-    const cx = el.x + el.w / 2;
-    const cy = el.y + el.h / 2;
-    const tf = el.rotation ? ` transform="rotate(${el.rotation} ${cx} ${cy})"` : '';
-    if (el.type === 'shape') {
-      const fill = el.style.fill ?? theme.surface;
-      const stroke = el.style.stroke ? ` stroke="${escapeHtml(el.style.stroke)}" stroke-width="${el.style.strokeWidth ?? 1}"` : '';
-      if (el.shape === 'ellipse') {
-        parts.push(`<ellipse cx="${cx}" cy="${cy}" rx="${el.w / 2}" ry="${el.h / 2}" fill="${escapeHtml(fill)}"${stroke}${tf} />`);
-      } else {
-        parts.push(`<rect x="${el.x}" y="${el.y}" width="${el.w}" height="${el.h}" rx="${el.shape === 'rounded' ? (el.style.radius ?? 10) : 0}" fill="${escapeHtml(fill)}"${stroke}${tf} />`);
-      }
-    } else if (el.type === 'line') {
-      parts.push(`<line x1="${el.x}" y1="${el.y}" x2="${el.x + el.w}" y2="${el.y}" stroke="${escapeHtml(el.style.stroke ?? theme.accent)}" stroke-width="${el.style.strokeWidth ?? 2}"${tf} />`);
-    } else if (el.type === 'text') {
-      const lines = (el.text ?? '').split('\n');
-      const fs = el.style.fontSize ?? 20;
-      const lh = fs * (el.style.lineHeight ?? 1.35);
-      const anchor = el.style.textAlign === 'center' ? 'middle' : el.style.textAlign === 'right' ? 'end' : 'start';
-      const tx = el.style.textAlign === 'center' ? el.x + el.w / 2 : el.style.textAlign === 'right' ? el.x + el.w - 8 : el.x + 8;
-      parts.push(`<text x="${tx}" y="${el.y + fs + 6}" font-family="${escapeHtml(el.style.fontFamily ?? theme.bodyFont)}, sans-serif" font-size="${fs}" font-weight="${el.style.fontWeight === 'bold' ? '700' : '400'}" fill="${escapeHtml(el.style.color ?? theme.text)}" text-anchor="${anchor}"${tf}>`);
-      lines.forEach((line, i) => {
-        parts.push(`<tspan x="${tx}" dy="${i === 0 ? 0 : lh}">${escapeHtml(line)}</tspan>`);
-      });
-      parts.push(`</text>`);
-    }
-  }
-  parts.push(`</svg>`);
-
-  downloadBlob(new Blob([parts.join('\n')], { type: 'image/svg+xml;charset=utf-8' }), safeFilename(`${title}-slide-${index + 1}`, 'svg'));
+export function exportSlideSvg(
+  title: string,
+  slide: SlidePage,
+  theme: SlideTheme,
+  index: number,
+  themeBundle?: SlideThemeBundle,
+): void {
+  const bundle = themeBundle ?? buildThemeBundle(theme);
+  const svg = renderSlideToSvgString(slide, theme.background, {
+    slideNumber: index + 1,
+    showSlideNumber: bundle.master.showSlideNumber,
+    themeBundle: bundle,
+  });
+  downloadBlob(
+    new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }),
+    safeFilename(`${title}-slide-${index + 1}`, 'svg'),
+  );
 }
 
-export function exportSlidesJson(title: string, slides: SlidePage[], themeId: string): void {
-  const payload = JSON.stringify({ title, themeId, slides }, null, 2);
+/**
+ * Renders a single slide via resolved SVG onto an offscreen canvas at 2x resolution
+ * and downloads a crisp PNG or JPEG image.
+ */
+export async function exportSlideRaster(
+  title: string,
+  slide: SlidePage,
+  theme: SlideTheme,
+  index: number,
+  format: 'png' | 'jpg',
+  themeBundle?: SlideThemeBundle,
+  scale = 2,
+): Promise<void> {
+  const bundle = themeBundle ?? buildThemeBundle(theme);
+  const svg = renderSlideToSvgString(slide, theme.background, {
+    slideNumber: index + 1,
+    showSlideNumber: bundle.master.showSlideNumber,
+    themeBundle: bundle,
+  });
+  const svgBlob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+  const svgUrl = URL.createObjectURL(svgBlob);
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to render slide image'));
+      el.src = svgUrl;
+    });
+    const canvas = document.createElement('canvas');
+    canvas.width = SLIDE_WIDTH * scale;
+    canvas.height = SLIDE_HEIGHT * scale;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D unavailable');
+    if (format === 'jpg') {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const mime = format === 'jpg' ? 'image/jpeg' : 'image/png';
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, mime, 0.94));
+    if (!blob) throw new Error('Failed to encode image');
+    downloadBlob(blob, safeFilename(`${title}-slide-${index + 1}`, format));
+  } finally {
+    URL.revokeObjectURL(svgUrl);
+  }
+}
+
+export function exportSlidesJson(title: string, slides: SlidePage[], themeId: string, themeBundle?: SlideThemeBundle): void {
+  const payload = JSON.stringify({ title, themeId, themeBundle, slides }, null, 2);
   downloadBlob(new Blob([payload], { type: 'application/json;charset=utf-8' }), safeFilename(title, 'json'));
 }
 
@@ -893,7 +1095,7 @@ export function exportSlidesTxt(title: string, slides: SlidePage[]): void {
   const blocks = slides.map((s, idx) => {
     const lines = [`=== Slide ${idx + 1}${s.skipped ? ' (skipped)' : ''} ===`];
     for (const el of s.elements) {
-      if (el.type === 'text' && el.text?.trim()) {
+      if ((el.type === 'text' || el.type === 'wordart') && el.text?.trim()) {
         lines.push(el.text.trim());
       } else if (el.type === 'table' && el.tableData?.length) {
         for (const row of el.tableData) {

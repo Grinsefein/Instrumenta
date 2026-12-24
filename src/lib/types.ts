@@ -406,10 +406,35 @@ export interface SheetMeta {
 }
 
 // --- Slides Model ---
-export type SlideElementType = 'text' | 'shape' | 'image' | 'line' | 'table';
+export type ThemeColorToken =
+  | 'dark1'
+  | 'light1'
+  | 'dark2'
+  | 'light2'
+  | 'accent1'
+  | 'accent2'
+  | 'accent3'
+  | 'accent4'
+  | 'accent5'
+  | 'accent6';
+
+export type ThemeColorPalette = Record<ThemeColorToken, string>;
+
+export interface ThemeFontPair {
+  major: string;
+  minor: string;
+}
+
+export type SlideElementType = 'text' | 'shape' | 'image' | 'line' | 'table' | 'connector' | 'chart' | 'wordart';
 export type ShapeVariant = 'rect' | 'rounded' | 'ellipse' | 'triangle' | 'arrow' | 'diamond' | 'callout';
-export type SlideLayoutKind = 'title' | 'title-body' | 'two-col' | 'section' | 'blank';
+export type CropMaskShape = 'none' | 'rect' | 'rounded' | 'ellipse' | 'triangle' | 'diamond' | 'hexagon' | 'star' | 'arrow' | 'callout';
+export type SlideLayoutKind = 'title' | 'title-body' | 'two-col' | 'section' | 'title-only' | 'blank';
+export type LayoutPlaceholderKind = 'title' | 'subtitle' | 'body' | 'body-left' | 'body-right' | 'section-title' | 'media' | 'caption';
 export type SlideTransitionKind = 'none' | 'fade' | 'slide' | 'flip' | 'zoom' | 'dissolve';
+export type ConnectorRoute = 'straight' | 'elbow' | 'curved';
+export type ConnectorArrow = 'none' | 'arrow' | 'dot';
+export type PortSide = 'n' | 'e' | 's' | 'w';
+export type TextAutofitMode = 'none' | 'shrink' | 'resize';
 
 export interface SlideTransition {
   kind: SlideTransitionKind;
@@ -421,9 +446,70 @@ export interface SlideGuides {
   y: number[];
 }
 
+export interface DropShadowEffect {
+  enabled: boolean;
+  color: string;
+  opacity: number; // 0..1
+  angle: number; // degrees 0..360
+  distance: number; // px 0..40
+  blur: number; // px 0..40
+}
+
+export interface ReflectionEffect {
+  enabled: boolean;
+  opacity: number; // 0..1
+  distance: number; // px 0..30
+  size: number; // 0..1 fraction of height
+}
+
+export interface ImageCropConfig {
+  top: number; // 0..0.45 fraction cropped from top
+  right: number;
+  bottom: number;
+  left: number;
+  shape?: CropMaskShape;
+}
+
+export interface ConnectorEndpoint {
+  elementId?: string;
+  port?: PortSide;
+  x?: number;
+  y?: number;
+}
+
+export interface ConnectorConfig {
+  route: ConnectorRoute;
+  start: ConnectorEndpoint;
+  end: ConnectorEndpoint;
+  startArrow?: ConnectorArrow;
+  endArrow?: ConnectorArrow;
+}
+
+export interface LinkedSheetSource {
+  docId: string;
+  docTitle: string;
+  sheetId: string;
+  sheetName: string;
+  kind: 'chart' | 'table';
+  chartId?: string;
+  range?: string;
+  lastSyncedAt: number;
+  sourceUpdatedAt?: number;
+  status?: 'synced' | 'outdated' | 'denied' | 'missing';
+}
+
+export interface SlideChartData {
+  title: string;
+  type: ChartType;
+  series: { label: string; value: number }[];
+  color?: string;
+}
+
 export interface SlideElementStyle {
   fill?: string;
+  fillToken?: ThemeColorToken;
   stroke?: string;
+  strokeToken?: ThemeColorToken;
   strokeWidth?: number;
   opacity?: number;
   radius?: number;
@@ -431,14 +517,27 @@ export interface SlideElementStyle {
   calloutTailX?: number; // 0..1 normalized X of tail tip
   calloutTailY?: number; // 0.8..1.8 normalized Y of tail tip relative to height
   shadow?: boolean;
+  dropShadow?: DropShadowEffect;
+  reflection?: ReflectionEffect;
   color?: string;
+  colorToken?: ThemeColorToken;
   fontFamily?: string;
+  fontSlot?: 'major' | 'minor';
   fontSize?: number;
   fontWeight?: 'normal' | 'semibold' | 'bold';
   fontStyle?: 'normal' | 'italic';
   textAlign?: 'left' | 'center' | 'right';
   lineHeight?: number;
   padding?: number;
+  autofit?: TextAutofitMode;
+  flipH?: boolean;
+  flipV?: boolean;
+  lockAspect?: boolean;
+  textStroke?: string;
+  textStrokeWidth?: number;
+  gradientFrom?: string;
+  gradientTo?: string;
+  gradientAngle?: number;
 }
 
 export interface SlideElement {
@@ -455,11 +554,66 @@ export interface SlideElement {
   src?: string;
   tableData?: string[][];
   style: SlideElementStyle;
+  placeholderId?: string;
+  overriddenFields?: string[];
+  groupId?: string;
+  crop?: ImageCropConfig;
+  connector?: ConnectorConfig;
+  linkedSource?: LinkedSheetSource;
+  chartData?: SlideChartData;
+  isMasterLogo?: boolean;
+}
+
+export interface SlideLayoutPlaceholder {
+  id: string;
+  kind: LayoutPlaceholderKind;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  rotation?: number;
+  z: number;
+  style: SlideElementStyle;
+  defaultText?: string;
+}
+
+export interface SlideLayoutDef {
+  id: string;
+  kind: SlideLayoutKind | string;
+  name: string;
+  background?: string;
+  backgroundToken?: ThemeColorToken;
+  placeholders: SlideLayoutPlaceholder[];
+  elements?: SlideElement[];
+}
+
+export interface SlideMasterLogo {
+  src: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  opacity?: number;
+}
+
+export interface SlideMaster {
+  id: string;
+  name: string;
+  background?: string;
+  backgroundToken?: ThemeColorToken;
+  fontMajor?: string;
+  fontMinor?: string;
+  logo?: SlideMasterLogo | null;
+  footerText?: string;
+  showSlideNumber?: boolean;
+  elements?: SlideElement[];
 }
 
 export interface SlidePage {
   id: string;
+  layoutId?: string;
   background?: string;
+  backgroundToken?: ThemeColorToken;
   notes: string;
   elements: SlideElement[];
   skipped?: boolean;
@@ -478,6 +632,15 @@ export interface SlideTheme {
   muted: string;
   headingFont: string;
   bodyFont: string;
+  colors?: ThemeColorPalette;
+  fonts?: ThemeFontPair;
+}
+
+export interface SlideThemeBundle {
+  themeId: string;
+  theme: SlideTheme;
+  master: SlideMaster;
+  layouts: SlideLayoutDef[];
 }
 
 export type SyncBadgeState = 'saving' | 'saved' | 'offline' | 'reconnecting';

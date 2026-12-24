@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { SlidePage } from '../types';
+import type { SlidePage, SlideThemeBundle } from '../types';
 import { computeSlideSignature, renderSlideToSvgDataUrl } from './slideThumbnails';
 
 const THUMB_DEBOUNCE_MS = 250;
@@ -34,6 +34,7 @@ export function useSlideThumbnails(
   slides: SlidePage[],
   themeBackground: string,
   showSlideNumbers = false,
+  themeBundle?: SlideThemeBundle,
 ): Record<string, string> {
   const cacheRef = useRef<Map<string, { sig: string; url: string }>>(new Map());
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -65,7 +66,7 @@ export function useSlideThumbnails(
 
     slides.forEach((slide, idx) => {
       const slideNumber = idx + 1;
-      const sig = computeSlideSignature(slide, themeBackground, slideNumber, showSlideNumbers);
+      const sig = computeSlideSignature(slide, themeBackground, slideNumber, showSlideNumbers, themeBundle);
       const cached = cacheRef.current.get(slide.id);
 
       if (cached && cached.sig === sig) {
@@ -91,6 +92,7 @@ export function useSlideThumbnails(
           const url = renderSlideToSvgDataUrl(slide, themeBackground, {
             slideNumber,
             showSlideNumber: showSlideNumbers,
+            themeBundle,
           });
           cacheRef.current.set(slide.id, { sig, url });
           setUrls((prev) => (prev[slide.id] === url ? prev : { ...prev, [slide.id]: url }));
@@ -121,7 +123,7 @@ export function useSlideThumbnails(
       if (hasImmediate) Object.assign(next, immediateUpdates);
       return changed ? next : prev;
     });
-  }, [slides, themeBackground, showSlideNumbers]);
+  }, [slides, themeBackground, showSlideNumbers, themeBundle]);
 
   useEffect(() => {
     const timers = timersRef.current;

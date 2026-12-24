@@ -5,6 +5,7 @@ interface ModalFrameProps {
   title: string;
   subtitle?: string;
   icon?: ReactNode;
+  footer?: ReactNode;
   onClose: () => void;
   onRestoreFocus?: () => void;
   maxWidth?: string;
@@ -19,6 +20,7 @@ export function ModalFrame({
   title,
   subtitle,
   icon,
+  footer,
   onClose,
   onRestoreFocus,
   maxWidth = 'max-w-lg',
@@ -114,6 +116,9 @@ export function ModalFrame({
           </button>
         </div>
         <div className="p-5 overflow-y-auto thin-scrollbar flex-1 min-h-0">{children}</div>
+        {footer ? (
+          <div className="px-5 py-3 border-t border-[#E8EAED] bg-[#FAFAFB] shrink-0">{footer}</div>
+        ) : null}
       </div>
     </div>
   );

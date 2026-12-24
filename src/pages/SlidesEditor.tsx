@@ -15,11 +15,6 @@ import {
   Redo2,
   Palette,
   MonitorPlay,
-  AlignLeft,
-  AlignCenter,
-  AlignRight,
-  Bold,
-  Italic,
   RotateCw,
   ArrowUp,
   ArrowDown,
@@ -30,6 +25,14 @@ import {
   MessageSquarePlus,
   LayoutGrid,
   MessageSquare,
+  GitBranch,
+  Workflow,
+  Link2,
+  Printer,
+  Brush,
+  Crop,
+  RefreshCw,
+  AlertCircle,
 } from 'lucide-react';
 import { useDocSession } from '../hooks/useDocSession';
 import { EditorShell, type EditorCoreActions } from '../components/EditorShell';
@@ -49,10 +52,45 @@ import {
   SLIDE_HEIGHT,
   SLIDE_THEMES,
   SLIDE_WIDTH,
-  createLayoutElements,
   getThemeById,
   uid,
 } from '../lib/slides/themes';
+import {
+  applyElementOverridePatch,
+  applyLayoutPreservingContent,
+  buildThemeBundle,
+  createSlideFromLayout,
+  normalizeThemeBundle,
+  resolveElement,
+  resolveSlideElements,
+  switchBundlePreset,
+} from '../lib/slides/themeCascade';
+import {
+  buildArrowheadPoints,
+  detachConnectorsFromDeleted,
+  findNearestPort,
+  getElementPorts,
+  resolveConnector,
+} from '../lib/slides/connectors';
+import {
+  alignElements,
+  centerSelectionOnPage,
+  distributeElements,
+  expandGroupSelection,
+  groupElements,
+  ungroupElements,
+  type AlignMode,
+  type AlignTarget,
+} from '../lib/slides/arrange';
+import {
+  CROP_MASK_OPTIONS,
+  buildCssMaskClipPath,
+  getCroppedImageCss,
+  normalizeCrop,
+} from '../lib/slides/cropMask';
+import { computeFittedFontSize, estimateWrappedTextHeight } from '../lib/slides/textFit';
+import { exportSlideRaster, extractChartSeries } from '../lib/export/exporters';
+import { FormulaEngine, formatCellValue, parseRange } from '../lib/sheets/formulaEngine';
 import {
   buildArrowPoints,
   buildCalloutPath,
@@ -82,6 +120,12 @@ import {
 } from '../lib/slides/powerDuplicate';
 import { useSlideThumbnails } from '../lib/slides/useSlideThumbnails';
 import { RULER_SIZE_PX, SlideRulerGuides } from '../components/slides/SlideRulerGuides';
+import { ThemeBuilderModal } from '../components/slides/ThemeBuilderModal';
+import { ImportSlidesModal } from '../components/slides/ImportSlidesModal';
+import { SmartDiagramModal } from '../components/slides/SmartDiagramModal';
+import { LinkedSheetModal } from '../components/slides/LinkedSheetModal';
+import { PrintHandoutModal } from '../components/slides/PrintHandoutModal';
+import { FormatOptionsSidebar } from '../components/slides/FormatOptionsSidebar';
 import { apiFetch } from '../lib/auth';
 import { buildSlidesActions, SLIDES_SUBMENUS } from '../lib/slides/slidesActions';
 import {
@@ -91,13 +135,21 @@ import {
 } from '../components/slides/SlidesMenuDialogs';
 import { sanitizeUrl } from '../lib/security/sanitize';
 import type {
+  ChartType,
+  ConnectorRoute,
+  CropMaskShape,
   DocMeta,
   DocRole,
+  ImageCropConfig,
+  PortSide,
   ShapeVariant,
+  SheetChart,
+  SlideChartData,
   SlideElement,
   SlideGuides,
   SlideLayoutKind,
   SlidePage,
+  SlideThemeBundle,
   SlideTransitionKind,
   SyncStatus,
   UserProfile,
@@ -342,21 +394,166 @@ function applyShapeSvgGeometry(node: HTMLElement | null, el: SlideElement, w: nu
   }
 }
 
+function computeDropShadowFilter(el: SlideElement): string | undefined {
+  const ds = el.style.dropShadow;
+  if (ds?.enabled) {
+    const rad = (ds.angle * Math.PI) / 180;
+    const ox = Math.cos(rad) * ds.distance;
+    const oy = Math.sin(rad) * ds.distance;
+    const hex = ds.color || '#000000';
+    const clean = hex.replace('#', '');
+    let r = 0, g = 0, b = 0;
+    if (clean.length === 6) {
+      r = parseInt(clean.slice(0, 2), 16) || 0;
+      g = parseInt(clean.slice(2, 4), 16) || 0;
+      b = parseInt(clean.slice(4, 6), 16) || 0;
+    }
+    return `drop-shadow(${ox.toFixed(1)}px ${oy.toFixed(1)}px ${ds.blur}px rgba(${r},${g},${b},${ds.opacity}))`;
+  }
+  if (el.style.shadow) {
+    return 'drop-shadow(0px 6px 12px rgba(0,0,0,0.22))';
+  }
+  return undefined;
+}
+
+function SlideInlineChart({ data, w, h }: { data: SlideChartData; w: number; h: number }) {
+  const padL = 36;
+  const padR = 16;
+  const padT = 34;
+  const padB = 34;
+  const plotW = Math.max(40, w - padL - padR);
+  const plotH = Math.max(40, h - padT - padB);
+  const series = data.series ?? [];
+  const baseColor = data.color || '#C2591A';
+  const maxVal = Math.max(1, ...series.map((s) => Math.abs(s.value)));
+  const palette = [baseColor, '#0F9D58', '#2563EB', '#F4B400', '#7C3AED', '#0D9488'];
+
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-full bg-white rounded-lg border border-slate-200">
+      <text x={w / 2} y={20} textAnchor="middle" fontSize={14} fontWeight={700} fill="#1E293B">
+        {data.title || 'Chart'}
+      </text>
+      {data.type === 'pie' ? (
+        (() => {
+          const total = Math.max(1e-6, series.reduce((s, p) => s + Math.max(0, p.value), 0));
+          const cx = w * 0.42;
+          const cy = padT + plotH / 2;
+          const r = Math.min(plotW * 0.34, plotH * 0.46);
+          let acc = -Math.PI / 2;
+          return (
+            <>
+              {series.map((pt, i) => {
+                const frac = Math.max(0, pt.value) / total;
+                const a1 = acc;
+                const a2 = acc + frac * Math.PI * 2;
+                acc = a2;
+                const x1 = cx + Math.cos(a1) * r;
+                const y1 = cy + Math.sin(a1) * r;
+                const x2 = cx + Math.cos(a2) * r;
+                const y2 = cy + Math.sin(a2) * r;
+                const large = frac > 0.5 ? 1 : 0;
+                const d =
+                  series.length === 1
+                    ? `M ${cx} ${cy - r} A ${r} ${r} 0 1 1 ${cx - 0.01} ${cy - r} Z`
+                    : `M ${cx} ${cy} L ${x1} ${y1} A ${r} ${r} 0 ${large} 1 ${x2} ${y2} Z`;
+                return <path key={i} d={d} fill={palette[i % palette.length]} stroke="#FFFFFF" strokeWidth={1.5} />;
+              })}
+              {series.slice(0, 6).map((pt, i) => (
+                <g key={`lg-${i}`} transform={`translate(${w * 0.72}, ${padT + 14 + i * 20})`}>
+                  <rect width={10} height={10} rx={2} fill={palette[i % palette.length]} />
+                  <text x={15} y={9} fontSize={11} fill="#475569">
+                    {pt.label.slice(0, 14)}
+                  </text>
+                </g>
+              ))}
+            </>
+          );
+        })()
+      ) : (
+        <>
+          <line x1={padL} y1={padT + plotH} x2={padL + plotW} y2={padT + plotH} stroke="#CBD5E1" strokeWidth={1} />
+          <line x1={padL} y1={padT} x2={padL} y2={padT + plotH} stroke="#CBD5E1" strokeWidth={1} />
+          {(data.type === 'line' || data.type === 'area') && series.length > 0 && (() => {
+            const pts = series.map((pt, i) => {
+              const x = padL + (series.length === 1 ? plotW / 2 : (i / (series.length - 1)) * plotW);
+              const y = padT + plotH - (Math.max(0, pt.value) / maxVal) * plotH;
+              return { x, y, pt };
+            });
+            const poly = pts.map((p) => `${p.x},${p.y}`).join(' ');
+            const areaD = `M ${pts[0].x} ${padT + plotH} L ${pts.map((p) => `${p.x} ${p.y}`).join(' L ')} L ${pts[pts.length - 1].x} ${padT + plotH} Z`;
+            return (
+              <>
+                {data.type === 'area' && <path d={areaD} fill={baseColor} opacity={0.18} />}
+                <polyline points={poly} fill="none" stroke={baseColor} strokeWidth={2.5} strokeLinejoin="round" />
+                {pts.map((p, i) => (
+                  <g key={i}>
+                    <circle cx={p.x} cy={p.y} r={3.5} fill={baseColor} />
+                    <text x={p.x} y={padT + plotH + 16} textAnchor="middle" fontSize={10} fill="#64748B">
+                      {p.pt.label.slice(0, 10)}
+                    </text>
+                  </g>
+                ))}
+              </>
+            );
+          })()}
+          {data.type === 'scatter' && series.map((pt, i) => {
+            const x = padL + (series.length === 1 ? plotW / 2 : (i / (series.length - 1)) * plotW);
+            const y = padT + plotH - (Math.max(0, pt.value) / maxVal) * plotH;
+            return (
+              <g key={i}>
+                <circle cx={x} cy={y} r={5} fill={baseColor} opacity={0.85} />
+                <text x={x} y={padT + plotH + 16} textAnchor="middle" fontSize={10} fill="#64748B">
+                  {pt.label.slice(0, 10)}
+                </text>
+              </g>
+            );
+          })}
+          {data.type === 'bar' && series.map((pt, i) => {
+            const step = plotW / Math.max(1, series.length);
+            const bw = Math.max(8, step * 0.6);
+            const bh = (Math.max(0, pt.value) / maxVal) * plotH;
+            const bx = padL + i * step + (step - bw) / 2;
+            const by = padT + plotH - bh;
+            return (
+              <g key={i}>
+                <rect x={bx} y={by} width={bw} height={bh} rx={3} fill={baseColor} />
+                <text x={bx + bw / 2} y={padT + plotH + 16} textAnchor="middle" fontSize={10} fill="#64748B">
+                  {pt.label.slice(0, 10)}
+                </text>
+              </g>
+            );
+          })}
+        </>
+      )}
+    </svg>
+  );
+}
+
 export function SlideSurface({
   slide,
   themeBackground,
+  themeBundle,
   interactive = false,
   selectedId,
   selectedIds,
   editingId,
+  editingGroupId,
+  croppingElId,
+  showPorts = false,
+  activePortSnap,
   onSelect,
   onStartEdit,
+  onDoubleClickEl,
   onTextChange,
   onTableCellChange,
+  onCropChange,
+  onCropDone,
   onPointerDownEl,
   onResizeStart,
   onRotateStart,
   onShapeParamStart,
+  onConnectorHandleStart,
+  onRefreshLinked,
   onContextMenuEl,
   onCanvasPointerDown,
   elNodeRefs,
@@ -370,18 +567,28 @@ export function SlideSurface({
 }: {
   slide: SlidePage;
   themeBackground: string;
+  themeBundle?: SlideThemeBundle;
   interactive?: boolean;
   selectedId?: string | null;
   selectedIds?: string[];
   editingId?: string | null;
+  editingGroupId?: string | null;
+  croppingElId?: string | null;
+  showPorts?: boolean;
+  activePortSnap?: { elementId: string; port: PortSide } | null;
   onSelect?: (id: string, additive?: boolean) => void;
   onStartEdit?: (id: string) => void;
+  onDoubleClickEl?: (el: SlideElement) => void;
   onTextChange?: (id: string, text: string) => void;
   onTableCellChange?: (id: string, row: number, col: number, value: string) => void;
+  onCropChange?: (id: string, crop: ImageCropConfig) => void;
+  onCropDone?: () => void;
   onPointerDownEl?: (e: React.PointerEvent, el: SlideElement) => void;
   onResizeStart?: (e: React.PointerEvent, el: SlideElement, handle: ResizeHandle) => void;
   onRotateStart?: (e: React.PointerEvent, el: SlideElement) => void;
   onShapeParamStart?: (e: React.PointerEvent, el: SlideElement, kind: ShapeParamKind) => void;
+  onConnectorHandleStart?: (e: React.PointerEvent, el: SlideElement, end: 'start' | 'end') => void;
+  onRefreshLinked?: (id: string) => void;
   onContextMenuEl?: (e: React.MouseEvent, el: SlideElement) => void;
   onCanvasPointerDown?: (e: React.PointerEvent<HTMLDivElement>) => void;
   elNodeRefs?: React.MutableRefObject<Map<string, HTMLDivElement>>;
@@ -393,10 +600,395 @@ export function SlideSurface({
   slideNumber?: number;
   showSlideNumber?: boolean;
 }) {
-  const sorted = [...slide.elements].sort((a, b) => a.z - b.z);
-  const bg = slide.background ?? themeBackground;
+  const cascade = themeBundle
+    ? resolveSlideElements(slide, themeBundle, {
+        slideNumber,
+        showSlideNumber,
+        includeMaster: true,
+      })
+    : null;
+
+  const bg = cascade ? cascade.background : slide.background ?? themeBackground;
+  const chromeEls = cascade ? [...cascade.masterElements, ...cascade.layoutElements].sort((a, b) => a.z - b.z) : [];
+  const resolvedSlideEls = cascade ? cascade.slideElements : slide.elements;
+  const sorted = [...resolvedSlideEls].sort((a, b) => a.z - b.z);
+  const connectors = sorted.filter((e) => e.type === 'connector');
+  const nonConnectors = sorted.filter((e) => e.type !== 'connector');
+  const allForConnectors = cascade ? cascade.allElements : slide.elements;
+
   const selSet = new Set(selectedIds ?? (selectedId ? [selectedId] : []));
   const primaryId = selectedId ?? (selectedIds && selectedIds.length > 0 ? selectedIds[selectedIds.length - 1] : null);
+  const effectiveShowNum = showSlideNumber || Boolean(themeBundle?.master.showSlideNumber);
+
+  const renderElementVisual = (el: SlideElement, isInteractiveItem: boolean) => {
+    const isEditing = isInteractiveItem && editingId === el.id;
+    const isCropping = isInteractiveItem && croppingElId === el.id && el.type === 'image';
+    const isPrimarySel = isInteractiveItem && primaryId === el.id;
+
+    if (el.type === 'shape') {
+      return (
+        <svg data-shape-svg="1" viewBox={`0 0 ${el.w} ${el.h}`} className="w-full h-full overflow-visible">
+          {el.shape === 'ellipse' ? (
+            <ellipse
+              cx={el.w / 2}
+              cy={el.h / 2}
+              rx={Math.max(1, el.w / 2 - (el.style.strokeWidth ?? 0))}
+              ry={Math.max(1, el.h / 2 - (el.style.strokeWidth ?? 0))}
+              fill={el.style.fill ?? '#E2E8F0'}
+              stroke={el.style.stroke}
+              strokeWidth={el.style.strokeWidth ?? 0}
+            />
+          ) : el.shape === 'triangle' ? (
+            <polygon
+              points={`${el.w / 2},0 ${el.w},${el.h} 0,${el.h}`}
+              fill={el.style.fill ?? '#E2E8F0'}
+              stroke={el.style.stroke}
+              strokeWidth={el.style.strokeWidth ?? 0}
+            />
+          ) : el.shape === 'diamond' ? (
+            <polygon
+              points={`${el.w / 2},0 ${el.w},${el.h / 2} ${el.w / 2},${el.h} 0,${el.h / 2}`}
+              fill={el.style.fill ?? '#E2E8F0'}
+              stroke={el.style.stroke}
+              strokeWidth={el.style.strokeWidth ?? 0}
+            />
+          ) : el.shape === 'arrow' ? (
+            <polygon
+              points={buildArrowPoints(el.w, el.h, getArrowHeadRatio(el))}
+              fill={el.style.fill ?? '#E2E8F0'}
+              stroke={el.style.stroke}
+              strokeWidth={el.style.strokeWidth ?? 0}
+            />
+          ) : el.shape === 'callout' ? (
+            (() => {
+              const tail = getCalloutTailPoint(el);
+              return (
+                <path
+                  d={buildCalloutPath(
+                    el.w,
+                    el.h,
+                    el.style.radius ?? 12,
+                    el.w > 0 ? tail.x / el.w : 0.25,
+                    el.h > 0 ? tail.y / el.h : 1.28,
+                  )}
+                  fill={el.style.fill ?? '#E2E8F0'}
+                  stroke={el.style.stroke}
+                  strokeWidth={el.style.strokeWidth ?? 0}
+                />
+              );
+            })()
+          ) : (
+            <rect
+              x={0}
+              y={0}
+              width={el.w}
+              height={el.h}
+              rx={getShapeRadius(el)}
+              fill={el.style.fill ?? '#E2E8F0'}
+              stroke={el.style.stroke}
+              strokeWidth={el.style.strokeWidth ?? 0}
+            />
+          )}
+        </svg>
+      );
+    }
+
+    if (el.type === 'line') {
+      return (
+        <svg viewBox={`0 0 ${el.w} ${Math.max(4, el.h)}`} className="w-full h-full overflow-visible">
+          <line
+            x1={0}
+            y1={Math.max(2, el.h / 2)}
+            x2={el.w}
+            y2={Math.max(2, el.h / 2)}
+            stroke={el.style.stroke ?? '#1A73E8'}
+            strokeWidth={el.style.strokeWidth ?? 2}
+          />
+        </svg>
+      );
+    }
+
+    if (el.type === 'image' && el.src) {
+      const crop = normalizeCrop(el.crop);
+      const cropCss = getCroppedImageCss(crop);
+      const clipPath = buildCssMaskClipPath(crop.shape, el.style.radius ?? 12);
+      const safeSrc = sanitizeUrl(el.src);
+
+      if (isCropping) {
+        return (
+          <div className="relative w-full h-full">
+            <img
+              src={safeSrc}
+              alt=""
+              draggable={false}
+              referrerPolicy="no-referrer"
+              style={{
+                position: 'absolute',
+                width: cropCss.width,
+                height: cropCss.height,
+                left: cropCss.left,
+                top: cropCss.top,
+              }}
+              className="object-cover pointer-events-none opacity-35"
+            />
+            <div
+              className="absolute inset-0 overflow-hidden ring-2 ring-[#1F1F1F]"
+              style={{ clipPath, borderRadius: clipPath ? 0 : el.style.radius ?? 0 }}
+            >
+              <img
+                src={safeSrc}
+                alt=""
+                draggable={false}
+                referrerPolicy="no-referrer"
+                style={{
+                  position: 'absolute',
+                  width: cropCss.width,
+                  height: cropCss.height,
+                  left: cropCss.left,
+                  top: cropCss.top,
+                }}
+                className="object-cover pointer-events-none"
+              />
+            </div>
+            {/* Crop floating controls */}
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              className="absolute -bottom-10 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-slate-900 text-white rounded-full px-2.5 py-1 shadow-lg z-50 whitespace-nowrap"
+            >
+              <Crop className="w-3 h-3 text-amber-300" />
+              <select
+                value={crop.shape}
+                onChange={(e) =>
+                  onCropChange?.(el.id, { ...crop, shape: e.target.value as CropMaskShape })
+                }
+                className="bg-slate-800 text-white text-[10px] rounded px-1.5 py-0.5 outline-none"
+              >
+                {CROP_MASK_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => onCropChange?.(el.id, { top: 0, right: 0, bottom: 0, left: 0, shape: 'none' })}
+                className="text-[10px] px-1.5 py-0.5 hover:bg-white/15 rounded"
+              >
+                Reset
+              </button>
+              <button
+                type="button"
+                onClick={() => onCropDone?.()}
+                className="text-[10px] font-semibold px-2 py-0.5 bg-[#C2591A] rounded-full hover:bg-[#a64a14]"
+              >
+                Done
+              </button>
+            </div>
+            {/* 4 draggable black crop bars */}
+            {(['top', 'right', 'bottom', 'left'] as const).map((side) => {
+              const barCls =
+                side === 'top'
+                  ? 'top-0 left-1/2 -translate-x-1/2 -translate-y-1/2 w-8 h-1.5 cursor-ns-resize'
+                  : side === 'bottom'
+                    ? 'bottom-0 left-1/2 -translate-x-1/2 translate-y-1/2 w-8 h-1.5 cursor-ns-resize'
+                    : side === 'left'
+                      ? 'left-0 top-1/2 -translate-x-1/2 -translate-y-1/2 w-1.5 h-8 cursor-ew-resize'
+                      : 'right-0 top-1/2 translate-x-1/2 -translate-y-1/2 w-1.5 h-8 cursor-ew-resize';
+              return (
+                <div
+                  key={side}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    const sx = e.clientX;
+                    const sy = e.clientY;
+                    const base = { ...crop };
+                    const onMove = (ev: PointerEvent) => {
+                      const dVal =
+                        side === 'top'
+                          ? (ev.clientY - sy) / Math.max(40, el.h)
+                          : side === 'bottom'
+                            ? (sy - ev.clientY) / Math.max(40, el.h)
+                            : side === 'left'
+                              ? (ev.clientX - sx) / Math.max(40, el.w)
+                              : (sx - ev.clientX) / Math.max(40, el.w);
+                      const clamped = Math.max(0, Math.min(0.45, base[side] + dVal));
+                      onCropChange?.(el.id, { ...base, [side]: Number(clamped.toFixed(3)) });
+                    };
+                    const onUp = () => {
+                      window.removeEventListener('pointermove', onMove);
+                      window.removeEventListener('pointerup', onUp);
+                    };
+                    window.addEventListener('pointermove', onMove);
+                    window.addEventListener('pointerup', onUp);
+                  }}
+                  className={`absolute bg-slate-900 border border-white rounded-xs z-50 ${barCls}`}
+                />
+              );
+            })}
+          </div>
+        );
+      }
+
+      return (
+        <div
+          className="relative w-full h-full overflow-hidden pointer-events-none"
+          style={{
+            borderRadius: clipPath ? 0 : el.style.radius ?? 0,
+            clipPath,
+          }}
+        >
+          <img
+            src={safeSrc}
+            alt=""
+            draggable={false}
+            referrerPolicy="no-referrer"
+            style={{
+              position: 'absolute',
+              width: cropCss.width,
+              height: cropCss.height,
+              left: cropCss.left,
+              top: cropCss.top,
+            }}
+            className="object-cover pointer-events-none"
+          />
+        </div>
+      );
+    }
+
+    if (el.type === 'chart' && el.chartData) {
+      return <SlideInlineChart data={el.chartData} w={el.w} h={el.h} />;
+    }
+
+    if (el.type === 'wordart') {
+      const gradId = `wa-grad-${el.id}`;
+      const from = el.style.gradientFrom ?? themeBundle?.theme.colors?.accent1 ?? '#C2591A';
+      const to = el.style.gradientTo ?? themeBundle?.theme.colors?.accent2 ?? '#0F9D58';
+      const stroke = el.style.textStroke ?? '#1E293B';
+      const strokeW = el.style.textStrokeWidth ?? 1.5;
+      const fs = el.style.fontSize ?? Math.min(72, Math.max(24, el.h * 0.62));
+      return (
+        <svg viewBox={`0 0 ${el.w} ${el.h}`} className="w-full h-full overflow-visible">
+          <defs>
+            <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stopColor={from} />
+              <stop offset="100%" stopColor={to} />
+            </linearGradient>
+          </defs>
+          <text
+            x={el.w / 2}
+            y={el.h / 2}
+            textAnchor="middle"
+            dominantBaseline="central"
+            fontFamily={el.style.fontFamily ?? 'Plus Jakarta Sans'}
+            fontSize={fs}
+            fontWeight={800}
+            fill={`url(#${gradId})`}
+            stroke={stroke}
+            strokeWidth={strokeW}
+            paintOrder="stroke fill"
+          >
+            {el.text || 'WordArt'}
+          </text>
+        </svg>
+      );
+    }
+
+    if (el.type === 'table' && el.tableData) {
+      return (
+        <table className="w-full h-full border-collapse table-fixed bg-white">
+          <tbody>
+            {el.tableData.map((row, ri) => (
+              <tr key={ri} className={ri === 0 ? 'bg-[#F8FAFD] font-semibold' : ''}>
+                {row.map((cellVal, ci) => (
+                  <td
+                    key={ci}
+                    style={{
+                      border: `${el.style.strokeWidth ?? 1}px solid ${el.style.stroke ?? '#CBD5E1'}`,
+                      fontSize: el.style.fontSize ?? 14,
+                      color: el.style.color ?? '#0F172A',
+                    }}
+                    className="p-0 align-middle overflow-hidden"
+                  >
+                    {isInteractiveItem && isPrimarySel && !el.linkedSource ? (
+                      <input
+                        type="text"
+                        value={cellVal}
+                        aria-label={`Table row ${ri + 1} column ${ci + 1}`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onChange={(e) => onTableCellChange?.(el.id, ri, ci, e.target.value)}
+                        className="w-full h-full px-2 py-1 bg-transparent outline-none focus:bg-[#FEF0E6]/40"
+                      />
+                    ) : (
+                      <div className="px-2 py-1 truncate">{cellVal}</div>
+                    )}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      );
+    }
+
+    if (el.type === 'text') {
+      const baseFs = el.style.fontSize ?? 20;
+      const effectiveFs =
+        el.style.autofit === 'shrink' && !isEditing
+          ? computeFittedFontSize({
+              text: el.text ?? '',
+              boxWidth: el.w,
+              boxHeight: el.h,
+              baseFontSize: baseFs,
+              lineHeight: el.style.lineHeight ?? 1.4,
+              padding: el.style.padding ?? 4,
+            })
+          : baseFs;
+
+      if (isEditing) {
+        return (
+          <textarea
+            autoFocus
+            aria-label="Edit slide text"
+            value={el.text ?? ''}
+            onChange={(e) => onTextChange?.(el.id, e.target.value)}
+            onPointerDown={(e) => e.stopPropagation()}
+            style={{
+              fontFamily: el.style.fontFamily ?? 'DM Sans',
+              fontSize: baseFs,
+              fontWeight: el.style.fontWeight === 'bold' ? 700 : el.style.fontWeight === 'semibold' ? 600 : 400,
+              fontStyle: el.style.fontStyle ?? 'normal',
+              color: el.style.color ?? '#0F172A',
+              textAlign: el.style.textAlign ?? 'left',
+              lineHeight: el.style.lineHeight ?? 1.4,
+              padding: el.style.padding ?? 4,
+            }}
+            className="w-full h-full bg-transparent outline-none resize-none overflow-hidden"
+          />
+        );
+      }
+      return (
+        <div
+          style={{
+            fontFamily: el.style.fontFamily ?? 'DM Sans',
+            fontSize: effectiveFs,
+            fontWeight: el.style.fontWeight === 'bold' ? 700 : el.style.fontWeight === 'semibold' ? 600 : 400,
+            fontStyle: el.style.fontStyle ?? 'normal',
+            color: el.style.color ?? '#0F172A',
+            textAlign: el.style.textAlign ?? 'left',
+            lineHeight: el.style.lineHeight ?? 1.4,
+            padding: el.style.padding ?? 4,
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+          }}
+          className="w-full h-full overflow-hidden"
+        >
+          {el.text}
+        </div>
+      );
+    }
+
+    return null;
+  };
 
   return (
     <div
@@ -407,23 +999,57 @@ export function SlideSurface({
         onCanvasPointerDown?.(e);
       }}
     >
-      {sorted.map((el) => {
+      {/* Layer 1: Master & Layout non-editable chrome elements */}
+      {chromeEls.map((el) => (
+        <div
+          key={el.id}
+          style={{
+            position: 'absolute',
+            left: el.x,
+            top: el.y,
+            width: el.w,
+            height: el.h,
+            transform: el.rotation ? `rotate(${el.rotation}deg)` : undefined,
+            transformOrigin: 'center center',
+            opacity: el.style.opacity ?? 1,
+            zIndex: 0,
+            pointerEvents: 'none',
+          }}
+        >
+          {renderElementVisual(el, false)}
+        </div>
+      ))}
+
+      {/* Layer 2: Interactive Slide Elements (non-connectors) */}
+      {nonConnectors.map((el) => {
         const isSel = interactive && selSet.has(el.id);
         const isPrimarySel = interactive && primaryId === el.id;
         const isEditing = interactive && editingId === el.id;
+        const isCropping = interactive && croppingElId === el.id && el.type === 'image';
+        const inEditingGroup = Boolean(editingGroupId && el.groupId === editingGroupId);
+        const filterStr = computeDropShadowFilter(el);
+        const flipScale = [el.style.flipH ? 'scaleX(-1)' : '', el.style.flipV ? 'scaleY(-1)' : '']
+          .filter(Boolean)
+          .join(' ');
+        const transformStr = [el.rotation ? `rotate(${el.rotation}deg)` : '', flipScale]
+          .filter(Boolean)
+          .join(' ');
+
         const style: React.CSSProperties = {
           position: 'absolute',
           left: el.x,
           top: el.y,
           width: el.w,
           height: el.h,
-          transform: el.rotation ? `rotate(${el.rotation}deg)` : undefined,
+          transform: transformStr || undefined,
           transformOrigin: 'center center',
           opacity: el.style.opacity ?? 1,
-          zIndex: el.z,
-          cursor: interactive ? (isEditing ? 'text' : 'move') : 'default',
+          zIndex: Math.max(1, el.z),
+          cursor: interactive ? (isEditing ? 'text' : isCropping ? 'default' : 'move') : 'default',
+          filter: filterStr,
         };
-        const paramHandle = isPrimarySel && !isEditing ? getShapeParamHandle(el) : null;
+        const paramHandle = isPrimarySel && !isEditing && !isCropping ? getShapeParamHandle(el) : null;
+        const refl = el.style.reflection;
 
         return (
           <div
@@ -439,12 +1065,13 @@ export function SlideSurface({
               if (!interactive) return;
               e.stopPropagation();
               onSelect?.(el.id, e.shiftKey);
-              if (!isEditing) onPointerDownEl?.(e, el);
+              if (!isEditing && !isCropping) onPointerDownEl?.(e, el);
             }}
             onDoubleClick={(e) => {
               if (!interactive) return;
               e.stopPropagation();
               if (el.type === 'text') onStartEdit?.(el.id);
+              else onDoubleClickEl?.(el);
             }}
             onContextMenu={(e) => {
               if (!interactive) return;
@@ -453,176 +1080,71 @@ export function SlideSurface({
               if (!selSet.has(el.id)) onSelect?.(el.id, false);
               onContextMenuEl?.(e, el);
             }}
-            className={isSel ? (isPrimarySel ? 'ring-2 ring-[#C2591A] ring-offset-0' : 'ring-2 ring-[#C2591A]/75 ring-offset-0') : ''}
+            className={
+              isSel
+                ? isPrimarySel
+                  ? 'ring-2 ring-[#C2591A] ring-offset-0'
+                  : 'ring-2 ring-[#C2591A]/75 ring-offset-0'
+                : inEditingGroup
+                  ? 'outline outline-1 outline-dashed outline-amber-500/70'
+                  : ''
+            }
           >
-            {el.type === 'shape' && (
-              <svg data-shape-svg="1" viewBox={`0 0 ${el.w} ${el.h}`} className="w-full h-full overflow-visible">
-                {el.shape === 'ellipse' ? (
-                  <ellipse
-                    cx={el.w / 2}
-                    cy={el.h / 2}
-                    rx={Math.max(1, el.w / 2 - (el.style.strokeWidth ?? 0))}
-                    ry={Math.max(1, el.h / 2 - (el.style.strokeWidth ?? 0))}
-                    fill={el.style.fill ?? '#E2E8F0'}
-                    stroke={el.style.stroke}
-                    strokeWidth={el.style.strokeWidth ?? 0}
-                  />
-                ) : el.shape === 'triangle' ? (
-                  <polygon
-                    points={`${el.w / 2},0 ${el.w},${el.h} 0,${el.h}`}
-                    fill={el.style.fill ?? '#E2E8F0'}
-                    stroke={el.style.stroke}
-                    strokeWidth={el.style.strokeWidth ?? 0}
-                  />
-                ) : el.shape === 'diamond' ? (
-                  <polygon
-                    points={`${el.w / 2},0 ${el.w},${el.h / 2} ${el.w / 2},${el.h} 0,${el.h / 2}`}
-                    fill={el.style.fill ?? '#E2E8F0'}
-                    stroke={el.style.stroke}
-                    strokeWidth={el.style.strokeWidth ?? 0}
-                  />
-                ) : el.shape === 'arrow' ? (
-                  <polygon
-                    points={buildArrowPoints(el.w, el.h, getArrowHeadRatio(el))}
-                    fill={el.style.fill ?? '#E2E8F0'}
-                    stroke={el.style.stroke}
-                    strokeWidth={el.style.strokeWidth ?? 0}
-                  />
-                ) : el.shape === 'callout' ? (
-                  (() => {
-                    const tail = getCalloutTailPoint(el);
-                    return (
-                      <path
-                        d={buildCalloutPath(
-                          el.w,
-                          el.h,
-                          el.style.radius ?? 12,
-                          el.w > 0 ? tail.x / el.w : 0.25,
-                          el.h > 0 ? tail.y / el.h : 1.28,
-                        )}
-                        fill={el.style.fill ?? '#E2E8F0'}
-                        stroke={el.style.stroke}
-                        strokeWidth={el.style.strokeWidth ?? 0}
-                      />
-                    );
-                  })()
+            {renderElementVisual(el, interactive)}
+
+            {/* Reflection effect */}
+            {refl?.enabled && (
+              <div
+                aria-hidden="true"
+                style={{
+                  position: 'absolute',
+                  top: el.h + refl.distance,
+                  left: 0,
+                  width: el.w,
+                  height: el.h,
+                  transform: 'scaleY(-1)',
+                  transformOrigin: 'center center',
+                  opacity: refl.opacity,
+                  pointerEvents: 'none',
+                  WebkitMaskImage: `linear-gradient(to top, rgba(0,0,0,0.9) 0%, transparent ${Math.round(refl.size * 100)}%)`,
+                  maskImage: `linear-gradient(to top, rgba(0,0,0,0.9) 0%, transparent ${Math.round(refl.size * 100)}%)`,
+                  overflow: 'hidden',
+                }}
+              >
+                {renderElementVisual(el, false)}
+              </div>
+            )}
+
+            {/* Linked Sheet Object badge */}
+            {interactive && el.linkedSource && (
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRefreshLinked?.(el.id);
+                }}
+                title={`Linked to ${el.linkedSource.docTitle} — click to check & update`}
+                className={`absolute -top-3.5 right-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shadow-xs border z-40 cursor-pointer ${
+                  el.linkedSource.status === 'denied' || el.linkedSource.status === 'missing'
+                    ? 'bg-red-50 border-red-300 text-red-700'
+                    : el.linkedSource.status === 'outdated'
+                      ? 'bg-amber-50 border-amber-300 text-amber-800'
+                      : 'bg-white border-emerald-200 text-emerald-700 hover:bg-emerald-50'
+                }`}
+              >
+                {el.linkedSource.status === 'denied' || el.linkedSource.status === 'missing' ? (
+                  <><AlertCircle className="w-2.5 h-2.5" /> No access</>
+                ) : el.linkedSource.status === 'outdated' ? (
+                  <><RefreshCw className="w-2.5 h-2.5" /> Update</>
                 ) : (
-                  <rect
-                    x={0}
-                    y={0}
-                    width={el.w}
-                    height={el.h}
-                    rx={getShapeRadius(el)}
-                    fill={el.style.fill ?? '#E2E8F0'}
-                    stroke={el.style.stroke}
-                    strokeWidth={el.style.strokeWidth ?? 0}
-                  />
+                  <><RefreshCw className="w-2.5 h-2.5" /> Linked</>
                 )}
-              </svg>
-            )}
-
-            {el.type === 'line' && (
-              <svg viewBox={`0 0 ${el.w} ${Math.max(4, el.h)}`} className="w-full h-full overflow-visible">
-                <line
-                  x1={0}
-                  y1={Math.max(2, el.h / 2)}
-                  x2={el.w}
-                  y2={Math.max(2, el.h / 2)}
-                  stroke={el.style.stroke ?? '#1A73E8'}
-                  strokeWidth={el.style.strokeWidth ?? 2}
-                />
-              </svg>
-            )}
-
-            {el.type === 'image' && el.src && (
-              <img
-                src={sanitizeUrl(el.src)}
-                alt=""
-                draggable={false}
-                referrerPolicy="no-referrer"
-                style={{ borderRadius: el.style.radius ?? 0 }}
-                className="w-full h-full object-cover pointer-events-none"
-              />
-            )}
-
-            {el.type === 'table' && el.tableData && (
-              <table className="w-full h-full border-collapse table-fixed bg-white">
-                <tbody>
-                  {el.tableData.map((row, ri) => (
-                    <tr key={ri} className={ri === 0 ? 'bg-[#F8FAFD] font-semibold' : ''}>
-                      {row.map((cellVal, ci) => (
-                        <td
-                          key={ci}
-                          style={{
-                            border: `${el.style.strokeWidth ?? 1}px solid ${el.style.stroke ?? '#CBD5E1'}`,
-                            fontSize: el.style.fontSize ?? 14,
-                            color: el.style.color ?? '#0F172A',
-                          }}
-                          className="p-0 align-middle overflow-hidden"
-                        >
-                          {interactive && isPrimarySel ? (
-                            <input
-                              type="text"
-                              value={cellVal}
-                              aria-label={`Table row ${ri + 1} column ${ci + 1}`}
-                              onPointerDown={(e) => e.stopPropagation()}
-                              onChange={(e) => onTableCellChange?.(el.id, ri, ci, e.target.value)}
-                              className="w-full h-full px-2 py-1 bg-transparent outline-none focus:bg-[#FEF0E6]/40"
-                            />
-                          ) : (
-                            <div className="px-2 py-1 truncate">{cellVal}</div>
-                          )}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-
-            {el.type === 'text' && (
-              isEditing ? (
-                <textarea
-                  autoFocus
-                  aria-label="Edit slide text"
-                  value={el.text ?? ''}
-                  onChange={(e) => onTextChange?.(el.id, e.target.value)}
-                  onPointerDown={(e) => e.stopPropagation()}
-                  style={{
-                    fontFamily: el.style.fontFamily ?? 'DM Sans',
-                    fontSize: el.style.fontSize ?? 20,
-                    fontWeight: el.style.fontWeight === 'bold' ? 700 : el.style.fontWeight === 'semibold' ? 600 : 400,
-                    fontStyle: el.style.fontStyle ?? 'normal',
-                    color: el.style.color ?? '#0F172A',
-                    textAlign: el.style.textAlign ?? 'left',
-                    lineHeight: el.style.lineHeight ?? 1.4,
-                    padding: el.style.padding ?? 4,
-                  }}
-                  className="w-full h-full bg-transparent outline-none resize-none overflow-hidden"
-                />
-              ) : (
-                <div
-                  style={{
-                    fontFamily: el.style.fontFamily ?? 'DM Sans',
-                    fontSize: el.style.fontSize ?? 20,
-                    fontWeight: el.style.fontWeight === 'bold' ? 700 : el.style.fontWeight === 'semibold' ? 600 : 400,
-                    fontStyle: el.style.fontStyle ?? 'normal',
-                    color: el.style.color ?? '#0F172A',
-                    textAlign: el.style.textAlign ?? 'left',
-                    lineHeight: el.style.lineHeight ?? 1.4,
-                    padding: el.style.padding ?? 4,
-                    whiteSpace: 'pre-wrap',
-                    wordBreak: 'break-word',
-                  }}
-                  className="w-full h-full overflow-hidden"
-                >
-                  {el.text}
-                </div>
-              )
+              </button>
             )}
 
             {/* Selection resize + rotate + yellow diamond shape-parameter handles */}
-            {isPrimarySel && !isEditing && (
+            {isPrimarySel && !isEditing && !isCropping && (
               <>
                 {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as ResizeHandle[]).map((h) => {
                   const pos: Record<ResizeHandle, string> = {
@@ -681,6 +1203,123 @@ export function SlideSurface({
         );
       })}
 
+      {/* Layer 3: Dynamic Smart Magnetic Connectors SVG Overlay */}
+      {connectors.length > 0 && (
+        <svg
+          viewBox={`0 0 ${SLIDE_WIDTH} ${SLIDE_HEIGHT}`}
+          className="absolute inset-0 w-full h-full pointer-events-none"
+          style={{ zIndex: 25 }}
+        >
+          {connectors.map((el) => {
+            const res = resolveConnector(el, allForConnectors);
+            const isSel = interactive && selSet.has(el.id);
+            const stroke = el.style.stroke ?? themeBundle?.theme.colors?.dark2 ?? '#334155';
+            const strokeW = el.style.strokeWidth ?? 2;
+            const cfg = el.connector;
+            const pts = res.points;
+            const startPrev = pts.length > 1 ? pts[1] : res.end;
+            const endPrev = pts.length > 1 ? pts[pts.length - 2] : res.start;
+            return (
+              <g key={el.id} style={{ opacity: el.style.opacity ?? 1, filter: computeDropShadowFilter(el) }}>
+                {/* Wide transparent hit target */}
+                {interactive && (
+                  <path
+                    d={res.path}
+                    fill="none"
+                    stroke="transparent"
+                    strokeWidth={Math.max(12, strokeW + 10)}
+                    className="pointer-events-auto cursor-pointer"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      onSelect?.(el.id, e.shiftKey);
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!selSet.has(el.id)) onSelect?.(el.id, false);
+                      onContextMenuEl?.(e, el);
+                    }}
+                  />
+                )}
+                <path
+                  d={res.path}
+                  fill="none"
+                  stroke={isSel ? '#C2591A' : stroke}
+                  strokeWidth={isSel ? Math.max(strokeW, 2.5) : strokeW}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                {cfg?.startArrow === 'arrow' && (
+                  <polygon points={buildArrowheadPoints(startPrev, res.start, 8 + strokeW)} fill={isSel ? '#C2591A' : stroke} />
+                )}
+                {cfg?.startArrow === 'dot' && (
+                  <circle cx={res.start.x} cy={res.start.y} r={3 + strokeW * 0.6} fill={isSel ? '#C2591A' : stroke} />
+                )}
+                {(cfg?.endArrow ?? 'arrow') === 'arrow' && (
+                  <polygon points={buildArrowheadPoints(endPrev, res.end, 8 + strokeW)} fill={isSel ? '#C2591A' : stroke} />
+                )}
+                {cfg?.endArrow === 'dot' && (
+                  <circle cx={res.end.x} cy={res.end.y} r={3 + strokeW * 0.6} fill={isSel ? '#C2591A' : stroke} />
+                )}
+                {/* Draggable start/end connector handles when selected */}
+                {interactive && isSel && (
+                  <>
+                    <circle
+                      cx={res.start.x}
+                      cy={res.start.y}
+                      r={6}
+                      fill="#FFFFFF"
+                      stroke="#2563EB"
+                      strokeWidth={2}
+                      className="pointer-events-auto cursor-grab"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        onConnectorHandleStart?.(e, el, 'start');
+                      }}
+                    />
+                    <circle
+                      cx={res.end.x}
+                      cy={res.end.y}
+                      r={6}
+                      fill="#FFFFFF"
+                      stroke="#2563EB"
+                      strokeWidth={2}
+                      className="pointer-events-auto cursor-grab"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        onConnectorHandleStart?.(e, el, 'end');
+                      }}
+                    />
+                  </>
+                )}
+              </g>
+            );
+          })}
+        </svg>
+      )}
+
+      {/* Layer 4: Magnetic Connection Ports shown when dragging a connector endpoint */}
+      {interactive && showPorts && (
+        <svg viewBox={`0 0 ${SLIDE_WIDTH} ${SLIDE_HEIGHT}`} className="absolute inset-0 w-full h-full pointer-events-none" style={{ zIndex: 45 }}>
+          {nonConnectors.flatMap((el) =>
+            getElementPorts(el).map((pt) => {
+              const isSnapped = activePortSnap?.elementId === pt.elementId && activePortSnap?.port === pt.port;
+              return (
+                <circle
+                  key={`${pt.elementId}-${pt.port}`}
+                  cx={pt.x}
+                  cy={pt.y}
+                  r={isSnapped ? 7 : 4.5}
+                  fill={isSnapped ? '#C2591A' : '#3B82F6'}
+                  stroke="#FFFFFF"
+                  strokeWidth={1.5}
+                />
+              );
+            }),
+          )}
+        </svg>
+      )}
+
       {/* Optional persistent center guides & user ruler guides */}
       {showGuides && (
         <>
@@ -727,7 +1366,7 @@ export function SlideSurface({
       />
 
       {/* Optional slide number badge */}
-      {showSlideNumber && typeof slideNumber === 'number' && (
+      {effectiveShowNum && typeof slideNumber === 'number' && (
         <div className="absolute bottom-3 right-4 text-[14px] font-mono tabular-nums text-[#5F6368]/80 pointer-events-none z-20">
           {slideNumber}
         </div>
@@ -795,6 +1434,7 @@ function SlidesEditorInner({
 
   const [slides, setSlides] = useState<SlidePage[]>([]);
   const [themeId, setThemeId] = useState<string>(SLIDE_THEMES[0].id);
+  const [themeBundle, setThemeBundle] = useState<SlideThemeBundle>(() => buildThemeBundle(SLIDE_THEMES[0].id));
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
   const [selectedElIds, setSelectedElIds] = useState<string[]>([]);
   const selectedElId = selectedElIds.length > 0 ? selectedElIds[selectedElIds.length - 1] : null;
@@ -802,13 +1442,23 @@ function SlidesEditorInner({
     setSelectedElIds(id ? [id] : []);
   }, []);
   const [editingElId, setEditingElId] = useState<string | null>(null);
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [croppingElId, setCroppingElId] = useState<string | null>(null);
+  const [isDraggingConnector, setIsDraggingConnector] = useState(false);
+  const [activePortSnap, setActivePortSnap] = useState<{ elementId: string; port: PortSide } | null>(null);
   const [rightPanel, setRightPanel] = useState<'design' | 'comments' | 'history' | 'none'>('design');
   const [designTab, setDesignTab] = useState<'theme' | 'background' | 'transition' | 'format'>('theme');
   const [companionTool, setCompanionTool] = useState<CompanionTool | null>(null);
   const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
+  const [connectorMenuOpen, setConnectorMenuOpen] = useState(false);
   const [presentMenuOpen, setPresentMenuOpen] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [themeBuilderOpen, setThemeBuilderOpen] = useState(false);
+  const [importSlidesOpen, setImportSlidesOpen] = useState(false);
+  const [smartDiagramOpen, setSmartDiagramOpen] = useState(false);
+  const [linkedSheetOpen, setLinkedSheetOpen] = useState(false);
+  const [printHandoutOpen, setPrintHandoutOpen] = useState(false);
   const [dragSlideIdx, setDragSlideIdx] = useState<number | null>(null);
   const [dropSlideIdx, setDropSlideIdx] = useState<number | null>(null);
   const [transitionPreviewKey, setTransitionPreviewKey] = useState(0);
@@ -881,9 +1531,12 @@ function SlidesEditorInner({
     const arr = ydoc.getArray<SlidePage>('slides').toArray();
     const metaMap = ydoc.getMap<unknown>('meta');
     const tid = metaMap.get('themeId');
+    const rawBundle = metaMap.get('themeBundle');
     const rawGuides = metaMap.get('guides') as Partial<SlideGuides> | undefined;
     setSlides(arr);
+    const resolvedTid = typeof tid === 'string' ? tid : SLIDE_THEMES[0].id;
     if (typeof tid === 'string') setThemeId(tid);
+    setThemeBundle(normalizeThemeBundle(rawBundle, resolvedTid));
     if (rawGuides && Array.isArray(rawGuides.x) && Array.isArray(rawGuides.y)) {
       setRulerGuides({
         x: rawGuides.x.filter((n): n is number => typeof n === 'number' && Number.isFinite(n)),
@@ -926,10 +1579,14 @@ function SlidesEditorInner({
     return () => ro.disconnect();
   }, [rightPanel]);
 
-  const theme = getThemeById(themeId);
+  const theme = themeBundle.theme ?? getThemeById(themeId);
   const activeSlide = slides[activeSlideIdx] ?? slides[0];
   const selectedEl = activeSlide?.elements.find((el) => el.id === selectedElId) ?? null;
-  const thumbUrls = useSlideThumbnails(slides, theme.background, viewSettings.showSlideNumbers);
+  const resolvedSelectedEl = useMemo(
+    () => (selectedEl && activeSlide ? resolveElement(selectedEl, activeSlide, themeBundle) : null),
+    [selectedEl, activeSlide, themeBundle],
+  );
+  const thumbUrls = useSlideThumbnails(slides, theme.background, viewSettings.showSlideNumbers, themeBundle);
 
   const emitThrottledPointer = useCallback(
     (x: number, y: number, activeElId?: string) => {
@@ -1046,10 +1703,31 @@ function SlidesEditorInner({
     });
   };
 
+  const persistThemeBundle = useCallback(
+    (next: SlideThemeBundle) => {
+      if (!canEdit) return;
+      const metaMap = ydoc.getMap<unknown>('meta');
+      ydoc.transact(() => {
+        metaMap.set('themeBundle', next);
+        metaMap.set('themeId', next.themeId);
+      });
+      setThemeBundle(next);
+      setThemeId(next.themeId);
+    },
+    [canEdit, ydoc],
+  );
+
   const updateElement = (elId: string, patch: Partial<SlideElement>) => {
     updateSlideAt(activeSlideIdx, (slide) => ({
       ...slide,
-      elements: slide.elements.map((el) => (el.id === elId ? { ...el, ...patch } : el)),
+      elements: slide.elements.map((el) => (el.id === elId ? applyElementOverridePatch(el, patch) : el)),
+    }));
+  };
+
+  const replaceElement = (elId: string, nextEl: SlideElement) => {
+    updateSlideAt(activeSlideIdx, (slide) => ({
+      ...slide,
+      elements: slide.elements.map((el) => (el.id === elId ? nextEl : el)),
     }));
   };
 
@@ -1057,7 +1735,9 @@ function SlidesEditorInner({
     updateSlideAt(activeSlideIdx, (slide) => ({
       ...slide,
       elements: slide.elements.map((el) =>
-        el.id === elId ? { ...el, style: { ...el.style, ...stylePatch } } : el
+        el.id === elId
+          ? applyElementOverridePatch(el, { style: { ...el.style, ...stylePatch } })
+          : el,
       ),
     }));
   };
@@ -1066,11 +1746,7 @@ function SlidesEditorInner({
     if (!canEdit) return;
     setLayoutMenuOpen(false);
     const arr = ydoc.getArray<SlidePage>('slides');
-    const newSlide: SlidePage = {
-      id: uid('slide'),
-      notes: '',
-      elements: createLayoutElements(layout, theme),
-    };
+    const newSlide = createSlideFromLayout(layout, themeBundle);
     const insertIdx = Math.min(arr.length, activeSlideIdx + 1);
     arr.insert(insertIdx, [newSlide]);
     setActiveSlideIdx(insertIdx);
@@ -1123,10 +1799,11 @@ function SlidesEditorInner({
     const toRemove = new Set(selectedElIds);
     updateSlideAt(activeSlideIdx, (s) => ({
       ...s,
-      elements: s.elements.filter((el) => !toRemove.has(el.id)),
+      elements: detachConnectorsFromDeleted(s.elements, toRemove),
     }));
     smartDupRef.current = null;
     setSelectedElIds([]);
+    setCroppingElId(null);
   };
 
   const shiftZOrder = (dir: 'front' | 'back' | 'forward' | 'backward') => {
@@ -1140,15 +1817,45 @@ function SlidesEditorInner({
     updateElement(selectedEl.id, { z: nextZ });
   };
 
-  const handleAlignElement = (pos: 'left' | 'center-h' | 'right' | 'top' | 'center-v' | 'bottom') => {
-    if (!canEdit || !selectedEl) return;
-    const pad = 32;
-    if (pos === 'left') updateElement(selectedEl.id, { x: pad });
-    else if (pos === 'center-h') updateElement(selectedEl.id, { x: Math.round((SLIDE_WIDTH - selectedEl.w) / 2) });
-    else if (pos === 'right') updateElement(selectedEl.id, { x: Math.round(SLIDE_WIDTH - selectedEl.w - pad) });
-    else if (pos === 'top') updateElement(selectedEl.id, { y: pad });
-    else if (pos === 'center-v') updateElement(selectedEl.id, { y: Math.round((SLIDE_HEIGHT - selectedEl.h) / 2) });
-    else if (pos === 'bottom') updateElement(selectedEl.id, { y: Math.round(SLIDE_HEIGHT - selectedEl.h - pad) });
+  const handleAlignElement = (pos: AlignMode, target: AlignTarget = 'slide') => {
+    if (!canEdit || !activeSlide || selectedElIds.length === 0) return;
+    updateSlideAt(activeSlideIdx, (s) => ({
+      ...s,
+      elements: alignElements(s.elements, selectedElIds, pos, target, SLIDE_WIDTH, SLIDE_HEIGHT),
+    }));
+  };
+
+  const handleDistributeElements = (axis: 'h' | 'v') => {
+    if (!canEdit || !activeSlide || selectedElIds.length < 3) return;
+    updateSlideAt(activeSlideIdx, (s) => ({
+      ...s,
+      elements: distributeElements(s.elements, selectedElIds, axis),
+    }));
+  };
+
+  const handleCenterOnPage = (axis: 'h' | 'v') => {
+    if (!canEdit || !activeSlide || selectedElIds.length === 0) return;
+    updateSlideAt(activeSlideIdx, (s) => ({
+      ...s,
+      elements: centerSelectionOnPage(s.elements, selectedElIds, axis, SLIDE_WIDTH, SLIDE_HEIGHT),
+    }));
+  };
+
+  const handleGroupSelected = () => {
+    if (!canEdit || !activeSlide || selectedElIds.length < 2) return;
+    const result = groupElements(activeSlide.elements, selectedElIds);
+    updateSlideAt(activeSlideIdx, (s) => ({ ...s, elements: result.elements }));
+    setEditingGroupId(null);
+    showSnackbar({ message: 'Objects grouped. Double-click to edit inside.', tone: 'info' });
+  };
+
+  const handleUngroupSelected = () => {
+    if (!canEdit || !activeSlide || selectedElIds.length === 0) return;
+    updateSlideAt(activeSlideIdx, (s) => ({
+      ...s,
+      elements: ungroupElements(s.elements, selectedElIds),
+    }));
+    setEditingGroupId(null);
   };
 
   const handleRotateElement = (deltaDeg: number) => {
@@ -1160,24 +1867,142 @@ function SlidesEditorInner({
     }
   };
 
+  const handleAddConnector = (route: ConnectorRoute) => {
+    if (!canEdit) return;
+    setConnectorMenuOpen(false);
+    addElement({
+      id: uid('el'),
+      type: 'connector',
+      x: 240,
+      y: 250,
+      w: 280,
+      h: 40,
+      rotation: 0,
+      z: 20,
+      connector: {
+        route,
+        start: { x: 260, y: 270 },
+        end: { x: 520, y: 270 },
+        startArrow: 'none',
+        endArrow: 'arrow',
+      },
+      style: { strokeToken: 'dark2', strokeWidth: 2.5 },
+    });
+  };
+
+  const handleRefreshLinked = async (elId: string) => {
+    if (!activeSlide) return;
+    const target = activeSlide.elements.find((e) => e.id === elId);
+    if (!target?.linkedSource) return;
+    const src = target.linkedSource;
+    try {
+      const res = await apiFetch(`/api/docs/${encodeURIComponent(src.docId)}/sheet-content`);
+      if (res.status === 403) {
+        updateElement(elId, { linkedSource: { ...src, status: 'denied' } });
+        showSnackbar({ message: `No access to “${src.docTitle}”.`, tone: 'error' });
+        return;
+      }
+      if (!res.ok) {
+        updateElement(elId, { linkedSource: { ...src, status: 'missing' } });
+        showSnackbar({ message: `Source “${src.docTitle}” could not be found.`, tone: 'error' });
+        return;
+      }
+      const data = (await res.json()) as {
+        title: string;
+        updatedAt: number;
+        sheets: { id: string; name: string }[];
+        charts: SheetChart[];
+        cellsBySheet: Record<string, Record<string, string>>;
+      };
+      if (src.kind === 'chart' && src.chartId) {
+        const chart = data.charts.find((c) => c.id === src.chartId);
+        if (!chart) {
+          updateElement(elId, { linkedSource: { ...src, status: 'missing' } });
+          showSnackbar({ message: 'Source chart was removed.', tone: 'error' });
+          return;
+        }
+        const sheetName = data.sheets.find((s) => s.id === chart.sheetId)?.name ?? src.sheetName;
+        const series = extractChartSeries(chart, sheetName, data.cellsBySheet);
+        const nextChart: SlideChartData = {
+          title: chart.title,
+          type: (chart.type as ChartType) || 'bar',
+          series,
+          color: chart.color || target.chartData?.color,
+        };
+        updateElement(elId, {
+          chartData: nextChart,
+          linkedSource: {
+            ...src,
+            docTitle: data.title,
+            lastSyncedAt: Date.now(),
+            sourceUpdatedAt: data.updatedAt,
+            status: 'synced',
+          },
+        });
+        showSnackbar({ message: 'Linked chart updated.', tone: 'info' });
+        return;
+      }
+      if (src.kind === 'table' && src.range) {
+        const parsed = parseRange(src.range);
+        if (!parsed) return;
+        const sheetName = data.sheets.find((s) => s.id === src.sheetId)?.name ?? src.sheetName;
+        const engine = new FormulaEngine({ sheets: data.cellsBySheet, defaultSheetName: sheetName });
+        const rows: string[][] = [];
+        for (let r = parsed.r1; r <= Math.min(parsed.r1 + 11, parsed.r2); r++) {
+          const row: string[] = [];
+          for (let c = parsed.c1; c <= Math.min(parsed.c1 + 7, parsed.c2); c++) {
+            row.push(formatCellValue(engine.evaluateCell(sheetName, r, c), 'general'));
+          }
+          rows.push(row);
+        }
+        updateElement(elId, {
+          tableData: rows,
+          linkedSource: {
+            ...src,
+            docTitle: data.title,
+            lastSyncedAt: Date.now(),
+            sourceUpdatedAt: data.updatedAt,
+            status: 'synced',
+          },
+        });
+        showSnackbar({ message: 'Linked table updated.', tone: 'info' });
+      }
+    } catch {
+      updateElement(elId, { linkedSource: { ...src, status: 'missing' } });
+      showSnackbar({ message: 'Failed to refresh linked object.', tone: 'error' });
+    }
+  };
+
+  const handleExportRaster = async (format: 'png' | 'jpg') => {
+    if (!activeSlide) return;
+    try {
+      await exportSlideRaster(meta.title, activeSlide, theme, activeSlideIdx, format, themeBundle);
+    } catch {
+      showSnackbar({ message: `Could not export slide as .${format}.`, tone: 'error' });
+    }
+  };
+
   const handleAddTextBox = (variant: 'body' | 'wordart' = 'body') => {
     if (!canEdit) return;
     if (variant === 'wordart') {
       addElement({
         id: uid('el'),
-        type: 'text',
+        type: 'wordart',
         x: 200,
         y: 190,
         w: 560,
         h: 110,
         rotation: 0,
         z: 10,
-        text: 'Word Art',
+        text: 'WordArt',
         style: {
-          fontFamily: theme.headingFont,
+          fontSlot: 'major',
           fontSize: 64,
           fontWeight: 'bold',
-          color: theme.accent,
+          gradientFrom: themeBundle.theme.colors?.accent1 ?? theme.accent,
+          gradientTo: themeBundle.theme.colors?.accent2 ?? '#0F9D58',
+          textStroke: themeBundle.theme.colors?.dark1 ?? '#1E293B',
+          textStrokeWidth: 2,
           textAlign: 'center',
           padding: 8,
         },
@@ -1193,7 +2018,7 @@ function SlidesEditorInner({
         rotation: 0,
         z: 10,
         text: 'Double-click to edit text',
-        style: { fontFamily: theme.bodyFont, fontSize: 22, color: theme.primary, padding: 8 },
+        style: { fontSlot: 'minor', fontSize: 22, colorToken: 'dark1', padding: 8 },
       });
     }
   };
@@ -1441,17 +2266,20 @@ function SlidesEditorInner({
 
   const applyLayoutToSlide = (idx: number, layout: SlideLayoutKind) => {
     if (!canEdit || !slides[idx]) return;
-    updateSlideAt(idx, (s) => ({
-      ...s,
-      elements: createLayoutElements(layout, theme),
-    }));
+    updateSlideAt(idx, (s) => applyLayoutPreservingContent(s, layout, themeBundle));
+    setSelectedElId(null);
+  };
+
+  const applyLayoutById = (idx: number, layoutId: string) => {
+    if (!canEdit || !slides[idx]) return;
+    updateSlideAt(idx, (s) => applyLayoutPreservingContent(s, layoutId, themeBundle));
     setSelectedElId(null);
   };
 
   const applyTheme = (nextThemeId: string) => {
     if (!canEdit) return;
-    ydoc.getMap<unknown>('meta').set('themeId', nextThemeId);
-    setThemeId(nextThemeId);
+    const next = switchBundlePreset(themeBundle, nextThemeId, true);
+    persistThemeBundle(next);
   };
 
   const setSlideTransition = (kind: SlideTransitionKind, durationMs: number) => {
@@ -1539,18 +2367,108 @@ function SlidesEditorInner({
   const handleSelectElement = useCallback(
     (id: string, additive = false) => {
       setEditingElId((cur) => (cur && cur !== id ? null : cur));
+      setCroppingElId((cur) => (cur && cur !== id ? null : cur));
+      const slideEls = activeSlide?.elements ?? [];
+      if (editingGroupId) {
+        const clicked = slideEls.find((e) => e.id === id);
+        if (!clicked || clicked.groupId !== editingGroupId) {
+          setEditingGroupId(null);
+        }
+      }
       if (additive) {
         setSelectedElIds((prev) =>
           prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
         );
         smartDupRef.current = null;
       } else {
-        setSelectedElIds((prev) => (prev.length > 1 && prev.includes(id) ? prev : [id]));
+        const expanded = expandGroupSelection(slideEls, [id], Boolean(editingGroupId));
+        setSelectedElIds((prev) =>
+          prev.length > 1 && expanded.every((x) => prev.includes(x)) && prev.includes(id) ? prev : expanded,
+        );
         smartDupRef.current = reconcileSmartDuplicateSelection(smartDupRef.current, id);
       }
     },
-    [],
+    [activeSlide?.elements, editingGroupId],
   );
+
+  const handleDoubleClickEl = useCallback(
+    (el: SlideElement) => {
+      if (!canEdit) return;
+      if (el.type === 'image') {
+        setCroppingElId(el.id);
+        setEditingGroupId(null);
+        return;
+      }
+      if (el.groupId) {
+        setEditingGroupId(el.groupId);
+        setSelectedElIds([el.id]);
+      }
+    },
+    [canEdit],
+  );
+
+  const handleTextChange = (id: string, text: string) => {
+    if (!activeSlide) return;
+    const raw = activeSlide.elements.find((e) => e.id === id);
+    if (!raw) return;
+    const resolved = resolveElement(raw, activeSlide, themeBundle);
+    if (resolved.style.autofit === 'resize') {
+      const nextH = Math.max(
+        36,
+        Math.round(
+          estimateWrappedTextHeight(
+            text,
+            resolved.w,
+            resolved.style.fontSize ?? 20,
+            resolved.style.lineHeight ?? 1.4,
+            resolved.style.padding ?? 4,
+          ),
+        ),
+      );
+      updateElement(id, { text, h: nextH });
+    } else {
+      updateElement(id, { text });
+    }
+  };
+
+  const handleConnectorHandleStart = (e: React.PointerEvent, el: SlideElement, end: 'start' | 'end') => {
+    if (!canEdit || !activeSlide || !el.connector) return;
+    const scale = viewSettings.zoom === 'fit' ? canvasScale : viewSettings.zoom / 100;
+    const stageEl = e.currentTarget.closest('[data-testid="slides-canvas"]')?.querySelector('.relative.overflow-hidden.select-none') as HTMLElement | null;
+    const rect = stageEl?.getBoundingClientRect();
+    if (!rect) return;
+
+    setIsDraggingConnector(true);
+    const exclude = new Set([el.id]);
+
+    const onMove = (ev: PointerEvent) => {
+      const pt = {
+        x: Math.max(0, Math.min(SLIDE_WIDTH, (ev.clientX - rect.left) / scale)),
+        y: Math.max(0, Math.min(SLIDE_HEIGHT, (ev.clientY - rect.top) / scale)),
+      };
+      const snap = findNearestPort(pt, activeSlide.elements, exclude, 26);
+      setActivePortSnap(snap ? { elementId: snap.elementId, port: snap.port } : null);
+      const nextEp = snap
+        ? { elementId: snap.elementId, port: snap.port }
+        : { x: Math.round(pt.x), y: Math.round(pt.y) };
+      updateElement(el.id, {
+        connector: {
+          ...el.connector!,
+          [end]: nextEp,
+        },
+      });
+    };
+
+    const onUp = () => {
+      setIsDraggingConnector(false);
+      setActivePortSnap(null);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   const handleDragEl = (e: React.PointerEvent, el: SlideElement) => {
     if (!canEdit || !activeSlide) return;
@@ -1885,6 +2803,17 @@ function SlidesEditorInner({
         else duplicateSlide(activeSlideIdx);
         return;
       }
+      if (e.key === 'Escape') {
+        if (croppingElId) { setCroppingElId(null); return; }
+        if (editingGroupId) { setEditingGroupId(null); return; }
+        if (editingElId) { setEditingElId(null); return; }
+      }
+      if (mod && e.altKey && e.key.toLowerCase() === 'g' && canEdit && !inInput) {
+        e.preventDefault();
+        if (e.shiftKey) handleUngroupSelected();
+        else handleGroupSelected();
+        return;
+      }
       if (mod && !inInput && !editingElId && selectedEl?.type === 'text' && canEdit) {
         if (e.key.toLowerCase() === 'b') {
           e.preventDefault();
@@ -1946,8 +2875,10 @@ function SlidesEditorInner({
         activeSlide,
         activeSlideIdx,
         selectedEl,
+        selectedCount: selectedElIds.length,
         theme,
         themeId,
+        themeBundle,
         settings: viewSettings,
         t,
         onNavigate,
@@ -1956,6 +2887,12 @@ function SlidesEditorInner({
         onOpenComments: () => toggleRightPanel('comments'),
         onOpenDesignTab: openDesignTab,
         onOpenImageUpload: () => imageInputRef.current?.click(),
+        onOpenThemeBuilder: () => setThemeBuilderOpen(true),
+        onOpenImportSlides: () => setImportSlidesOpen(true),
+        onOpenSmartDiagram: () => setSmartDiagramOpen(true),
+        onOpenLinkedSheet: () => setLinkedSheetOpen(true),
+        onOpenPrintHandout: () => setPrintHandoutOpen(true),
+        onExportRaster: handleExportRaster,
         onDuplicate: () => (selectedEl ? duplicateSelectedElement() : duplicateSlide(activeSlideIdx)),
         onDeleteSelected: deleteSelectedElement,
         onAddSlide: addSlide,
@@ -1964,16 +2901,22 @@ function SlidesEditorInner({
         onToggleSkipSlide: toggleSkipSlide,
         onReorderSlide: reorderSlide,
         onApplyLayout: applyLayoutToSlide,
+        onApplyLayoutById: applyLayoutById,
         onApplyTheme: applyTheme,
         onSetTransition: setSlideTransition,
         onAddTextBox: handleAddTextBox,
         onAddShape: handleAddShape,
         onAddLine: handleAddLine,
+        onAddConnector: handleAddConnector,
         onUpdateElementStyle: (patch) => selectedEl && updateElementStyle(selectedEl.id, patch),
         onTransformElementText: handleTransformElementText,
         onClearFormatting: handleClearFormatting,
         onShiftZ: shiftZOrder,
         onAlignElement: handleAlignElement,
+        onDistributeElements: handleDistributeElements,
+        onCenterOnPage: handleCenterOnPage,
+        onGroupSelected: handleGroupSelected,
+        onUngroupSelected: handleUngroupSelected,
         onRotateElement: handleRotateElement,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1984,8 +2927,10 @@ function SlidesEditorInner({
       activeSlide,
       activeSlideIdx,
       selectedEl,
+      selectedElIds,
       theme,
       themeId,
+      themeBundle,
       viewSettings,
       canEdit,
       t,
@@ -2208,7 +3153,74 @@ function SlidesEditorInner({
         <ImageIcon className="w-4 h-4" />
       </button>
 
+      <div className="relative">
+        <button
+          type="button"
+          disabled={!canEdit}
+          onClick={() => setConnectorMenuOpen((v) => !v)}
+          aria-label="Insert connector"
+          title="Magnetic connector"
+          className="p-1.5 rounded-full text-[#444746] hover:bg-[#EAE1D4] disabled:opacity-35"
+        >
+          <GitBranch className="w-4 h-4" />
+        </button>
+        {connectorMenuOpen && (
+          <div className="absolute left-0 top-full mt-1 w-44 bg-white border border-[#E1E3E1] rounded-xl shadow-[0_8px_24px_rgba(31,31,31,0.14)] py-1.5 z-50">
+            {([['straight', 'Straight connector'], ['elbow', 'Elbow connector'], ['curved', 'Curved connector']] as [ConnectorRoute, string][]).map(([route, label]) => (
+              <button
+                key={route}
+                type="button"
+                onClick={() => handleAddConnector(route)}
+                className="w-full text-left px-3.5 py-1.5 text-xs text-[#1F1F1F] hover:bg-[#F6F2EC]"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <button
+        type="button"
+        disabled={!canEdit}
+        onClick={() => setSmartDiagramOpen(true)}
+        aria-label="Insert smart diagram"
+        title="Smart diagram (Timeline, Hierarchy, Process, Cycle)"
+        className="p-1.5 rounded-full text-[#444746] hover:bg-[#EAE1D4] disabled:opacity-35"
+      >
+        <Workflow className="w-4 h-4" />
+      </button>
+      <button
+        type="button"
+        disabled={!canEdit}
+        onClick={() => setLinkedSheetOpen(true)}
+        aria-label="Link chart or table from Sheets"
+        title="Link chart / table from Sheets"
+        className="p-1.5 rounded-full text-[#444746] hover:bg-[#EAE1D4] disabled:opacity-35"
+      >
+        <Link2 className="w-4 h-4" />
+      </button>
+
       <div className="w-px h-5 bg-[#DDD4C7] mx-1 shrink-0" />
+      <button
+        type="button"
+        onClick={() => setThemeBuilderOpen(true)}
+        aria-label="Theme builder"
+        title="Theme builder (Master & Layouts)"
+        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-full text-[#444746] hover:bg-[#EAE1D4] whitespace-nowrap"
+      >
+        <Brush className="w-3.5 h-3.5" />
+        <span className="hidden xl:inline">Builder</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => setPrintHandoutOpen(true)}
+        aria-label="Print handouts"
+        title="Print handouts preview"
+        className="p-1.5 rounded-full text-[#444746] hover:bg-[#EAE1D4]"
+      >
+        <Printer className="w-4 h-4" />
+      </button>
       <button
         type="button"
         onClick={() => openDesignTab('theme')}
@@ -2468,6 +3480,8 @@ function SlidesEditorInner({
             }
             setSelectedElIds([]);
             setEditingElId(null);
+            setEditingGroupId(null);
+            setCroppingElId(null);
             smartDupRef.current = null;
           }}
           data-testid="slides-canvas"
@@ -2550,18 +3564,28 @@ function SlidesEditorInner({
                     <SlideSurface
                       slide={activeSlide}
                       themeBackground={theme.background}
+                      themeBundle={themeBundle}
                       interactive={canEdit}
                       selectedId={selectedElId}
                       selectedIds={selectedElIds}
                       editingId={editingElId}
+                      editingGroupId={editingGroupId}
+                      croppingElId={croppingElId}
+                      showPorts={isDraggingConnector}
+                      activePortSnap={activePortSnap}
                       onSelect={handleSelectElement}
                       onStartEdit={(id) => setEditingElId(id)}
-                      onTextChange={(id, text) => updateElement(id, { text })}
+                      onDoubleClickEl={handleDoubleClickEl}
+                      onTextChange={handleTextChange}
                       onTableCellChange={handleTableCellChange}
+                      onCropChange={(id, crop) => updateElement(id, { crop })}
+                      onCropDone={() => setCroppingElId(null)}
                       onPointerDownEl={handleDragEl}
                       onResizeStart={handleResizeEl}
                       onRotateStart={handleRotateEl}
                       onShapeParamStart={handleShapeParamStart}
+                      onConnectorHandleStart={handleConnectorHandleStart}
+                      onRefreshLinked={(id) => void handleRefreshLinked(id)}
                       onCanvasPointerDown={handleCanvasMarqueeStart}
                       onContextMenuEl={(e) => setElCtxMenu({ open: true, x: e.clientX, y: e.clientY })}
                       elNodeRefs={elNodeRefs}
@@ -2601,22 +3625,24 @@ function SlidesEditorInner({
         )}
       </div>
 
-      {/* Hidden print-only full deck view for PDF export */}
-      <div className="hidden print:block fixed inset-0 bg-white z-50">
-        {slides.map((s, idx) => (
-          <div key={s.id} className="print-slide-page">
-            {thumbUrls[s.id] ? (
-              <img
-                src={thumbUrls[s.id]}
-                alt={`Slide ${idx + 1}`}
-                style={{ width: SLIDE_WIDTH, height: SLIDE_HEIGHT }}
-              />
-            ) : (
-              <SlideSurface slide={s} themeBackground={theme.background} />
-            )}
-          </div>
-        ))}
-      </div>
+      {/* Hidden print-only full deck view for PDF export (skipped when PrintHandoutModal is open) */}
+      {!printHandoutOpen && (
+        <div className="hidden print:block fixed inset-0 bg-white z-50">
+          {slides.map((s, idx) => (
+            <div key={s.id} className="print-slide-page">
+              {thumbUrls[s.id] ? (
+                <img
+                  src={thumbUrls[s.id]}
+                  alt={`Slide ${idx + 1}`}
+                  style={{ width: SLIDE_WIDTH, height: SLIDE_HEIGHT }}
+                />
+              ) : (
+                <SlideSurface slide={s} themeBackground={theme.background} themeBundle={themeBundle} />
+              )}
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Bundled Material 3 Right Design Drawer */}
       {rightPanel === 'design' && activeSlide && (
@@ -2789,244 +3815,22 @@ function SlidesEditorInner({
             )}
 
             {designTab === 'format' && (
-              !selectedEl ? (
+              !selectedEl || !resolvedSelectedEl ? (
                 <p className="text-xs text-[#5F6368] leading-relaxed">
-                  Click any text box, shape, or image on the slide to adjust position, size, opacity, rotation, and typography.
+                  Click any text box, shape, connector, image, chart, or table on the slide to adjust size, rotation, position, text fitting, drop shadow, reflection, crop, and theme tokens.
                 </p>
               ) : (
-                <div className="space-y-3.5 text-xs">
-                  {selectedEl.type === 'shape' && (
-                    <>
-                      <div>
-                        <label className="block text-[#444746] mb-1">Shape</label>
-                        <ExpressiveSelect<ShapeVariant>
-                          fullWidth
-                          label="Shape variant"
-                          ariaLabel="Shape variant"
-                          accent="#C2591A"
-                          accentTint="#FEEFC3"
-                          disabled={!canEdit}
-                          value={selectedEl.shape ?? 'rect'}
-                          onChange={(val) => updateElement(selectedEl.id, { shape: val })}
-                          options={[
-                            { value: 'rect', label: 'Rectangle' },
-                            { value: 'rounded', label: 'Rounded rectangle' },
-                            { value: 'ellipse', label: 'Ellipse' },
-                            { value: 'triangle', label: 'Triangle' },
-                            { value: 'diamond', label: 'Diamond' },
-                            { value: 'arrow', label: 'Arrow' },
-                            { value: 'callout', label: 'Callout' },
-                          ]}
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <span className="block text-[#444746]">Fill color</span>
-                        <ExpressiveColorPicker
-                          testId="slides-shape-fill"
-                          variant="pill"
-                          label="Shape fill color"
-                          ariaLabel="Fill color"
-                          disabled={!canEdit}
-                          value={
-                            selectedEl.style.fill && selectedEl.style.fill !== 'transparent'
-                              ? selectedEl.style.fill
-                              : '#E2E8F0'
-                          }
-                          defaultHex="#E2E8F0"
-                          accent="#C2591A"
-                          contrastAgainst={selectedEl.style.stroke ?? activeSlide.background ?? theme.background}
-                          previewText="Aa"
-                          previewMode="background"
-                          isEmpty={selectedEl.style.fill === 'transparent'}
-                          onChange={(hex) => updateElementStyle(selectedEl.id, { fill: hex })}
-                          onClear={() => updateElementStyle(selectedEl.id, { fill: 'transparent' })}
-                          clearLabel="Transparent"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <span className="block text-[#444746]">Border color</span>
-                        <ExpressiveColorPicker
-                          testId="slides-shape-stroke"
-                          variant="pill"
-                          label="Shape border color"
-                          ariaLabel="Border color"
-                          disabled={!canEdit}
-                          value={selectedEl.style.stroke ?? theme.accent}
-                          defaultHex={theme.accent}
-                          accent="#C2591A"
-                          contrastAgainst={
-                            selectedEl.style.fill && selectedEl.style.fill !== 'transparent'
-                              ? selectedEl.style.fill
-                              : activeSlide.background ?? theme.background
-                          }
-                          previewText="Aa"
-                          isEmpty={!selectedEl.style.stroke || (selectedEl.style.strokeWidth ?? 0) === 0}
-                          onChange={(hex) =>
-                            updateElementStyle(selectedEl.id, {
-                              stroke: hex,
-                              strokeWidth: Math.max(2, selectedEl.style.strokeWidth ?? 2),
-                            })
-                          }
-                          onClear={() => updateElementStyle(selectedEl.id, { stroke: undefined, strokeWidth: 0 })}
-                          clearLabel="No border"
-                        />
-                      </div>
-                      {selectedEl.style.stroke && (selectedEl.style.strokeWidth ?? 0) > 0 && (
-                        <ExpressiveSlider
-                          label="Border width"
-                          min={1}
-                          max={12}
-                          step={1}
-                          disabled={!canEdit}
-                          value={selectedEl.style.strokeWidth ?? 2}
-                          formatValue={(v) => `${v}px`}
-                          accent="#C2591A"
-                          trackBg="#EFE4D7"
-                          onChange={(v) => updateElementStyle(selectedEl.id, { strokeWidth: v })}
-                        />
-                      )}
-                    </>
-                  )}
-
-                  {selectedEl.type === 'line' && (
-                    <>
-                      <div className="space-y-1">
-                        <span className="block text-[#444746]">Line color</span>
-                        <ExpressiveColorPicker
-                          testId="slides-line-color"
-                          variant="pill"
-                          label="Line color"
-                          ariaLabel="Line color"
-                          disabled={!canEdit}
-                          value={selectedEl.style.stroke ?? '#1A73E8'}
-                          defaultHex="#1A73E8"
-                          accent="#C2591A"
-                          contrastAgainst={activeSlide.background ?? theme.background}
-                          previewText="—"
-                          onChange={(hex) => updateElementStyle(selectedEl.id, { stroke: hex })}
-                        />
-                      </div>
-                      <ExpressiveSlider
-                        label="Line weight"
-                        min={1}
-                        max={12}
-                        step={1}
-                        disabled={!canEdit}
-                        value={selectedEl.style.strokeWidth ?? 2}
-                        formatValue={(v) => `${v}px`}
-                        accent="#C2591A"
-                        trackBg="#EFE4D7"
-                        onChange={(v) => updateElementStyle(selectedEl.id, { strokeWidth: v })}
-                      />
-                    </>
-                  )}
-
-                  {selectedEl.type === 'text' && (
-                    <>
-                      <div>
-                        <label className="block text-[#444746] mb-1">Font</label>
-                        <ExpressiveSelect
-                          fullWidth
-                          label="Font"
-                          ariaLabel="Font"
-                          accent="#C2591A"
-                          accentTint="#FEEFC3"
-                          disabled={!canEdit}
-                          value={selectedEl.style.fontFamily ?? 'DM Sans'}
-                          onChange={(val) => updateElementStyle(selectedEl.id, { fontFamily: val })}
-                          options={[
-                            { value: 'Plus Jakarta Sans', label: 'Plus Jakarta Sans', stylePreview: { fontFamily: 'Plus Jakarta Sans' } },
-                            { value: 'DM Sans', label: 'DM Sans', stylePreview: { fontFamily: 'DM Sans' } },
-                            { value: 'Lora', label: 'Lora', stylePreview: { fontFamily: 'Lora' } },
-                            { value: 'JetBrains Mono', label: 'JetBrains Mono', stylePreview: { fontFamily: 'JetBrains Mono' } },
-                          ]}
-                        />
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div>
-                          <label className="block text-[#444746] mb-1">Size</label>
-                          <input
-                            type="number"
-                            min={10}
-                            max={96}
-                            disabled={!canEdit}
-                            value={selectedEl.style.fontSize ?? 20}
-                            onChange={(e) => updateElementStyle(selectedEl.id, { fontSize: Number(e.target.value) })}
-                            className="w-full px-2.5 py-2 border border-[#DCE2EA] bg-[#F0F4F9] rounded-xl font-mono tabular-nums"
-                          />
-                        </div>
-                        <div>
-                          <span className="block text-[#444746] mb-1">Color</span>
-                          <ExpressiveColorPicker
-                            testId="slides-text-color"
-                            variant="pill"
-                            label="Text color"
-                            ariaLabel="Text color"
-                            disabled={!canEdit}
-                            value={selectedEl.style.color ?? '#0F172A'}
-                            defaultHex="#0F172A"
-                            accent="#C2591A"
-                            contrastAgainst={activeSlide.background ?? theme.background}
-                            previewText="Aa"
-                            onChange={(hex) => updateElementStyle(selectedEl.id, { color: hex })}
-                          />
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <button type="button" disabled={!canEdit} onClick={() => updateElementStyle(selectedEl.id, { fontWeight: selectedEl.style.fontWeight === 'bold' ? 'normal' : 'bold' })} aria-label="Toggle bold" className={`p-1.5 rounded-md border border-[#D7DBE0] ${selectedEl.style.fontWeight === 'bold' ? 'bg-[#FEEFC3] text-[#8F3E0D]' : 'text-[#444746]'}`}><Bold className="w-3.5 h-3.5" /></button>
-                        <button type="button" disabled={!canEdit} onClick={() => updateElementStyle(selectedEl.id, { fontStyle: selectedEl.style.fontStyle === 'italic' ? 'normal' : 'italic' })} aria-label="Toggle italic" className={`p-1.5 rounded-md border border-[#D7DBE0] ${selectedEl.style.fontStyle === 'italic' ? 'bg-[#FEEFC3] text-[#8F3E0D]' : 'text-[#444746]'}`}><Italic className="w-3.5 h-3.5" /></button>
-                        <button type="button" disabled={!canEdit} onClick={() => updateElementStyle(selectedEl.id, { textAlign: 'left' })} aria-label="Align left" className="p-1.5 rounded-md border border-[#D7DBE0] text-[#444746]"><AlignLeft className="w-3.5 h-3.5" /></button>
-                        <button type="button" disabled={!canEdit} onClick={() => updateElementStyle(selectedEl.id, { textAlign: 'center' })} aria-label="Align center" className="p-1.5 rounded-md border border-[#D7DBE0] text-[#444746]"><AlignCenter className="w-3.5 h-3.5" /></button>
-                        <button type="button" disabled={!canEdit} onClick={() => updateElementStyle(selectedEl.id, { textAlign: 'right' })} aria-label="Align right" className="p-1.5 rounded-md border border-[#D7DBE0] text-[#444746]"><AlignRight className="w-3.5 h-3.5" /></button>
-                      </div>
-                    </>
-                  )}
-
-                  <ExpressiveSlider
-                    label="Opacity"
-                    min={0.1}
-                    max={1}
-                    step={0.05}
-                    disabled={!canEdit}
-                    value={selectedEl.style.opacity ?? 1}
-                    formatValue={(v) => `${Math.round(v * 100)}%`}
-                    accent="#C2591A"
-                    trackBg="#EFE4D7"
-                    onChange={(v) => updateElementStyle(selectedEl.id, { opacity: v })}
-                  />
-
-                  <ExpressiveSlider
-                    label="Rotation"
-                    min={-180}
-                    max={180}
-                    step={1}
-                    disabled={!canEdit}
-                    value={selectedEl.rotation ?? 0}
-                    formatValue={(v) => `${v}°`}
-                    accent="#C2591A"
-                    trackBg="#EFE4D7"
-                    onChange={(v) => updateElement(selectedEl.id, { rotation: v })}
-                  />
-
-                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#E8EAED]">
-                    <div>
-                      <span className="block text-[#5F6368] mb-0.5">X</span>
-                      <input type="number" disabled={!canEdit} value={selectedEl.x} onChange={(e) => updateElement(selectedEl.id, { x: Number(e.target.value) })} className="w-full px-2 py-1 border border-[#D7DBE0] rounded-lg font-mono tabular-nums" />
-                    </div>
-                    <div>
-                      <span className="block text-[#5F6368] mb-0.5">Y</span>
-                      <input type="number" disabled={!canEdit} value={selectedEl.y} onChange={(e) => updateElement(selectedEl.id, { y: Number(e.target.value) })} className="w-full px-2 py-1 border border-[#D7DBE0] rounded-lg font-mono tabular-nums" />
-                    </div>
-                    <div>
-                      <span className="block text-[#5F6368] mb-0.5">Width</span>
-                      <input type="number" disabled={!canEdit} value={selectedEl.w} onChange={(e) => updateElement(selectedEl.id, { w: Math.max(16, Number(e.target.value)) })} className="w-full px-2 py-1 border border-[#D7DBE0] rounded-lg font-mono tabular-nums" />
-                    </div>
-                    <div>
-                      <span className="block text-[#5F6368] mb-0.5">Height</span>
-                      <input type="number" disabled={!canEdit} value={selectedEl.h} onChange={(e) => updateElement(selectedEl.id, { h: Math.max(12, Number(e.target.value)) })} className="w-full px-2 py-1 border border-[#D7DBE0] rounded-lg font-mono tabular-nums" />
-                    </div>
-                  </div>
-                </div>
+                <FormatOptionsSidebar
+                  element={selectedEl}
+                  resolvedElement={resolvedSelectedEl}
+                  themeBundle={themeBundle}
+                  croppingElId={croppingElId}
+                  onUpdateElement={(patch) => updateElement(selectedEl.id, patch)}
+                  onUpdateStyle={(patch) => updateElementStyle(selectedEl.id, patch)}
+                  onReplaceElement={(nextEl) => replaceElement(selectedEl.id, nextEl)}
+                  onToggleCropMode={setCroppingElId}
+                  onRefreshLinked={(id) => void handleRefreshLinked(id)}
+                />
               )
             )}
           </div>
@@ -3122,6 +3926,64 @@ function SlidesEditorInner({
         canEdit={canEdit}
         spellIssues={spellIssues}
         onApplySpellFix={handleApplySpellFix}
+      />
+
+      <ThemeBuilderModal
+        open={themeBuilderOpen}
+        bundle={themeBundle}
+        onApply={(next) => persistThemeBundle(next)}
+        onClose={() => setThemeBuilderOpen(false)}
+      />
+
+      <ImportSlidesModal
+        open={importSlidesOpen}
+        currentDocId={docId}
+        currentBundle={themeBundle}
+        onImport={(importedSlides) => {
+          if (!canEdit || importedSlides.length === 0) return;
+          const arr = ydoc.getArray<SlidePage>('slides');
+          const insertIdx = Math.min(arr.length, activeSlideIdx + 1);
+          arr.insert(insertIdx, importedSlides);
+          setActiveSlideIdx(insertIdx);
+          showSnackbar({ message: `Imported ${importedSlides.length} slide${importedSlides.length === 1 ? '' : 's'}.`, tone: 'info' });
+        }}
+        onClose={() => setImportSlidesOpen(false)}
+      />
+
+      <SmartDiagramModal
+        open={smartDiagramOpen}
+        bundle={themeBundle}
+        onInsert={(els) => {
+          if (!canEdit || els.length === 0) return;
+          updateSlideAt(activeSlideIdx, (s) => {
+            const topZ = Math.max(...s.elements.map((e) => e.z), 0) + 1;
+            const shifted = els.map((el, i) => ({ ...el, z: topZ + i }));
+            return { ...s, elements: [...s.elements, ...shifted] };
+          });
+          setSelectedElIds(els.map((e) => e.id));
+          showSnackbar({ message: 'Inserted smart diagram.', tone: 'info' });
+        }}
+        onClose={() => setSmartDiagramOpen(false)}
+      />
+
+      <LinkedSheetModal
+        open={linkedSheetOpen}
+        bundle={themeBundle}
+        nextZ={activeSlide ? Math.max(...activeSlide.elements.map((e) => e.z), 0) + 1 : 10}
+        onInsert={(el) => {
+          addElement(el);
+          showSnackbar({ message: `Inserted linked ${el.linkedSource?.kind ?? 'object'}.`, tone: 'info' });
+        }}
+        onClose={() => setLinkedSheetOpen(false)}
+      />
+
+      <PrintHandoutModal
+        open={printHandoutOpen}
+        title={meta.title}
+        slides={slides}
+        theme={theme}
+        themeBundle={themeBundle}
+        onClose={() => setPrintHandoutOpen(false)}
       />
     </EditorShell>
   );

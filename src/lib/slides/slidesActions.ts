@@ -1,17 +1,20 @@
 import type { ActionDefinition } from '../actions/actionRegistry';
 import { getEditDisabledReason, getExportDisabledReason } from '../actions/actionRegistry';
 import type {
+  ConnectorRoute,
   DocMeta,
   ShapeVariant,
   SlideElement,
   SlideLayoutKind,
   SlidePage,
   SlideTheme,
+  SlideThemeBundle,
   SlideTransitionKind,
 } from '../types';
 import type { TranslationKey } from '../i18n';
 import { exportSlidesJson, exportSlidesPptx, exportSlideSvg, exportSlidesTxt } from '../export/exporters';
 import { SLIDE_THEMES } from './themes';
+import type { AlignMode, AlignTarget } from './arrange';
 import type { SlidesDialogKind, SlidesViewSettings } from '../../components/slides/SlidesMenuDialogs';
 
 export interface BuildSlidesActionsInput {
@@ -21,8 +24,10 @@ export interface BuildSlidesActionsInput {
   activeSlide: SlidePage | undefined;
   activeSlideIdx: number;
   selectedEl: SlideElement | null;
+  selectedCount?: number;
   theme: SlideTheme;
   themeId: string;
+  themeBundle?: SlideThemeBundle;
   settings: SlidesViewSettings;
   t: (key: TranslationKey) => string;
   onNavigate: (path: string) => void;
@@ -31,6 +36,12 @@ export interface BuildSlidesActionsInput {
   onOpenComments: () => void;
   onOpenDesignTab: (tab: 'theme' | 'background' | 'transition' | 'format') => void;
   onOpenImageUpload: () => void;
+  onOpenThemeBuilder?: () => void;
+  onOpenImportSlides?: () => void;
+  onOpenSmartDiagram?: () => void;
+  onOpenLinkedSheet?: () => void;
+  onOpenPrintHandout?: () => void;
+  onExportRaster?: (format: 'png' | 'jpg') => void;
   onDuplicate: () => void;
   onDeleteSelected: () => void;
   onAddSlide: (layout: SlideLayoutKind) => void;
@@ -39,16 +50,22 @@ export interface BuildSlidesActionsInput {
   onToggleSkipSlide: (idx: number) => void;
   onReorderSlide: (from: number, to: number) => void;
   onApplyLayout: (idx: number, layout: SlideLayoutKind) => void;
+  onApplyLayoutById?: (idx: number, layoutId: string) => void;
   onApplyTheme: (themeId: string) => void;
   onSetTransition: (kind: SlideTransitionKind, durationMs: number) => void;
   onAddTextBox: (variant?: 'body' | 'wordart') => void;
   onAddShape: (variant: ShapeVariant) => void;
   onAddLine: () => void;
+  onAddConnector?: (route: ConnectorRoute) => void;
   onUpdateElementStyle: (patch: Partial<SlideElement['style']>) => void;
   onTransformElementText: (mode: 'lower' | 'upper' | 'title') => void;
   onClearFormatting: () => void;
   onShiftZ: (dir: 'front' | 'back' | 'forward' | 'backward') => void;
-  onAlignElement: (pos: 'left' | 'center-h' | 'right' | 'top' | 'center-v' | 'bottom') => void;
+  onAlignElement: (pos: AlignMode, target?: AlignTarget) => void;
+  onDistributeElements?: (axis: 'h' | 'v') => void;
+  onCenterOnPage?: (axis: 'h' | 'v') => void;
+  onGroupSelected?: () => void;
+  onUngroupSelected?: () => void;
   onRotateElement: (deltaDeg: number) => void;
 }
 
@@ -67,6 +84,7 @@ export const SLIDES_SUBMENUS: Record<string, { label: string; order: number; div
   'view.zoom': { label: 'Zoom', order: 80, dividerBefore: true },
   'insert.image': { label: 'Image', order: 10 },
   'insert.shape': { label: 'Shape', order: 30 },
+  'insert.connector': { label: 'Connector', order: 52 },
   'format.text': { label: 'Text', order: 10 },
   'format.align': { label: 'Align & indent', order: 20 },
   'format.spacing': { label: 'Line spacing', order: 30 },
@@ -76,15 +94,43 @@ export const SLIDES_SUBMENUS: Record<string, { label: string; order: number; div
   'slide.transition': { label: 'Transition', order: 70 },
   'slide.theme': { label: 'Change theme', order: 80, dividerBefore: true },
   'arrange.order': { label: 'Order', order: 10 },
-  'arrange.align': { label: 'Align on page', order: 20 },
+  'arrange.align': { label: 'Align to slide', order: 20 },
+  'arrange.alignSelection': { label: 'Align to selection', order: 22 },
+  'arrange.distribute': { label: 'Distribute', order: 24 },
+  'arrange.center': { label: 'Center on page', order: 26 },
   'arrange.rotate': { label: 'Rotate', order: 30 },
   'extensions.addons': { label: 'Add-ons', order: 10 },
 };
 
 export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefinition[] {
-  const { meta, slides, activeSlide, activeSlideIdx, selectedEl, theme, themeId, settings, t } = ctx;
-  const hasEl = Boolean(selectedEl);
-  const isTextEl = selectedEl?.type === 'text';
+  const { meta, slides, activeSlide, activeSlideIdx, selectedEl, theme, themeId, themeBundle, settings, t } = ctx;
+  const selectedCount = ctx.selectedCount ?? (selectedEl ? 1 : 0);
+  const hasEl = Boolean(selectedEl) || selectedCount > 0;
+  const isTextEl = selectedEl?.type === 'text' || selectedEl?.type === 'wordart';
+
+  const layoutEntries: ActionDefinition[] = themeBundle?.layouts?.length
+    ? themeBundle.layouts.map((layout, i): ActionDefinition => ({
+        id: `slides.slide.layout.${layout.id}`,
+        menuPath: ['slide', 'layout', layout.id],
+        label: layout.name,
+        order: 10 + i,
+        isChecked: () => activeSlide?.layoutId === layout.id,
+        isEnabled: (c) => c.canEdit,
+        disabledReason: getEditDisabledReason,
+        run: () =>
+          ctx.onApplyLayoutById
+            ? ctx.onApplyLayoutById(activeSlideIdx, layout.id)
+            : ctx.onApplyLayout(activeSlideIdx, (layout.kind as SlideLayoutKind) || 'blank'),
+      }))
+    : (([['title', 'Title slide'], ['title-body', 'Title & body'], ['two-col', 'Two columns'], ['section', 'Section header'], ['title-only', 'Title only'], ['blank', 'Blank']] as [SlideLayoutKind, string][]).map(([layout, label], i): ActionDefinition => ({
+        id: `slides.slide.layout.${layout}`,
+        menuPath: ['slide', 'layout', layout],
+        label,
+        order: 10 + i,
+        isEnabled: (c) => c.canEdit,
+        disabledReason: getEditDisabledReason,
+        run: () => ctx.onApplyLayout(activeSlideIdx, layout),
+      })));
 
   return [
     // File extras
@@ -95,6 +141,17 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
       order: 20,
       run: () => ctx.onNavigate('/slides'),
     },
+    ...(ctx.onOpenImportSlides
+      ? [{
+          id: 'slides.file.importSlides',
+          menuPath: ['file', 'importSlides'],
+          label: 'Import slides…',
+          order: 45,
+          isEnabled: (c) => c.canEdit,
+          disabledReason: getEditDisabledReason,
+          run: ctx.onOpenImportSlides,
+        } as ActionDefinition]
+      : []),
     {
       id: 'slides.file.dl.pptx',
       menuPath: ['file', 'download', 'pptx'],
@@ -102,7 +159,7 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
       order: 10,
       isEnabled: (c) => !c.blockExport,
       disabledReason: getExportDisabledReason,
-      run: () => { void exportSlidesPptx(meta.title, slides, theme); },
+      run: () => { void exportSlidesPptx(meta.title, slides, theme, themeBundle); },
     },
     {
       id: 'slides.file.dl.txt',
@@ -120,8 +177,30 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
       order: 40,
       isEnabled: (c) => !c.blockExport && Boolean(activeSlide),
       disabledReason: getExportDisabledReason,
-      run: () => { if (activeSlide) exportSlideSvg(meta.title, activeSlide, theme, activeSlideIdx); },
+      run: () => { if (activeSlide) exportSlideSvg(meta.title, activeSlide, theme, activeSlideIdx, themeBundle); },
     },
+    ...(ctx.onExportRaster
+      ? [
+          {
+            id: 'slides.file.dl.png',
+            menuPath: ['file', 'download', 'png'],
+            label: 'Current slide (.png)',
+            order: 42,
+            isEnabled: (c) => !c.blockExport && Boolean(activeSlide),
+            disabledReason: getExportDisabledReason,
+            run: () => ctx.onExportRaster?.('png'),
+          } as ActionDefinition,
+          {
+            id: 'slides.file.dl.jpg',
+            menuPath: ['file', 'download', 'jpg'],
+            label: 'Current slide (.jpg)',
+            order: 44,
+            isEnabled: (c) => !c.blockExport && Boolean(activeSlide),
+            disabledReason: getExportDisabledReason,
+            run: () => ctx.onExportRaster?.('jpg'),
+          } as ActionDefinition,
+        ]
+      : []),
     {
       id: 'slides.file.dl.json',
       menuPath: ['file', 'download', 'json'],
@@ -129,8 +208,19 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
       order: 50,
       isEnabled: (c) => !c.blockExport,
       disabledReason: getExportDisabledReason,
-      run: () => exportSlidesJson(meta.title, slides, themeId),
+      run: () => exportSlidesJson(meta.title, slides, themeId, themeBundle),
     },
+    ...(ctx.onOpenPrintHandout
+      ? [{
+          id: 'slides.file.printHandout',
+          menuPath: ['file', 'printHandout'],
+          label: 'Print handouts…',
+          order: 110,
+          isEnabled: (c) => !c.blockExport,
+          disabledReason: getExportDisabledReason,
+          run: ctx.onOpenPrintHandout,
+        } as ActionDefinition]
+      : []),
     ...LANG_OPTIONS.map((lang, i): ActionDefinition => ({
       id: `slides.file.lang.${lang.code}`,
       menuPath: ['file', 'language', lang.code],
@@ -174,6 +264,16 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
     { id: 'slides.view.present', menuPath: ['view', 'slideshow', 'start'], label: 'Start from beginning', shortcut: 'Mod+F5', order: 10, run: () => ctx.onNavigate(`/present/${ctx.docId}`) },
     { id: 'slides.view.presenter', menuPath: ['view', 'slideshow', 'presenter'], label: 'Presenter view', order: 20, run: () => ctx.onNavigate(`/present/${ctx.docId}/presenter`) },
     { id: 'slides.view.grid', menuPath: ['view', 'grid'], label: 'Grid view', shortcut: 'Mod+Alt+1', order: 20, isChecked: () => settings.gridView, run: () => ctx.onUpdateSettings({ gridView: !settings.gridView }) },
+    ...(ctx.onOpenThemeBuilder
+      ? [{
+          id: 'slides.view.themeBuilder',
+          menuPath: ['view', 'themeBuilder'],
+          label: 'Theme builder',
+          order: 35,
+          dividerBefore: true,
+          run: ctx.onOpenThemeBuilder,
+        } as ActionDefinition]
+      : []),
     { id: 'slides.view.guides.center', menuPath: ['view', 'guides', 'center'], label: 'Show center guides', order: 10, isChecked: () => settings.showGuides, run: () => ctx.onUpdateSettings({ showGuides: !settings.showGuides }) },
     { id: 'slides.view.guides.snap', menuPath: ['view', 'guides', 'snap'], label: 'Snap to center lines', order: 20, isChecked: () => settings.snapToGrid, run: () => ctx.onUpdateSettings({ snapToGrid: !settings.snapToGrid }) },
     { id: 'slides.view.notes', menuPath: ['view', 'notes'], label: 'Show speaker notes', order: 60, isChecked: () => settings.showNotes, run: () => ctx.onUpdateSettings({ showNotes: !settings.showNotes }) },
@@ -202,6 +302,39 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
     }))),
     { id: 'slides.ins.table', menuPath: ['insert', 'table'], label: 'Table…', order: 40, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onOpenDialog('tablePicker') },
     { id: 'slides.ins.line', menuPath: ['insert', 'line'], label: 'Line', order: 50, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: ctx.onAddLine },
+    ...(ctx.onAddConnector
+      ? (([['straight', 'Straight connector'], ['elbow', 'Elbow connector'], ['curved', 'Curved connector']] as [ConnectorRoute, string][]).map(([route, label], i): ActionDefinition => ({
+          id: `slides.ins.connector.${route}`,
+          menuPath: ['insert', 'connector', route],
+          label,
+          order: 10 + i,
+          isEnabled: (c) => c.canEdit,
+          disabledReason: getEditDisabledReason,
+          run: () => ctx.onAddConnector?.(route),
+        })))
+      : []),
+    ...(ctx.onOpenSmartDiagram
+      ? [{
+          id: 'slides.ins.diagram',
+          menuPath: ['insert', 'diagram'],
+          label: 'Diagram…',
+          order: 56,
+          isEnabled: (c) => c.canEdit,
+          disabledReason: getEditDisabledReason,
+          run: ctx.onOpenSmartDiagram,
+        } as ActionDefinition]
+      : []),
+    ...(ctx.onOpenLinkedSheet
+      ? [{
+          id: 'slides.ins.linkedSheet',
+          menuPath: ['insert', 'linkedSheet'],
+          label: 'Chart / Table from Sheets…',
+          order: 58,
+          isEnabled: (c) => c.canEdit,
+          disabledReason: getEditDisabledReason,
+          run: ctx.onOpenLinkedSheet,
+        } as ActionDefinition]
+      : []),
     { id: 'slides.ins.wordart', menuPath: ['insert', 'wordart'], label: 'Word art', order: 60, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onAddTextBox('wordart') },
     { id: 'slides.ins.comment', menuPath: ['insert', 'comment'], label: t('addComment'), shortcut: 'Mod+Alt+M', order: 70, dividerBefore: true, run: ctx.onOpenComments },
     { id: 'slides.ins.newSlide', menuPath: ['insert', 'newSlide'], label: t('slidesNewSlide'), shortcut: 'Mod+M', order: 80, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onAddSlide('title-body') },
@@ -256,15 +389,7 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
     { id: 'slides.slide.moveStart', menuPath: ['slide', 'move', 'start'], label: 'Move to beginning', order: 30, isEnabled: (c) => c.canEdit && activeSlideIdx > 0, disabledReason: getEditDisabledReason, run: () => ctx.onReorderSlide(activeSlideIdx, 0) },
     { id: 'slides.slide.moveEnd', menuPath: ['slide', 'move', 'end'], label: 'Move to end', order: 40, isEnabled: (c) => c.canEdit && activeSlideIdx < slides.length - 1, disabledReason: getEditDisabledReason, run: () => ctx.onReorderSlide(activeSlideIdx, slides.length - 1) },
     { id: 'slides.slide.bg', menuPath: ['slide', 'bg'], label: t('slidesTabBackground'), order: 50, dividerBefore: true, run: () => ctx.onOpenDesignTab('background') },
-    ...(([['title', 'Title slide'], ['title-body', 'Title & body'], ['two-col', 'Two columns'], ['section', 'Section header'], ['blank', 'Blank']] as [SlideLayoutKind, string][]).map(([layout, label], i): ActionDefinition => ({
-      id: `slides.slide.layout.${layout}`,
-      menuPath: ['slide', 'layout', layout],
-      label,
-      order: 10 + i,
-      isEnabled: (c) => c.canEdit,
-      disabledReason: getEditDisabledReason,
-      run: () => ctx.onApplyLayout(activeSlideIdx, layout),
-    }))),
+    ...layoutEntries,
     ...(([['none', 'None'], ['fade', 'Fade'], ['slide', 'Slide'], ['flip', 'Flip'], ['zoom', 'Zoom'], ['dissolve', 'Dissolve']] as [SlideTransitionKind, string][]).map(([kind, label], i): ActionDefinition => ({
       id: `slides.slide.trans.${kind}`,
       menuPath: ['slide', 'transition', kind],
@@ -275,6 +400,18 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
       isChecked: () => (activeSlide?.transition?.kind ?? 'none') === kind,
       run: () => ctx.onSetTransition(kind, activeSlide?.transition?.durationMs ?? 450),
     }))),
+    ...(ctx.onOpenThemeBuilder
+      ? [{
+          id: 'slides.slide.editTheme',
+          menuPath: ['slide', 'editTheme'],
+          label: 'Edit theme',
+          order: 75,
+          dividerBefore: true,
+          isEnabled: (c) => c.canEdit,
+          disabledReason: getEditDisabledReason,
+          run: ctx.onOpenThemeBuilder,
+        } as ActionDefinition]
+      : []),
     ...SLIDE_THEMES.map((th, i): ActionDefinition => ({
       id: `slides.slide.theme.${th.id}`,
       menuPath: ['slide', 'theme', th.id],
@@ -304,11 +441,90 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
       dividerBefore: pos === 'top',
       isEnabled: (c) => c.canEdit && hasEl,
       disabledReason: (c) => getEditDisabledReason(c) ?? (!hasEl ? c.t('reasonNoSelection') : undefined),
-      run: () => ctx.onAlignElement(pos),
+      run: () => ctx.onAlignElement(pos, 'slide'),
     }))),
+    ...(([['left', 'Left'], ['center-h', 'Center horizontally'], ['right', 'Right'], ['top', 'Top'], ['center-v', 'Center vertically'], ['bottom', 'Bottom']] as const).map(([pos, label], i): ActionDefinition => ({
+      id: `slides.arr.alignSel.${pos}`,
+      menuPath: ['arrange', 'alignSelection', pos],
+      label,
+      order: 10 + i,
+      dividerBefore: pos === 'top',
+      isEnabled: (c) => c.canEdit && selectedCount >= 2,
+      disabledReason: (c) => getEditDisabledReason(c) ?? (selectedCount < 2 ? 'Select 2 or more elements' : undefined),
+      run: () => ctx.onAlignElement(pos, 'selection'),
+    }))),
+    ...(ctx.onDistributeElements
+      ? [
+          {
+            id: 'slides.arr.dist.h',
+            menuPath: ['arrange', 'distribute', 'h'],
+            label: 'Horizontally',
+            order: 10,
+            isEnabled: (c) => c.canEdit && selectedCount >= 3,
+            disabledReason: (c) => getEditDisabledReason(c) ?? (selectedCount < 3 ? 'Select 3 or more elements' : undefined),
+            run: () => ctx.onDistributeElements?.('h'),
+          } as ActionDefinition,
+          {
+            id: 'slides.arr.dist.v',
+            menuPath: ['arrange', 'distribute', 'v'],
+            label: 'Vertically',
+            order: 20,
+            isEnabled: (c) => c.canEdit && selectedCount >= 3,
+            disabledReason: (c) => getEditDisabledReason(c) ?? (selectedCount < 3 ? 'Select 3 or more elements' : undefined),
+            run: () => ctx.onDistributeElements?.('v'),
+          } as ActionDefinition,
+        ]
+      : []),
+    ...(ctx.onCenterOnPage
+      ? [
+          {
+            id: 'slides.arr.center.h',
+            menuPath: ['arrange', 'center', 'h'],
+            label: 'Horizontally',
+            order: 10,
+            isEnabled: (c) => c.canEdit && hasEl,
+            disabledReason: (c) => getEditDisabledReason(c) ?? (!hasEl ? c.t('reasonNoSelection') : undefined),
+            run: () => ctx.onCenterOnPage?.('h'),
+          } as ActionDefinition,
+          {
+            id: 'slides.arr.center.v',
+            menuPath: ['arrange', 'center', 'v'],
+            label: 'Vertically',
+            order: 20,
+            isEnabled: (c) => c.canEdit && hasEl,
+            disabledReason: (c) => getEditDisabledReason(c) ?? (!hasEl ? c.t('reasonNoSelection') : undefined),
+            run: () => ctx.onCenterOnPage?.('v'),
+          } as ActionDefinition,
+        ]
+      : []),
     { id: 'slides.arr.rot.cw', menuPath: ['arrange', 'rotate', 'cw'], label: 'Rotate clockwise 90°', order: 10, isEnabled: (c) => c.canEdit && hasEl, disabledReason: (c) => getEditDisabledReason(c) ?? (!hasEl ? c.t('reasonNoSelection') : undefined), run: () => ctx.onRotateElement(90) },
     { id: 'slides.arr.rot.ccw', menuPath: ['arrange', 'rotate', 'ccw'], label: 'Rotate counter-clockwise 90°', order: 20, isEnabled: (c) => c.canEdit && hasEl, disabledReason: (c) => getEditDisabledReason(c) ?? (!hasEl ? c.t('reasonNoSelection') : undefined), run: () => ctx.onRotateElement(-90) },
     { id: 'slides.arr.rot.reset', menuPath: ['arrange', 'rotate', 'reset'], label: 'Reset rotation (0°)', order: 30, isEnabled: (c) => c.canEdit && hasEl, disabledReason: (c) => getEditDisabledReason(c) ?? (!hasEl ? c.t('reasonNoSelection') : undefined), run: () => ctx.onRotateElement(0) },
+    ...(ctx.onGroupSelected
+      ? [{
+          id: 'slides.arr.group',
+          menuPath: ['arrange', 'group'],
+          label: 'Group',
+          shortcut: 'Mod+Alt+G',
+          order: 40,
+          dividerBefore: true,
+          isEnabled: (c) => c.canEdit && selectedCount >= 2,
+          disabledReason: (c) => getEditDisabledReason(c) ?? (selectedCount < 2 ? 'Select 2 or more elements' : undefined),
+          run: ctx.onGroupSelected,
+        } as ActionDefinition]
+      : []),
+    ...(ctx.onUngroupSelected
+      ? [{
+          id: 'slides.arr.ungroup',
+          menuPath: ['arrange', 'ungroup'],
+          label: 'Ungroup',
+          shortcut: 'Mod+Alt+Shift+G',
+          order: 42,
+          isEnabled: (c) => c.canEdit && Boolean(selectedEl?.groupId),
+          disabledReason: (c) => getEditDisabledReason(c) ?? (!selectedEl?.groupId ? 'Element is not grouped' : undefined),
+          run: ctx.onUngroupSelected,
+        } as ActionDefinition]
+      : []),
 
     // Tools
     { id: 'slides.tools.spell', menuPath: ['tools', 'spell'], label: 'Spelling check…', order: 10, run: () => ctx.onOpenDialog('spellcheck') },
@@ -333,3 +549,4 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
     { id: 'slides.ext.nums', menuPath: ['extensions', 'addons', 'nums'], label: 'Slide numbers', order: 30, isChecked: () => settings.showSlideNumbers, run: () => ctx.onUpdateSettings({ showSlideNumbers: !settings.showSlideNumbers }) },
   ];
 }
+
