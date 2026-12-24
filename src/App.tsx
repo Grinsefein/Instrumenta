@@ -99,6 +99,15 @@ export default function App() {
       );
     }
 
+    const formShortMatch = /^\/f\/([^/]+)$/.exec(pathname);
+    if (formShortMatch) {
+      return (
+        <Suspense fallback={<EditorFallback />}>
+          <FormRespondentView shortSlug={safeDecodeURIComponent(formShortMatch[1])} onNavigate={navigate} />
+        </Suspense>
+      );
+    }
+
     const formViewMatch = /^\/forms\/([^/]+)\/view$/.exec(pathname);
     if (formViewMatch) {
       return (

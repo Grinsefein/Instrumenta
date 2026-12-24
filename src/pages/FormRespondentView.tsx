@@ -5,8 +5,12 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  FileUp,
+  Heart,
   Link2,
   RotateCcw,
+  Star,
+  ThumbsUp,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -20,11 +24,13 @@ import {
   buildPrefillUrl,
   formatAnswerValue,
   getReachableSectionIds,
+  isContentBlockType,
   isValidEmail,
   parsePrefillParams,
   resolveNextSectionId,
   validateFormAnswer,
 } from '../lib/forms/engine';
+import { fontFamilyCss, sanitizeMediaSrc, toSafeVideoEmbedUrl } from '../lib/forms/themeUtils';
 import { sanitizeUrl } from '../lib/security/sanitize';
 import { apiFetch } from '../lib/auth';
 import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
@@ -32,7 +38,8 @@ import { useSnackbar } from '../components/expressive/SnackbarProvider';
 import { FormBanner, formFontClass } from '../components/forms/FormBanner';
 
 interface FormRespondentViewProps {
-  docId: string;
+  docId?: string;
+  shortSlug?: string;
   onNavigate: (path: string) => void;
 }
 
@@ -67,7 +74,7 @@ function seededShuffle<T>(items: T[], seed: number): T[] {
   return arr;
 }
 
-export default function FormRespondentView({ docId, onNavigate }: FormRespondentViewProps) {
+export default function FormRespondentView({ docId, shortSlug, onNavigate }: FormRespondentViewProps) {
   const { showSnackbar } = useSnackbar();
   const isPrefillMode = useMemo(() => {
     const params = new URLSearchParams(window.location.search);
@@ -91,17 +98,25 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
   const [generatedPrefill, setGeneratedPrefill] = useState<string | null>(null);
   const [copiedPrefill, setCopiedPrefill] = useState(false);
   const [shuffleSeed] = useState(() => Math.floor(Math.random() * 100000));
+  const [otherDrafts, setOtherDrafts] = useState<Record<string, string>>({});
 
   const respondentToken = useMemo(() => getOrCreateRespondentToken(), []);
+  const resolvedDocId = form?.docId ?? docId ?? '';
 
   const loadPublicForm = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/public`, {
+      const endpoint = shortSlug
+        ? `/api/forms/slug/${encodeURIComponent(shortSlug)}/public`
+        : `/api/forms/${encodeURIComponent(docId ?? '')}/public`;
+      const res = await apiFetch(endpoint, {
         headers: respondentToken ? { 'X-Form-Respondent-Token': respondentToken } : undefined,
       });
-      if (!res.ok) throw new Error('This form could not be found or is no longer available.');
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? 'This form could not be found or is no longer available.');
+      }
       const data = (await res.json()) as { form: PublicFormDefinition };
       setForm(data.form);
       setCurrentSectionId(data.form.sections[0]?.id ?? null);
@@ -110,7 +125,7 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
     } finally {
       setLoading(false);
     }
-  }, [docId, respondentToken]);
+  }, [docId, shortSlug, respondentToken]);
 
   useEffect(() => {
     void loadPublicForm();
@@ -207,8 +222,8 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
     try {
       const isEdit = Boolean(editingResponseId);
       const url = isEdit
-        ? `/api/forms/${encodeURIComponent(docId)}/responses/${encodeURIComponent(editingResponseId!)}`
-        : `/api/forms/${encodeURIComponent(docId)}/responses`;
+        ? `/api/forms/${encodeURIComponent(resolvedDocId)}/responses/${encodeURIComponent(editingResponseId!)}`
+        : `/api/forms/${encodeURIComponent(resolvedDocId)}/responses`;
       const res = await apiFetch(url, {
         method: isEdit ? 'PATCH' : 'POST',
         headers: {
@@ -239,7 +254,7 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
   };
 
   const handleGeneratePrefill = async () => {
-    const url = buildPrefillUrl(window.location.origin, docId, answers);
+    const url = buildPrefillUrl(window.location.origin, resolvedDocId, answers, form?.shortSlug ?? shortSlug);
     setGeneratedPrefill(url);
     try {
       await navigator.clipboard.writeText(url);
@@ -289,6 +304,12 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
   const primary = form.theme.primaryColor;
   const bgTint = form.theme.backgroundColor;
   const fontCls = formFontClass(form.theme.fontFamily);
+  const headerFont = fontFamilyCss(form.theme.headerStyle?.fontFamily ?? form.theme.fontFamily);
+  const headerSize = form.theme.headerStyle?.fontSize ?? 28;
+  const questionFont = fontFamilyCss(form.theme.questionStyle?.fontFamily ?? form.theme.fontFamily);
+  const questionSize = form.theme.questionStyle?.fontSize ?? 15;
+  const textFont = fontFamilyCss(form.theme.textStyle?.fontFamily ?? form.theme.fontFamily);
+  const textSize = form.theme.textStyle?.fontSize ?? 14;
   const reachablePos = currentSectionId ? reachablePath.indexOf(currentSectionId) : -1;
   const totalSteps = Math.max(1, reachablePath.length || form.sections.length);
   const currentStep = reachablePos >= 0 ? reachablePos + 1 : sectionIndex + 1;
@@ -297,16 +318,18 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
     : 100;
 
   // Closed or Already Submitted state
-  if (!isPrefillMode && !result && (!form.settings.acceptingResponses || form.alreadySubmitted)) {
+  if (!isPrefillMode && !result && (!form.settings.acceptingResponses || Boolean(form.closedReason) || form.alreadySubmitted)) {
     return (
-      <div className={`min-h-screen py-8 px-3 ${fontCls}`} style={{ backgroundColor: bgTint }}>
+      <div className={`min-h-screen py-8 px-3 ${fontCls}`} style={{ backgroundColor: bgTint, fontFamily: textFont }}>
         <div className="max-w-[640px] mx-auto bg-white rounded-[8px] border border-[#DADCE0] overflow-hidden">
           <div className="h-2.5 w-full" style={{ backgroundColor: primary }} />
           <div className="p-6 sm:p-8 space-y-3">
-            <h1 className="text-[28px] font-display font-normal text-[#202124]">{form.title}</h1>
+            <h1 className="font-normal text-[#202124]" style={{ fontFamily: headerFont, fontSize: `${headerSize}px` }}>
+              {form.title}
+            </h1>
             <p className="text-[14.5px] text-[#5F6368]">
-              {!form.settings.acceptingResponses
-                ? 'This form is no longer accepting responses.'
+              {!form.settings.acceptingResponses || form.closedReason
+                ? (form.closedMessage || 'This form is no longer accepting responses.')
                 : 'You have already responded to this form. Only one response per user is allowed.'}
             </p>
             <button
@@ -495,7 +518,7 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => onNavigate(`/forms/${encodeURIComponent(docId)}`)}
+              onClick={() => onNavigate(`/forms/${encodeURIComponent(resolvedDocId)}`)}
               className="px-3.5 py-1.5 rounded-full text-[13px] text-white/85 hover:bg-white/10 cursor-pointer"
             >
               Back to editor
@@ -548,7 +571,10 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
           <FormBanner
             primaryColor={primary}
             bannerStyle={form.theme.bannerStyle}
-            heightClass="h-28 sm:h-36"
+            imageUrl={form.theme.headerImageUrl}
+            cropY={form.theme.headerImageCropY}
+            zoom={form.theme.headerImageZoom}
+            heightClass="h-28 sm:h-40"
           />
           <div
             className="px-5 sm:px-6 py-5 space-y-2"
@@ -558,11 +584,16 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
                 : undefined
             }
           >
-            <h1 className="text-[28px] sm:text-[32px] font-display font-normal text-[#202124] leading-tight">
+            <h1
+              className="font-normal text-[#202124] leading-tight"
+              style={{ fontFamily: headerFont, fontSize: `${headerSize}px` }}
+            >
               {form.title}
             </h1>
             {form.description && (
-              <p className="text-[14px] text-[#3C4043] leading-relaxed">{form.description}</p>
+              <p className="text-[#3C4043] leading-relaxed" style={{ fontFamily: textFont, fontSize: `${textSize}px` }}>
+                {form.description}
+              </p>
             )}
             <p className="pt-2 border-t border-[#E8EAED] text-[12.5px] text-[#D93025]">
               * Indicates required question
@@ -621,8 +652,53 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
 
         {/* Question Cards */}
         {sectionQuestions.map((q) => {
+          // Content blocks render cleanly without input validation chrome
+          if (isContentBlockType(q.type)) {
+            const safeImg = q.type === 'image_block' ? sanitizeMediaSrc(q.mediaUrl) : null;
+            const safeVideo = q.type === 'video_block' ? toSafeVideoEmbedUrl(q.mediaUrl ?? '') : null;
+            return (
+              <div
+                key={q.id}
+                className="bg-white rounded-[8px] border border-[#DADCE0] p-5 sm:p-6 space-y-2.5"
+              >
+                {q.title && (
+                  <h2 className="text-[17px] font-medium text-[#202124]" style={{ fontFamily: questionFont }}>
+                    {q.title}
+                  </h2>
+                )}
+                {q.type === 'title_block' && q.description && (
+                  <p className="text-[#5F6368] leading-relaxed whitespace-pre-line" style={{ fontFamily: textFont, fontSize: `${textSize}px` }}>
+                    {q.description}
+                  </p>
+                )}
+                {q.type === 'image_block' && safeImg && (
+                  <img
+                    src={safeImg}
+                    alt={q.mediaCaption || q.title || 'Form image'}
+                    className="w-full max-h-[420px] rounded-md object-contain bg-[#F8F9FA]"
+                  />
+                )}
+                {q.type === 'video_block' && safeVideo && (
+                  <div className="aspect-video w-full rounded-lg overflow-hidden border border-[#E0E0E0] bg-black">
+                    <iframe
+                      src={safeVideo}
+                      title={q.title || 'Embedded video'}
+                      className="w-full h-full"
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                      allowFullScreen
+                    />
+                  </div>
+                )}
+                {q.mediaCaption && <p className="text-[12.5px] text-[#5F6368]">{q.mediaCaption}</p>}
+              </div>
+            );
+          }
+
           const val = answers[q.id];
           const err = fieldErrors[q.id];
+          const optLabels = new Set((q.options ?? []).map((o) => o.label));
+          const otherText = otherDrafts[q.id] ?? '';
+
           return (
             <div
               key={q.id}
@@ -634,7 +710,10 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
             >
               <div className="space-y-1">
                 <div className="flex items-start justify-between gap-2">
-                  <label className="text-[15px] text-[#202124] leading-snug">
+                  <label
+                    className="text-[#202124] leading-snug"
+                    style={{ fontFamily: questionFont, fontSize: `${questionSize}px` }}
+                  >
                     {q.title || 'Untitled question'}
                     {q.required && <span className="text-[#D93025] ml-1">*</span>}
                   </label>
@@ -667,9 +746,82 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
                 />
               )}
 
+              {q.type === 'file_upload' && (
+                <div className="space-y-2">
+                  <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#DADCE0] bg-[#FAFAFC] hover:bg-[#F1F3F4] text-[13.5px] font-medium cursor-pointer transition-colors" style={{ color: primary }}>
+                    <FileUp className="w-4 h-4" />
+                    <span>Add file</span>
+                    <input
+                      type="file"
+                      multiple={(q.fileUpload?.maxFiles ?? 1) > 1}
+                      className="hidden"
+                      onChange={(e) => {
+                        const files = Array.from(e.target.files ?? []);
+                        const maxFiles = q.fileUpload?.maxFiles ?? 1;
+                        const maxBytes = (q.fileUpload?.maxSizeMb ?? 10) * 1024 * 1024;
+                        const valid = files.filter((f) => f.size <= maxBytes).slice(0, maxFiles);
+                        if (valid.length < files.length) {
+                          showSnackbar({
+                            message: `Max ${maxFiles} file(s), up to ${q.fileUpload?.maxSizeMb ?? 10} MB each.`,
+                            tone: 'error',
+                          });
+                        }
+                        if (valid.length > 0) {
+                          setAnswer(
+                            q.id,
+                            maxFiles === 1
+                              ? `${valid[0].name} (${Math.max(1, Math.round(valid[0].size / 1024))} KB)`
+                              : valid.map((f) => `${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB)`),
+                          );
+                        }
+                      }}
+                    />
+                  </label>
+                  <p className="text-[11.5px] text-[#5F6368]">
+                    Allowed: {(q.fileUpload?.allowedTypes ?? ['any']).join(', ').toUpperCase()} · Max {q.fileUpload?.maxFiles ?? 1} file(s), {q.fileUpload?.maxSizeMb ?? 10} MB each
+                  </p>
+                  {val && (
+                    <div className="text-[12.5px] text-[#202124] bg-[#F8F9FA] rounded-md px-3 py-1.5 inline-block">
+                      {Array.isArray(val) ? val.join(', ') : String(val)}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {q.type === 'rating' && (() => {
+                const max = q.ratingMax ?? 5;
+                const current = Number(val) || 0;
+                const icon = q.ratingIcon ?? 'star';
+                return (
+                  <div className="flex items-center gap-2 flex-wrap py-1">
+                    {Array.from({ length: max }, (_, i) => i + 1).map((n) => {
+                      const active = n <= current;
+                      return (
+                        <button
+                          key={n}
+                          type="button"
+                          aria-label={`${n} of ${max}`}
+                          onClick={() => setAnswer(q.id, String(n))}
+                          className="flex flex-col items-center gap-1 p-1.5 rounded-lg hover:bg-[#F8F9FA] cursor-pointer"
+                        >
+                          <span className="text-[11.5px] text-[#5F6368] tabular-nums">{n}</span>
+                          {icon === 'heart' ? (
+                            <Heart className="w-6 h-6 transition-colors" style={{ color: active ? primary : '#9AA0A6', fill: active ? primary : 'transparent' }} />
+                          ) : icon === 'thumb' ? (
+                            <ThumbsUp className="w-6 h-6 transition-colors" style={{ color: active ? primary : '#9AA0A6', fill: active ? primary : 'transparent' }} />
+                          ) : (
+                            <Star className="w-6 h-6 transition-colors" style={{ color: active ? primary : '#9AA0A6', fill: active ? primary : 'transparent' }} />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+
               {q.type === 'date' && (
                 <input
-                  type="date"
+                  type={q.dateIncludeTime ? 'datetime-local' : 'date'}
                   value={typeof val === 'string' ? val : ''}
                   onChange={(e) => setAnswer(q.id, e.target.value)}
                   className="h-10 px-3 rounded-lg border border-[#DADCE0] text-[14px] text-[#202124] outline-none"
@@ -677,37 +829,87 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
               )}
 
               {q.type === 'time' && (
-                <input
-                  type="time"
-                  value={typeof val === 'string' ? val : ''}
-                  onChange={(e) => setAnswer(q.id, e.target.value)}
-                  className="h-10 px-3 rounded-lg border border-[#DADCE0] text-[14px] text-[#202124] outline-none"
-                />
+                q.timeMode === 'duration' ? (
+                  <input
+                    type="text"
+                    value={typeof val === 'string' ? val : ''}
+                    onChange={(e) => setAnswer(q.id, e.target.value)}
+                    placeholder="HH:MM:SS"
+                    pattern="^\d{1,3}:[0-5]\d(:[0-5]\d)?$"
+                    className="w-40 h-10 px-3 rounded-lg border border-[#DADCE0] font-mono text-[14px] text-[#202124] outline-none"
+                  />
+                ) : (
+                  <input
+                    type="time"
+                    value={typeof val === 'string' ? val : ''}
+                    onChange={(e) => setAnswer(q.id, e.target.value)}
+                    className="h-10 px-3 rounded-lg border border-[#DADCE0] text-[14px] text-[#202124] outline-none"
+                  />
+                )
               )}
 
               {q.type === 'multiple_choice' && (
                 <div className="space-y-2.5">
                   {(q.options ?? []).map((opt) => {
                     const checked = val === opt.label;
+                    const safeOptImg = sanitizeMediaSrc(opt.imageUrl);
                     return (
                       <button
                         key={opt.id}
                         type="button"
                         onClick={() => setAnswer(q.id, opt.label)}
-                        className="w-full min-h-[36px] flex items-center gap-3 text-left text-[14px] text-[#202124] cursor-pointer"
+                        className="w-full min-h-[36px] flex flex-col items-start gap-1.5 text-left text-[14px] text-[#202124] cursor-pointer"
                       >
-                        <span
-                          className="w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 transition-colors"
-                          style={{ borderColor: checked ? primary : '#5F6368' }}
-                        >
-                          {checked && (
-                            <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: primary }} />
-                          )}
+                        <span className="flex items-center gap-3">
+                          <span
+                            className="w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 transition-colors"
+                            style={{ borderColor: checked ? primary : '#5F6368' }}
+                          >
+                            {checked && (
+                              <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: primary }} />
+                            )}
+                          </span>
+                          <span>{opt.label}</span>
                         </span>
-                        <span>{opt.label}</span>
+                        {safeOptImg && (
+                          <img src={safeOptImg} alt={opt.label} className="ml-8 max-h-32 rounded-md border border-[#E0E0E0] object-contain" />
+                        )}
                       </button>
                     );
                   })}
+                  {q.allowOther && (() => {
+                    const isOtherActive = typeof val === 'string' && val.length > 0 && !optLabels.has(val);
+                    return (
+                      <div className="flex items-center gap-3 min-h-[36px]">
+                        <button
+                          type="button"
+                          onClick={() => setAnswer(q.id, otherText.trim() || 'Other')}
+                          className="flex items-center gap-3 text-[14px] text-[#202124] shrink-0 cursor-pointer"
+                        >
+                          <span
+                            className="w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 transition-colors"
+                            style={{ borderColor: isOtherActive ? primary : '#5F6368' }}
+                          >
+                            {isOtherActive && (
+                              <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: primary }} />
+                            )}
+                          </span>
+                          <span>Other:</span>
+                        </button>
+                        <input
+                          type="text"
+                          value={isOtherActive ? (val === 'Other' && !otherText ? '' : String(val)) : otherText}
+                          onChange={(e) => {
+                            const txt = e.target.value;
+                            setOtherDrafts((p) => ({ ...p, [q.id]: txt }));
+                            setAnswer(q.id, txt || 'Other');
+                          }}
+                          placeholder="Type your answer"
+                          className="flex-1 py-1 border-b border-[#DADCE0] focus:border-[#673AB7] text-[14px] outline-none"
+                        />
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
 
@@ -716,6 +918,7 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
                   {(q.options ?? []).map((opt) => {
                     const arr = Array.isArray(val) ? val : [];
                     const checked = arr.includes(opt.label);
+                    const safeOptImg = sanitizeMediaSrc(opt.imageUrl);
                     return (
                       <button
                         key={opt.id}
@@ -724,21 +927,69 @@ export default function FormRespondentView({ docId, onNavigate }: FormRespondent
                           const next = checked ? arr.filter((x) => x !== opt.label) : [...arr, opt.label];
                           setAnswer(q.id, next);
                         }}
-                        className="w-full min-h-[36px] flex items-center gap-3 text-left text-[14px] text-[#202124] cursor-pointer"
+                        className="w-full min-h-[36px] flex flex-col items-start gap-1.5 text-left text-[14px] text-[#202124] cursor-pointer"
                       >
-                        <span
-                          className="w-5 h-5 rounded-[4px] border-2 flex items-center justify-center shrink-0 transition-colors"
-                          style={{
-                            borderColor: checked ? primary : '#5F6368',
-                            backgroundColor: checked ? primary : 'transparent',
-                          }}
-                        >
-                          {checked && <Check className="w-3.5 h-3.5 text-white stroke-[3]" />}
+                        <span className="flex items-center gap-3">
+                          <span
+                            className="w-5 h-5 rounded-[4px] border-2 flex items-center justify-center shrink-0 transition-colors"
+                            style={{
+                              borderColor: checked ? primary : '#5F6368',
+                              backgroundColor: checked ? primary : 'transparent',
+                            }}
+                          >
+                            {checked && <Check className="w-3.5 h-3.5 text-white stroke-[3]" />}
+                          </span>
+                          <span>{opt.label}</span>
                         </span>
-                        <span>{opt.label}</span>
+                        {safeOptImg && (
+                          <img src={safeOptImg} alt={opt.label} className="ml-8 max-h-32 rounded-md border border-[#E0E0E0] object-contain" />
+                        )}
                       </button>
                     );
                   })}
+                  {q.allowOther && (() => {
+                    const arr = Array.isArray(val) ? val : [];
+                    const customEntry = arr.find((x) => !optLabels.has(x));
+                    const isOtherChecked = Boolean(customEntry);
+                    return (
+                      <div className="flex items-center gap-3 min-h-[36px]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isOtherChecked) {
+                              setAnswer(q.id, arr.filter((x) => optLabels.has(x)));
+                            } else {
+                              setAnswer(q.id, [...arr.filter((x) => optLabels.has(x)), otherText.trim() || 'Other']);
+                            }
+                          }}
+                          className="flex items-center gap-3 text-[14px] text-[#202124] shrink-0 cursor-pointer"
+                        >
+                          <span
+                            className="w-5 h-5 rounded-[4px] border-2 flex items-center justify-center shrink-0 transition-colors"
+                            style={{
+                              borderColor: isOtherChecked ? primary : '#5F6368',
+                              backgroundColor: isOtherChecked ? primary : 'transparent',
+                            }}
+                          >
+                            {isOtherChecked && <Check className="w-3.5 h-3.5 text-white stroke-[3]" />}
+                          </span>
+                          <span>Other:</span>
+                        </button>
+                        <input
+                          type="text"
+                          value={otherText}
+                          onChange={(e) => {
+                            const txt = e.target.value;
+                            setOtherDrafts((p) => ({ ...p, [q.id]: txt }));
+                            const base = arr.filter((x) => optLabels.has(x));
+                            setAnswer(q.id, txt.trim() ? [...base, txt.trim()] : base);
+                          }}
+                          placeholder="Type your answer"
+                          className="flex-1 py-1 border-b border-[#DADCE0] focus:border-[#673AB7] text-[14px] outline-none"
+                        />
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
 

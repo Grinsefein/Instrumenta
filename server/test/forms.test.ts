@@ -187,3 +187,112 @@ test('Forms end-to-end API: create, strip public keys, submit, limit-1, grade, C
     await srv.close();
   }
 });
+
+test('Forms enterprise parity: dual-plane snapshot isolation, short slug, close limits, restricted responders, and importable list', async () => {
+  const srv = await startTestServer();
+  try {
+    const ownerEmail = 'publisher@demo.local';
+    const ownerQs = `?userEmail=${encodeURIComponent(ownerEmail)}`;
+
+    // Create two forms
+    const c1 = await fetch(`${srv.baseUrl}/api/docs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'form', title: 'Live Survey', templateId: 'form-blank', ownerEmail }),
+    });
+    const { doc: f1 } = await c1.json();
+
+    const c2 = await fetch(`${srv.baseUrl}/api/docs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'form', title: 'Question Bank', templateId: 'form-blank', ownerEmail }),
+    });
+    const { doc: f2 } = await c2.json();
+
+    // Publish f1 v1
+    const pub1 = await fetch(`${srv.baseUrl}/api/forms/${f1.id}/publish${ownerQs}`, { method: 'POST' });
+    assert.equal(pub1.status, 201);
+    const pub1Data = await pub1.json();
+    assert.equal(pub1Data.snapshot.version, 1);
+    const slug = pub1Data.snapshot.shortSlug;
+    assert.ok(slug);
+
+    // Edit draft description without republishing — live respondents must still see v1!
+    const get1 = await fetch(`${srv.baseUrl}/api/forms/${f1.id}${ownerQs}`);
+    const { form: liveDraft } = await get1.json();
+    const origDesc = liveDraft.description;
+    await fetch(`${srv.baseUrl}/api/forms/${f1.id}${ownerQs}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...liveDraft, description: 'HALF TYPED DRAFT EDIT' }),
+    });
+
+    const slugRes = await fetch(`${srv.baseUrl}/api/forms/slug/${slug}/public`);
+    assert.equal(slugRes.status, 200);
+    const { form: servedV1 } = await slugRes.json();
+    assert.equal(servedV1.description, origDesc);
+    assert.equal(servedV1.publishedVersion, 1);
+
+    // Publish v2 — now edit appears on /f/:slug
+    const pub2 = await fetch(`${srv.baseUrl}/api/forms/${f1.id}/publish${ownerQs}`, { method: 'POST' });
+    assert.equal(pub2.status, 201);
+    const { form: servedV2 } = await (await fetch(`${srv.baseUrl}/api/forms/slug/${slug}/public`)).json();
+    assert.equal(servedV2.description, 'HALF TYPED DRAFT EDIT');
+    assert.equal(servedV2.publishedVersion, 2);
+
+    // Unpublish blocks public submissions
+    const unpub = await fetch(`${srv.baseUrl}/api/forms/${f1.id}/unpublish${ownerQs}`, { method: 'POST' });
+    assert.equal(unpub.status, 200);
+    const closedPub = await (await fetch(`${srv.baseUrl}/api/forms/slug/${slug}/public`)).json();
+    assert.equal(closedPub.form.closedReason, 'unpublished');
+    const rejectedSubmit = await fetch(`${srv.baseUrl}/api/forms/${f1.id}/responses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answers: {} }),
+    });
+    assert.equal(rejectedSubmit.status, 403);
+
+    // Re-publish with maxResponses=1 and custom closedMessage
+    await fetch(`${srv.baseUrl}/api/forms/${f1.id}/publish${ownerQs}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        settings: { ...liveDraft.settings, acceptingResponses: true, maxResponses: 1, closedMessage: 'All seats filled!' },
+      }),
+    });
+    const okSub = await fetch(`${srv.baseUrl}/api/forms/${f1.id}/responses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answers: { q_initial: 'Option 1' } }),
+    });
+    assert.equal(okSub.status, 201);
+    const cappedSub = await fetch(`${srv.baseUrl}/api/forms/${f1.id}/responses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answers: { q_initial: 'Option 1' } }),
+    });
+    assert.equal(cappedSub.status, 403);
+    const cappedBody = await cappedSub.json();
+    assert.equal(cappedBody.error, 'All seats filled!');
+
+    // Restricted responder access denies non-listed anonymous callers
+    const restrictRes = await fetch(`${srv.baseUrl}/api/forms/${f1.id}/responder-access${ownerQs}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ responderAccess: 'restricted', allowedResponders: ['vip@company.com'] }),
+    });
+    assert.equal(restrictRes.status, 200);
+    const anonGet = await fetch(`${srv.baseUrl}/api/forms/${f1.id}/public?userEmail=stranger@evil.com`);
+    assert.equal(anonGet.status, 403);
+
+    // Importable forms lists Question Bank when excluding f1
+    const impRes = await fetch(`${srv.baseUrl}/api/forms/importable${ownerQs}&exclude=${f1.id}`);
+    assert.equal(impRes.status, 200);
+    const impBody = await impRes.json();
+    assert.ok(impBody.forms.some((item: { id: string }) => item.id === f2.id));
+    assert.ok(!impBody.forms.some((item: { id: string }) => item.id === f1.id));
+  } finally {
+    await srv.close();
+  }
+});
+

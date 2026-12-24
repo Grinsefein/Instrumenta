@@ -39,7 +39,7 @@ import {
   buildSheetHeaders,
   buildSheetRowFromResponse,
 } from '../../src/lib/forms/engine.ts';
-import type { FormDefinition, FormResponse } from '../../src/lib/forms/types.ts';
+import type { FormDefinition, FormResponse, PublishedFormSnapshot } from '../../src/lib/forms/types.ts';
 
 export interface WorkspaceStoreOptions {
   dataDir?: string;
@@ -73,6 +73,7 @@ interface PersistedDatabase {
   comment_thread: Record<string, CommentThread>;
   form_definition: Record<string, FormDefinition>;
   form_response: Record<string, FormResponse[]>;
+  form_versions: Record<string, PublishedFormSnapshot[]>;
   folders: Record<string, FolderMeta>;
   activity_log: Record<string, DocActivityEntry[]>;
   pending_invites: Record<string, PendingInvite>;
@@ -90,6 +91,7 @@ const DEFAULT_DB: PersistedDatabase = {
   comment_thread: {},
   form_definition: {},
   form_response: {},
+  form_versions: {},
   folders: {},
   activity_log: {},
   pending_invites: {},
@@ -135,7 +137,7 @@ function validateAndNormalizeDatabase(raw: unknown): PersistedDatabase {
   if (raw.doc_snapshot !== undefined && !Array.isArray(raw.doc_snapshot)) {
     throw new Error('Invalid "doc_snapshot": expected an array.');
   }
-  for (const key of ['comment_thread', 'form_definition', 'form_response', 'folders', 'activity_log', 'pending_invites'] as const) {
+  for (const key of ['comment_thread', 'form_definition', 'form_response', 'form_versions', 'folders', 'activity_log', 'pending_invites'] as const) {
     if (raw[key] !== undefined && !isPlainObject(raw[key])) {
       throw new Error(`Invalid "${key}": expected an object.`);
     }
@@ -172,6 +174,7 @@ function validateAndNormalizeDatabase(raw: unknown): PersistedDatabase {
     comment_thread: parsed.comment_thread ?? {},
     form_definition: parsed.form_definition ?? {},
     form_response: parsed.form_response ?? {},
+    form_versions: parsed.form_versions ?? {},
     folders: parsed.folders ?? {},
     activity_log: parsed.activity_log ?? {},
     pending_invites: parsed.pending_invites ?? {},
@@ -983,6 +986,7 @@ export class WorkspaceStore {
     delete this.db.doc_meta[id];
     delete this.db.form_definition[id];
     delete this.db.form_response[id];
+    delete this.db.form_versions[id];
     delete this.db.activity_log[id];
     for (const [invId, inv] of Object.entries(this.db.pending_invites)) {
       if (inv.docId === id) delete this.db.pending_invites[invId];
@@ -1565,6 +1569,153 @@ export class WorkspaceStore {
     meta.responseCount = (this.db.form_response[docId] ?? []).length;
     this.schedulePersist();
     return next;
+  }
+
+  private generateUniqueFormSlug(): string {
+    const existingSlugs = new Set<string>();
+    for (const def of Object.values(this.db.form_definition)) {
+      if (def.publish?.shortSlug) existingSlugs.add(def.publish.shortSlug.toLowerCase());
+    }
+    for (const list of Object.values(this.db.form_versions)) {
+      for (const snap of list) {
+        if (snap.shortSlug) existingSlugs.add(snap.shortSlug.toLowerCase());
+      }
+    }
+    for (let i = 0; i < 16; i += 1) {
+      const candidate = crypto.randomBytes(5).toString('base64url').replace(/[^a-zA-Z0-9]/g, '').slice(0, 7).toLowerCase();
+      if (candidate.length >= 6 && !existingSlugs.has(candidate)) {
+        return candidate;
+      }
+    }
+    return `f${Date.now().toString(36).slice(-7)}`;
+  }
+
+  getLatestPublishedForm(docId: string): PublishedFormSnapshot | null {
+    const list = this.db.form_versions[docId];
+    if (!list || list.length === 0) return null;
+    return list[list.length - 1];
+  }
+
+  listPublishedFormVersions(docId: string): PublishedFormSnapshot[] {
+    return (this.db.form_versions[docId] ?? []).slice().sort((a, b) => b.version - a.version);
+  }
+
+  publishForm(
+    docId: string,
+    publishedBy: string,
+    options?: {
+      acceptingResponses?: boolean;
+      closedMessage?: string;
+      closeAt?: number | null;
+      maxResponses?: number | null;
+      responderAccess?: 'anyone' | 'restricted';
+      allowedResponders?: string[];
+    },
+  ): { form: FormDefinition; snapshot: PublishedFormSnapshot } | null {
+    const meta = this.getDocMeta(docId);
+    const def = this.getFormDefinition(docId);
+    if (!meta || !def) return null;
+
+    const versions = this.db.form_versions[docId] ?? [];
+    const nextVersion = versions.length > 0 ? versions[versions.length - 1].version + 1 : 1;
+    const now = Date.now();
+    const shortSlug = def.publish?.shortSlug?.trim() || this.generateUniqueFormSlug();
+
+    const nextSettings = {
+      ...def.settings,
+      acceptingResponses: options?.acceptingResponses ?? def.settings.acceptingResponses,
+      closedMessage:
+        options?.closedMessage !== undefined
+          ? options.closedMessage.slice(0, 500)
+          : def.settings.closedMessage,
+      closeAt: options?.closeAt !== undefined ? options.closeAt : def.settings.closeAt,
+      maxResponses: options?.maxResponses !== undefined ? options.maxResponses : def.settings.maxResponses,
+    };
+
+    const nextPublish = {
+      published: true,
+      publishedVersion: nextVersion,
+      publishedAt: now,
+      shortSlug,
+      closedMessage: nextSettings.closedMessage ?? '',
+      closeAt: nextSettings.closeAt ?? null,
+      maxResponses: nextSettings.maxResponses ?? null,
+      responderAccess: options?.responderAccess ?? def.publish?.responderAccess ?? 'anyone',
+      allowedResponders: options?.allowedResponders ?? def.publish?.allowedResponders ?? [],
+    };
+
+    const updatedDef: FormDefinition = {
+      ...def,
+      settings: nextSettings,
+      publish: nextPublish,
+      updatedAt: now,
+    };
+    this.db.form_definition[docId] = updatedDef;
+
+    const snapshot: PublishedFormSnapshot = {
+      version: nextVersion,
+      formId: docId,
+      title: meta.title,
+      shortSlug,
+      publishedAt: now,
+      publishedBy,
+      definition: structuredClone(updatedDef),
+    };
+    this.db.form_versions[docId] = [...versions.slice(-24), snapshot];
+    meta.updatedAt = now;
+    this.schedulePersist();
+    return { form: updatedDef, snapshot };
+  }
+
+  unpublishForm(docId: string): FormDefinition | null {
+    const def = this.getFormDefinition(docId);
+    if (!def) return null;
+    const now = Date.now();
+    const updated: FormDefinition = {
+      ...def,
+      settings: {
+        ...def.settings,
+        acceptingResponses: false,
+      },
+      publish: {
+        published: false,
+        publishedVersion: def.publish?.publishedVersion ?? 0,
+        publishedAt: def.publish?.publishedAt ?? null,
+        shortSlug: def.publish?.shortSlug ?? this.generateUniqueFormSlug(),
+        closedMessage: def.publish?.closedMessage ?? def.settings.closedMessage ?? '',
+        closeAt: def.publish?.closeAt ?? null,
+        maxResponses: def.publish?.maxResponses ?? null,
+        responderAccess: def.publish?.responderAccess ?? 'anyone',
+        allowedResponders: def.publish?.allowedResponders ?? [],
+      },
+      updatedAt: now,
+    };
+    this.db.form_definition[docId] = updated;
+    const meta = this.getDocMeta(docId);
+    if (meta) meta.updatedAt = now;
+    this.schedulePersist();
+    return updated;
+  }
+
+  resolveFormByShortSlug(slug: string): { docId: string; snapshot: PublishedFormSnapshot | null } | null {
+    const normalized = slug.trim().toLowerCase();
+    if (!normalized) return null;
+    for (const [docId, def] of Object.entries(this.db.form_definition)) {
+      if (def.publish?.shortSlug?.toLowerCase() === normalized) {
+        const meta = this.getDocMeta(docId);
+        if (!meta || meta.trashed) return null;
+        return { docId, snapshot: this.getLatestPublishedForm(docId) };
+      }
+    }
+    for (const [docId, list] of Object.entries(this.db.form_versions)) {
+      const latest = list[list.length - 1];
+      if (latest && latest.shortSlug.toLowerCase() === normalized) {
+        const meta = this.getDocMeta(docId);
+        if (!meta || meta.trashed) return null;
+        return { docId, snapshot: latest };
+      }
+    }
+    return null;
   }
 
   listFormResponses(docId: string): FormResponse[] {

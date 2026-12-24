@@ -292,3 +292,85 @@ test('branch-aware quiz grading supports partial credit, case sensitivity, and s
   assert.equal(hidden.totalPossible, 0);
   assert.equal(hidden.showPointValues, false);
 });
+
+import {
+  buildEmbedIframeHtml,
+  deriveBackgroundTints,
+  sanitizeMediaSrc,
+  toSafeVideoEmbedUrl,
+} from './themeUtils.ts';
+import { computeClosedReason } from './engine.ts';
+
+test('themeUtils sanitizes media URLs, video embeds, embed HTML, and computes 4 background tints', () => {
+  assert.equal(sanitizeMediaSrc('javascript:alert(1)'), null);
+  assert.equal(sanitizeMediaSrc('data:image/svg+xml;base64,PHN2Zz4='), null);
+  assert.ok(sanitizeMediaSrc('data:image/png;base64,iVBORw0KGgo='));
+  assert.equal(sanitizeMediaSrc('https://cdn.example.com/banner.jpg'), 'https://cdn.example.com/banner.jpg');
+
+  assert.equal(toSafeVideoEmbedUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), 'https://www.youtube.com/embed/dQw4w9WgXcQ');
+  assert.equal(toSafeVideoEmbedUrl('https://vimeo.com/12345678'), 'https://player.vimeo.com/video/12345678');
+  assert.equal(toSafeVideoEmbedUrl('https://evil.example.com/embed/abc'), null);
+
+  const iframe = buildEmbedIframeHtml('https://app.test/f/abc', 700, 900, 'My "Form" <script>');
+  assert.ok(iframe.includes('src="https://app.test/f/abc"'));
+  assert.ok(iframe.includes('width="700" height="900"'));
+  assert.ok(!iframe.includes('<script>'));
+  assert.ok(iframe.includes('&quot;Form&quot; &lt;script&gt;'));
+
+  const tints = deriveBackgroundTints('#673AB7');
+  assert.equal(tints.length, 4);
+  for (const t of tints) assert.match(t.value, /^#[0-9A-F]{6}$/);
+});
+
+test('rating, file_upload, allowOther, grid limitOnePerColumn, text_contains, and computeClosedReason', () => {
+  const ratingQ: FormQuestion = {
+    id: 'r', sectionId: 's1', type: 'rating', title: 'Rate', description: '', required: true, shuffleOptions: false,
+    ratingIcon: 'star', ratingMax: 5,
+  };
+  assert.equal(validateFormAnswer(ratingQ, '6').ok, false);
+  assert.equal(validateFormAnswer(ratingQ, '4').ok, true);
+
+  const otherQ: FormQuestion = {
+    id: 'o', sectionId: 's1', type: 'multiple_choice', title: 'Choice', description: '', required: true, shuffleOptions: false,
+    options: [{ id: '1', label: 'Red' }], allowOther: true,
+  };
+  assert.equal(validateFormAnswer(otherQ, 'Violet').ok, true);
+
+  const fileQ: FormQuestion = {
+    id: 'f', sectionId: 's1', type: 'file_upload', title: 'Upload', description: '', required: true, shuffleOptions: false,
+    fileUpload: { allowedTypes: ['pdf'], maxFiles: 1, maxSizeMb: 10 },
+  };
+  assert.equal(validateFormAnswer(fileQ, '').ok, false);
+  assert.equal(validateFormAnswer(fileQ, 'proposal.pdf (240 KB)').ok, true);
+
+  const gridQ: FormQuestion = {
+    id: 'g', sectionId: 's1', type: 'mc_grid', title: 'Rank', description: '', required: true, shuffleOptions: false,
+    gridRows: ['R1', 'R2'], gridColumns: ['C1', 'C2'], limitOnePerColumn: true, requireResponsePerRow: true,
+  };
+  assert.equal(validateFormAnswer(gridQ, { R1: 'C1', R2: 'C1' }).ok, false);
+  assert.equal(validateFormAnswer(gridQ, { R1: 'C1', R2: 'C2' }).ok, true);
+
+  const txtQ: FormQuestion = {
+    id: 't', sectionId: 's1', type: 'short_text', title: 'Code', description: '', required: true, shuffleOptions: false,
+    validation: { kind: 'text_contains', pattern: 'INV-' },
+  };
+  assert.equal(validateFormAnswer(txtQ, 'ABC-123').ok, false);
+  assert.equal(validateFormAnswer(txtQ, 'INV-123').ok, true);
+
+  const form = buildSeedFormDefinition('close-test', 'form-blank');
+  assert.equal(computeClosedReason(form, 0).closedReason, null);
+  form.settings.maxResponses = 2;
+  assert.equal(computeClosedReason(form, 2).closedReason, 'max_responses');
+  form.settings.maxResponses = null;
+  form.settings.closeAt = Date.now() - 1000;
+  assert.equal(computeClosedReason(form, 0).closedReason, 'deadline');
+  form.settings.closeAt = null;
+  form.settings.acceptingResponses = false;
+  assert.equal(computeClosedReason(form, 0).closedReason, 'manual');
+
+  const prefill = buildPrefillUrl('https://workdesk.app', 'f1', { q1: 'Hello' }, 'my-slug');
+  assert.ok(prefill.includes('/f/my-slug?'));
+  assert.ok(prefill.includes('entry.q1=Hello'));
+  assert.deepEqual(parsePrefillParams(`?${prefill.split('?')[1]}`), { q1: 'Hello' });
+});
+

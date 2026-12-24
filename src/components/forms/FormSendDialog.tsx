@@ -1,34 +1,52 @@
 import { useState } from 'react';
-import { Check, Copy, ExternalLink, Link2, Sparkles } from 'lucide-react';
+import { Check, Code2, Copy, ExternalLink, Link2, Sparkles } from 'lucide-react';
 import { ExpressiveDialog } from '../expressive/ExpressiveDialog';
 
 interface FormSendDialogProps {
   open: boolean;
   formId: string;
+  shortSlug?: string | null;
   primaryColor: string;
   acceptingResponses: boolean;
   onOpenPrefill: () => void;
-  onOpenLive: () => void;
+  onOpenEmbed: () => void;
+  onOpenLive: (useShort: boolean) => void;
   onClose: () => void;
 }
 
 export function FormSendDialog({
   open,
   formId,
+  shortSlug,
   primaryColor,
   acceptingResponses,
   onOpenPrefill,
+  onOpenEmbed,
   onOpenLive,
   onClose,
 }: FormSendDialogProps) {
   const [copied, setCopied] = useState(false);
-  const shareUrl = `${window.location.origin}/forms/${encodeURIComponent(formId)}/view`;
+  const [shortenUrl, setShortenUrl] = useState(Boolean(shortSlug));
+
+  const fullUrl = `${window.location.origin}/forms/${encodeURIComponent(formId)}/view`;
+  const shortUrl = shortSlug ? `${window.location.origin}/f/${encodeURIComponent(shortSlug)}` : fullUrl;
+  const shareUrl = shortenUrl && shortSlug ? shortUrl : fullUrl;
 
   const copyLink = async () => {
     try {
       await navigator.clipboard.writeText(shareUrl);
     } catch {
-      // Fallback ignored in restricted clipboard contexts
+      const ta = document.createElement('textarea');
+      ta.value = shareUrl;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+      } finally {
+        document.body.removeChild(ta);
+      }
     }
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
@@ -38,7 +56,7 @@ export function FormSendDialog({
     <ExpressiveDialog
       open={open}
       onClose={onClose}
-      title="Send form"
+      title="Copy responder link"
       subtitle={acceptingResponses ? 'Share this link to collect live responses.' : 'This form is currently closed to new responses.'}
       icon={<Link2 className="w-5 h-5" style={{ color: primaryColor }} />}
       maxWidthClass="max-w-lg"
@@ -54,6 +72,7 @@ export function FormSendDialog({
           <button
             type="button"
             onClick={copyLink}
+            data-testid="form-copy-link-btn"
             className="px-5 py-2 rounded-full text-[13.5px] font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
             style={{ backgroundColor: primaryColor }}
           >
@@ -79,7 +98,7 @@ export function FormSendDialog({
             />
             <button
               type="button"
-              onClick={onOpenLive}
+              onClick={() => onOpenLive(shortenUrl && Boolean(shortSlug))}
               title="Open respondent view"
               className="h-10 px-3 rounded-lg border border-[#DADCE0] text-[#3C4043] hover:bg-[#F1F3F4] inline-flex items-center gap-1.5 text-[13px] shrink-0 cursor-pointer"
             >
@@ -87,24 +106,49 @@ export function FormSendDialog({
               <span className="hidden sm:inline">Open</span>
             </button>
           </div>
+          <label className="mt-2.5 inline-flex items-center gap-2 text-[13px] text-[#3C4043] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={shortenUrl && Boolean(shortSlug)}
+              disabled={!shortSlug}
+              onChange={(e) => setShortenUrl(e.target.checked)}
+              className="w-4 h-4 rounded"
+              style={{ accentColor: primaryColor }}
+            />
+            <span>Shorten URL {shortSlug ? '' : '(publish form first to generate a short link)'}</span>
+          </label>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            onClose();
-            onOpenPrefill();
-          }}
-          className="w-full px-4 py-3 rounded-xl border border-[#E0E0E0] hover:bg-[#F8F9FA] flex items-center justify-between text-left transition-colors cursor-pointer"
-        >
-          <span className="flex items-center gap-3 min-w-0">
-            <Sparkles className="w-4.5 h-4.5 shrink-0" style={{ color: primaryColor }} />
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenPrefill();
+            }}
+            className="px-3.5 py-3 rounded-xl border border-[#E0E0E0] hover:bg-[#F8F9FA] flex items-center gap-2.5 text-left transition-colors cursor-pointer"
+          >
+            <Sparkles className="w-4 h-4 shrink-0" style={{ color: primaryColor }} />
             <span className="min-w-0">
-              <span className="block text-[13.5px] font-medium text-[#202124]">Get pre-filled link</span>
-              <span className="block text-[12px] text-[#5F6368]">Pre-select answers and share a customized URL</span>
+              <span className="block text-[13px] font-medium text-[#202124]">Pre-filled link</span>
+              <span className="block text-[11.5px] text-[#5F6368] truncate">?entry.id=... builder</span>
             </span>
-          </span>
-        </button>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenEmbed();
+            }}
+            className="px-3.5 py-3 rounded-xl border border-[#E0E0E0] hover:bg-[#F8F9FA] flex items-center gap-2.5 text-left transition-colors cursor-pointer"
+          >
+            <Code2 className="w-4 h-4 shrink-0" style={{ color: primaryColor }} />
+            <span className="min-w-0">
+              <span className="block text-[13px] font-medium text-[#202124]">Embed HTML</span>
+              <span className="block text-[11.5px] text-[#5F6368] truncate">Safe &lt;iframe&gt; snippet</span>
+            </span>
+          </button>
+        </div>
       </div>
     </ExpressiveDialog>
   );

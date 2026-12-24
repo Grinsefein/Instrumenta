@@ -69,6 +69,15 @@ export function getAppAccent(kind: DocKind): {
       text: '#8F3E0D',
     };
   }
+  if (kind === 'form') {
+    return {
+      primary: '#673AB7',
+      primaryHover: '#512DA8',
+      tint: '#EDE7F6',
+      pillBg: '#F3EFFA',
+      text: '#4A148C',
+    };
+  }
   return {
     primary: '#0B57D0',
     primaryHover: '#0842A0',

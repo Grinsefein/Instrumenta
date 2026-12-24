@@ -1,4 +1,5 @@
 import type { FormBannerStyle, FormFontFamily } from '../../lib/forms/types';
+import { sanitizeMediaSrc } from '../../lib/forms/themeUtils';
 
 export function formFontClass(font: FormFontFamily): string {
   switch (font) {
@@ -16,13 +17,42 @@ export function formFontClass(font: FormFontFamily): string {
 export function FormBanner({
   primaryColor,
   bannerStyle,
-  heightClass = 'h-28 sm:h-36',
+  imageUrl,
+  cropY = 50,
+  zoom = 1,
+  heightClass = 'h-28 sm:h-40',
 }: {
   primaryColor: string;
   bannerStyle: FormBannerStyle;
+  imageUrl?: string | null;
+  cropY?: number;
+  zoom?: number;
   heightClass?: string;
 }) {
   if (bannerStyle === 'minimal') return null;
+
+  const safeImg = bannerStyle === 'image' ? sanitizeMediaSrc(imageUrl) : null;
+  if (bannerStyle === 'image' && safeImg) {
+    const safeCrop = Math.max(0, Math.min(100, Number.isFinite(cropY) ? cropY : 50));
+    const safeZoom = Math.max(1, Math.min(2.5, Number.isFinite(zoom) ? zoom : 1));
+    return (
+      <div
+        className={`w-full ${heightClass} rounded-t-[8px] relative overflow-hidden shrink-0 bg-[#F1F3F4]`}
+        aria-hidden="true"
+      >
+        <img
+          src={safeImg}
+          alt=""
+          className="w-full h-full object-cover select-none pointer-events-none transition-transform duration-150"
+          style={{
+            objectPosition: `50% ${safeCrop}%`,
+            transform: safeZoom > 1 ? `scale(${safeZoom})` : undefined,
+            transformOrigin: `50% ${safeCrop}%`,
+          }}
+        />
+      </div>
+    );
+  }
 
   if (bannerStyle === 'solid') {
     return (

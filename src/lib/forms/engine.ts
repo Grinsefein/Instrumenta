@@ -44,12 +44,18 @@ export const QUESTION_TYPE_OPTIONS: { value: FormQuestionType; label: string }[]
   { value: 'multiple_choice', label: 'Multiple choice' },
   { value: 'checkboxes', label: 'Checkboxes' },
   { value: 'dropdown', label: 'Dropdown' },
+  { value: 'file_upload', label: 'File upload' },
   { value: 'linear_scale', label: 'Linear scale' },
+  { value: 'rating', label: 'Rating' },
   { value: 'mc_grid', label: 'Multiple-choice grid' },
   { value: 'checkbox_grid', label: 'Checkbox grid' },
   { value: 'date', label: 'Date' },
   { value: 'time', label: 'Time' },
 ];
+
+export function isContentBlockType(type: FormQuestionType): boolean {
+  return type === 'title_block' || type === 'image_block' || type === 'video_block';
+}
 
 export function isChoiceType(type: FormQuestionType): boolean {
   return type === 'multiple_choice' || type === 'checkboxes' || type === 'dropdown';
@@ -61,6 +67,28 @@ export function isGridType(type: FormQuestionType): boolean {
 
 export function isTextType(type: FormQuestionType): boolean {
   return type === 'short_text' || type === 'paragraph';
+}
+
+export function computeClosedReason(
+  def: FormDefinition,
+  responseCount: number,
+  now = Date.now(),
+): { closedReason: PublicFormDefinition['closedReason']; closedMessage: string } {
+  const pub = def.publish;
+  const msg = (pub?.closedMessage || def.settings.closedMessage || '').trim() ||
+    'This form is no longer accepting responses.';
+  if (!def.settings.acceptingResponses) {
+    return { closedReason: 'manual', closedMessage: msg };
+  }
+  const closeAt = pub?.closeAt ?? def.settings.closeAt ?? null;
+  if (typeof closeAt === 'number' && Number.isFinite(closeAt) && now >= closeAt) {
+    return { closedReason: 'deadline', closedMessage: msg };
+  }
+  const maxResponses = pub?.maxResponses ?? def.settings.maxResponses ?? null;
+  if (typeof maxResponses === 'number' && Number.isFinite(maxResponses) && maxResponses > 0 && responseCount >= maxResponses) {
+    return { closedReason: 'max_responses', closedMessage: msg };
+  }
+  return { closedReason: null, closedMessage: '' };
 }
 
 export function deriveSoftTint(hex: string): string {
@@ -87,6 +115,12 @@ export function sanitizePublicForm(
   def: FormDefinition,
   title: string,
   alreadySubmitted = false,
+  meta?: {
+    publishedVersion?: number;
+    shortSlug?: string | null;
+    closedReason?: PublicFormDefinition['closedReason'];
+    closedMessage?: string;
+  },
 ): PublicFormDefinition {
   const questions: PublicFormQuestion[] = def.questions.map((q) => ({
     id: q.id,
@@ -94,26 +128,59 @@ export function sanitizePublicForm(
     type: q.type,
     title: q.title,
     description: q.description,
-    required: q.required,
+    required: isContentBlockType(q.type) ? false : q.required,
     shuffleOptions: q.shuffleOptions,
-    options: q.options ? q.options.map((o) => ({ id: o.id, label: o.label, goToSectionId: o.goToSectionId ?? null })) : undefined,
+    options: q.options
+      ? q.options.map((o) => ({
+          id: o.id,
+          label: o.label,
+          imageUrl: o.imageUrl ?? null,
+          isOther: Boolean(o.isOther),
+          goToSectionId: o.goToSectionId ?? null,
+        }))
+      : undefined,
+    allowOther: Boolean(q.allowOther),
     scaleMin: q.scaleMin,
     scaleMax: q.scaleMax,
     scaleMinLabel: q.scaleMinLabel,
     scaleMaxLabel: q.scaleMaxLabel,
+    ratingIcon: q.ratingIcon,
+    ratingMax: q.ratingMax,
     gridRows: q.gridRows ? [...q.gridRows] : undefined,
     gridColumns: q.gridColumns ? [...q.gridColumns] : undefined,
+    limitOnePerColumn: Boolean(q.limitOnePerColumn),
+    requireResponsePerRow: Boolean(q.requireResponsePerRow),
+    timeMode: q.timeMode,
+    dateIncludeTime: q.dateIncludeTime,
+    dateIncludeYear: q.dateIncludeYear,
+    fileUpload: q.fileUpload ? { ...q.fileUpload, allowedTypes: [...q.fileUpload.allowedTypes] } : undefined,
+    mediaUrl: q.mediaUrl ?? null,
+    mediaCaption: q.mediaCaption,
     validation: q.validation ? { ...q.validation } : undefined,
-    points: def.settings.isQuiz && def.settings.showPointValues ? Math.max(0, Number(q.quiz?.points ?? 0)) : undefined,
+    points:
+      !isContentBlockType(q.type) && def.settings.isQuiz && def.settings.showPointValues
+        ? Math.max(0, Number(q.quiz?.points ?? 0))
+        : undefined,
   }));
 
   return {
     docId: def.docId,
     title,
     schemaVersion: def.schemaVersion,
+    publishedVersion: meta?.publishedVersion ?? def.publish?.publishedVersion,
+    shortSlug: meta?.shortSlug ?? def.publish?.shortSlug ?? null,
     description: def.description,
-    theme: { ...def.theme },
-    settings: { ...def.settings },
+    theme: {
+      ...def.theme,
+      headerStyle: def.theme.headerStyle ? { ...def.theme.headerStyle } : undefined,
+      questionStyle: def.theme.questionStyle ? { ...def.theme.questionStyle } : undefined,
+      textStyle: def.theme.textStyle ? { ...def.theme.textStyle } : undefined,
+      suggestedPalette: def.theme.suggestedPalette ? [...def.theme.suggestedPalette] : undefined,
+    },
+    settings: {
+      ...def.settings,
+      acceptingResponses: meta?.closedReason ? false : def.settings.acceptingResponses,
+    },
     sections: def.sections.map((s) => ({
       ...s,
       branchRules: s.branchRules
@@ -125,21 +192,25 @@ export function sanitizePublicForm(
     })),
     questions,
     alreadySubmitted,
+    closedReason: meta?.closedReason ?? null,
+    closedMessage: meta?.closedMessage ?? (def.publish?.closedMessage || def.settings.closedMessage || ''),
   };
 }
 
 export function createSchemaSnapshot(def: FormDefinition): FormSchemaSnapshotItem[] {
-  return def.questions.map((q) => ({
-    id: q.id,
-    title: q.title || 'Untitled question',
-    type: q.type,
-    options: q.options?.map((o) => o.label),
-    gridRows: q.gridRows ? [...q.gridRows] : undefined,
-    gridColumns: q.gridColumns ? [...q.gridColumns] : undefined,
-    scaleMin: q.scaleMin,
-    scaleMax: q.scaleMax,
-    points: def.settings.isQuiz ? Math.max(0, Number(q.quiz?.points ?? 0)) : undefined,
-  }));
+  return def.questions
+    .filter((q) => !isContentBlockType(q.type))
+    .map((q) => ({
+      id: q.id,
+      title: q.title || 'Untitled question',
+      type: q.type,
+      options: q.options?.map((o) => o.label),
+      gridRows: q.gridRows ? [...q.gridRows] : undefined,
+      gridColumns: q.gridColumns ? [...q.gridColumns] : undefined,
+      scaleMin: q.scaleMin,
+      scaleMax: q.scaleMax,
+      points: def.settings.isQuiz ? Math.max(0, Number(q.quiz?.points ?? 0)) : undefined,
+    }));
 }
 
 /**
@@ -199,6 +270,9 @@ export function validateFormAnswer(
   q: FormQuestion | PublicFormQuestion,
   raw: unknown,
 ): { ok: boolean; value: FormAnswerValue; error?: string } {
+  if (isContentBlockType(q.type)) {
+    return { ok: true, value: null };
+  }
   let value: FormAnswerValue = null;
 
   if (q.type === 'checkboxes') {
@@ -206,7 +280,7 @@ export function validateFormAnswer(
       ? raw.map((x) => String(x ?? '').trim()).filter(Boolean)
       : [];
     const allowed = new Set((q.options ?? []).map((o) => o.label));
-    if (allowed.size > 0) {
+    if (allowed.size > 0 && !q.allowOther) {
       const invalid = arr.find((item) => !allowed.has(item));
       if (invalid) {
         return { ok: false, value: null, error: 'Please choose from the listed options.' };
@@ -217,7 +291,7 @@ export function validateFormAnswer(
     const str = raw == null ? '' : String(raw).trim();
     if (str) {
       const allowed = new Set((q.options ?? []).map((o) => o.label));
-      if (allowed.size > 0 && !allowed.has(str)) {
+      if (allowed.size > 0 && !allowed.has(str) && !(q.type === 'multiple_choice' && q.allowOther)) {
         return { ok: false, value: null, error: 'Please choose a valid option.' };
       }
       value = str;
@@ -233,6 +307,27 @@ export function validateFormAnswer(
       }
       value = String(num);
     }
+  } else if (q.type === 'rating') {
+    const str = raw == null ? '' : String(raw).trim();
+    if (str) {
+      const num = Number(str);
+      const max = q.ratingMax ?? 5;
+      if (!Number.isInteger(num) || num < 1 || num > max) {
+        return { ok: false, value: null, error: `Please select a rating between 1 and ${max}.` };
+      }
+      value = String(num);
+    }
+  } else if (q.type === 'file_upload') {
+    const list = Array.isArray(raw)
+      ? raw.map((x) => String(x ?? '').trim()).filter(Boolean)
+      : typeof raw === 'string' && raw.trim()
+        ? [raw.trim()]
+        : [];
+    const maxFiles = q.fileUpload?.maxFiles ?? 5;
+    if (list.length > maxFiles) {
+      return { ok: false, value: null, error: `Please upload at most ${maxFiles} file(s).` };
+    }
+    value = list.length > 0 ? list.slice(0, maxFiles) : null;
   } else if (q.type === 'mc_grid') {
     const record: Record<string, string> = {};
     const rows = q.gridRows ?? [];
@@ -249,7 +344,16 @@ export function validateFormAnswer(
       }
     }
     value = record;
-    if (q.required && rows.length > 0 && rows.some((r) => !record[r])) {
+    if (q.limitOnePerColumn) {
+      const usedCols = new Set<string>();
+      for (const colVal of Object.values(record)) {
+        if (usedCols.has(colVal)) {
+          return { ok: false, value, error: 'Please do not select more than one response per column.' };
+        }
+        usedCols.add(colVal);
+      }
+    }
+    if ((q.required || q.requireResponsePerRow) && rows.length > 0 && rows.some((r) => !record[r])) {
       return { ok: false, value, error: 'Please select one response per row.' };
     }
   } else if (q.type === 'checkbox_grid') {
@@ -268,7 +372,18 @@ export function validateFormAnswer(
       }
     }
     value = record;
-    if (q.required && rows.length > 0 && rows.some((r) => !record[r] || record[r].length === 0)) {
+    if (q.limitOnePerColumn) {
+      const usedCols = new Set<string>();
+      for (const list of Object.values(record)) {
+        for (const colVal of list) {
+          if (usedCols.has(colVal)) {
+            return { ok: false, value, error: 'Please do not select more than one response per column.' };
+          }
+          usedCols.add(colVal);
+        }
+      }
+    }
+    if ((q.required || q.requireResponsePerRow) && rows.length > 0 && rows.some((r) => !record[r] || record[r].length === 0)) {
       return { ok: false, value, error: 'Please select at least one option per row.' };
     }
   } else {
@@ -283,11 +398,23 @@ export function validateFormAnswer(
     return { ok: true, value: null };
   }
 
-  if (q.type === 'date' && typeof value === 'string' && !DATE_PATTERN.test(value)) {
-    return { ok: false, value, error: 'Please enter a valid date (YYYY-MM-DD).' };
+  if (q.type === 'date' && typeof value === 'string') {
+    const dateOk = q.dateIncludeTime
+      ? /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value) || DATE_PATTERN.test(value)
+      : DATE_PATTERN.test(value);
+    if (!dateOk) {
+      return { ok: false, value, error: 'Please enter a valid date (YYYY-MM-DD).' };
+    }
   }
-  if (q.type === 'time' && typeof value === 'string' && !TIME_PATTERN.test(value)) {
-    return { ok: false, value, error: 'Please enter a valid time (HH:MM).' };
+  if (q.type === 'time' && typeof value === 'string') {
+    const timeOk = q.timeMode === 'duration' ? /^\d{1,3}:\d{2}(:\d{2})?$/.test(value) : TIME_PATTERN.test(value);
+    if (!timeOk) {
+      return {
+        ok: false,
+        value,
+        error: q.timeMode === 'duration' ? 'Please enter a valid duration (HH:MM:SS).' : 'Please enter a valid time (HH:MM).',
+      };
+    }
   }
 
   const rule = q.validation;
@@ -335,6 +462,16 @@ export function validateFormAnswer(
       }
       if (rule.max != null && value.length > rule.max) {
         return { ok: false, value, error: customMsg ?? `Maximum length is ${rule.max} characters.` };
+      }
+    }
+    if (rule.kind === 'text_contains' && rule.pattern) {
+      if (!value.toLowerCase().includes(rule.pattern.toLowerCase())) {
+        return { ok: false, value, error: customMsg ?? `Response must contain "${rule.pattern}".` };
+      }
+    }
+    if (rule.kind === 'text_not_contains' && rule.pattern) {
+      if (value.toLowerCase().includes(rule.pattern.toLowerCase())) {
+        return { ok: false, value, error: customMsg ?? `Response must not contain "${rule.pattern}".` };
       }
     }
     if (rule.kind === 'regex' && rule.pattern) {
@@ -852,6 +989,7 @@ export function computeFormSummary(
   const orderedQuestions: { id: string; title: string; type: FormQuestionType; options?: string[]; gridRows?: string[]; gridColumns?: string[]; scaleMin?: number; scaleMax?: number; points?: number }[] = [];
 
   for (const q of def.questions) {
+    if (isContentBlockType(q.type)) continue;
     seenIds.add(q.id);
     orderedQuestions.push({
       id: q.id,
@@ -1011,6 +1149,7 @@ export function buildSheetHeaders(def: FormDefinition): string[] {
   if (def.settings.collectEmail) headers.push('Email');
   if (def.settings.isQuiz) headers.push('Score');
   for (const q of def.questions) {
+    if (isContentBlockType(q.type)) continue;
     headers.push(q.title || 'Untitled question');
   }
   return headers;
@@ -1024,6 +1163,7 @@ export function buildSheetRowFromResponse(def: FormDefinition, response: FormRes
     row.push(g ? `${g.totalEarned} / ${g.totalPossible}` : '0');
   }
   for (const q of def.questions) {
+    if (isContentBlockType(q.type)) continue;
     row.push(formatAnswerValue(response.answers[q.id]));
   }
   return row;
@@ -1043,21 +1183,26 @@ export function buildPrefillUrl(
   origin: string,
   formId: string,
   answers: Record<string, FormAnswerValue>,
+  shortSlug?: string | null,
 ): string {
   const params = new URLSearchParams();
   for (const [key, val] of Object.entries(answers)) {
     if (val === null || val === undefined) continue;
+    const paramKey = `entry.${key}`;
     if (typeof val === 'string' && val.trim()) {
-      params.append(`q_${key}`, val);
+      params.append(paramKey, val);
     } else if (Array.isArray(val) && val.length > 0) {
-      for (const item of val) params.append(`q_${key}`, item);
+      for (const item of val) params.append(paramKey, item);
     } else if (typeof val === 'object') {
       const serialized = JSON.stringify(val);
-      if (serialized !== '{}') params.set(`q_${key}`, serialized);
+      if (serialized !== '{}') params.set(paramKey, serialized);
     }
   }
   const qs = params.toString();
-  return `${origin.replace(/\/$/, '')}/forms/${encodeURIComponent(formId)}/view${qs ? `?${qs}` : ''}`;
+  const basePath = shortSlug
+    ? `/f/${encodeURIComponent(shortSlug)}`
+    : `/forms/${encodeURIComponent(formId)}/view`;
+  return `${origin.replace(/\/$/, '')}${basePath}${qs ? `?${qs}` : ''}`;
 }
 
 export function parsePrefillParams(search: string): Record<string, FormAnswerValue> {
@@ -1065,10 +1210,10 @@ export function parsePrefillParams(search: string): Record<string, FormAnswerVal
   const out: Record<string, FormAnswerValue> = {};
   const keys = new Set<string>();
   params.forEach((_, k) => {
-    if (k.startsWith('q_')) keys.add(k);
+    if (k.startsWith('entry.') || k.startsWith('q_')) keys.add(k);
   });
   for (const k of keys) {
-    const qid = k.slice(2);
+    const qid = k.startsWith('entry.') ? k.slice(6) : k.slice(2);
     const all = params.getAll(k);
     if (all.length === 0) continue;
     if (all.length > 1) {

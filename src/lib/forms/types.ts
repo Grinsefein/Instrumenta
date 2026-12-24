@@ -4,20 +4,53 @@ export type FormQuestionType =
   | 'multiple_choice'
   | 'checkboxes'
   | 'dropdown'
+  | 'file_upload'
   | 'linear_scale'
+  | 'rating'
   | 'mc_grid'
   | 'checkbox_grid'
   | 'date'
-  | 'time';
+  | 'time'
+  // Non-scored editorial content blocks placed inside the builder rail
+  | 'title_block'
+  | 'image_block'
+  | 'video_block';
 
-export type FormBannerStyle = 'solid' | 'gradient' | 'geometric' | 'minimal';
+export type FormBannerStyle = 'solid' | 'gradient' | 'geometric' | 'minimal' | 'image';
 export type FormFontFamily = 'sans' | 'serif' | 'display' | 'mono';
+export type FormRatingIcon = 'star' | 'heart' | 'thumb';
+
+export interface FormTypographyStyle {
+  fontFamily: FormFontFamily;
+  fontSize: number;
+}
 
 export interface FormTheme {
   primaryColor: string;
   backgroundColor: string;
   bannerStyle: FormBannerStyle;
   fontFamily: FormFontFamily;
+  // Independent typography controls for Header, Question, and Text
+  headerStyle?: FormTypographyStyle;
+  questionStyle?: FormTypographyStyle;
+  textStyle?: FormTypographyStyle;
+  // Optional cropped header image + extracted palette suggestions
+  headerImageUrl?: string | null;
+  headerImageCropY?: number; // 0..100 vertical focal point percentage
+  headerImageZoom?: number; // 1..2.5 zoom multiplier
+  suggestedPalette?: string[];
+}
+
+export interface FormPublishConfig {
+  published: boolean;
+  publishedVersion: number;
+  publishedAt?: number | null;
+  shortSlug?: string | null;
+  closedMessage?: string;
+  closeAt?: number | null; // epoch ms
+  maxResponses?: number | null;
+  responderAccess?: 'anyone' | 'restricted';
+  allowedResponders?: string[];
 }
 
 export interface FormSettings {
@@ -34,11 +67,17 @@ export interface FormSettings {
   collectEmail: boolean;
   limitOneResponse: boolean;
   allowResponseEdit: boolean;
+  // Extended publishing controls
+  closedMessage?: string;
+  closeAt?: number | null;
+  maxResponses?: number | null;
 }
 
 export interface FormOption {
   id: string;
   label: string;
+  imageUrl?: string | null;
+  isOther?: boolean;
   goToSectionId?: string | null; // section id, '__SUBMIT__', or null for next section
 }
 
@@ -48,6 +87,8 @@ export type FormValidationKind =
   | 'url'
   | 'number'
   | 'integer'
+  | 'text_contains'
+  | 'text_not_contains'
   | 'length'
   | 'regex'
   | 'checkbox_count';
@@ -58,6 +99,12 @@ export interface FormValidation {
   max?: number | null;
   pattern?: string;
   errorMessage?: string;
+}
+
+export interface FormFileUploadConfig {
+  allowedTypes: string[]; // e.g. ['pdf', 'image', 'doc', 'sheet', 'slide', 'audio', 'video']
+  maxFiles: number; // 1, 5, 10
+  maxSizeMb: number; // 1, 10, 100
 }
 
 export interface FormQuizKey {
@@ -113,12 +160,23 @@ export interface FormQuestion {
   required: boolean;
   shuffleOptions: boolean;
   options?: FormOption[];
+  allowOther?: boolean;
   scaleMin?: number;
   scaleMax?: number;
   scaleMinLabel?: string;
   scaleMaxLabel?: string;
+  ratingIcon?: FormRatingIcon;
+  ratingMax?: number; // 3..10
   gridRows?: string[];
   gridColumns?: string[];
+  limitOnePerColumn?: boolean;
+  requireResponsePerRow?: boolean;
+  timeMode?: 'time' | 'duration';
+  dateIncludeTime?: boolean;
+  dateIncludeYear?: boolean;
+  fileUpload?: FormFileUploadConfig;
+  mediaUrl?: string | null;
+  mediaCaption?: string;
   validation?: FormValidation;
   quiz?: FormQuizKey;
 }
@@ -137,10 +195,21 @@ export interface FormDefinition {
   description: string;
   theme: FormTheme;
   settings: FormSettings;
+  publish?: FormPublishConfig;
   sections: FormSection[];
   questions: FormQuestion[];
   linkedSheetId?: string | null;
   updatedAt: number;
+}
+
+export interface PublishedFormSnapshot {
+  version: number;
+  formId: string;
+  title: string;
+  shortSlug: string;
+  publishedAt: number;
+  publishedBy: string;
+  definition: FormDefinition;
 }
 
 export interface PublicFormQuestion {
@@ -152,12 +221,23 @@ export interface PublicFormQuestion {
   required: boolean;
   shuffleOptions: boolean;
   options?: FormOption[];
+  allowOther?: boolean;
   scaleMin?: number;
   scaleMax?: number;
   scaleMinLabel?: string;
   scaleMaxLabel?: string;
+  ratingIcon?: FormRatingIcon;
+  ratingMax?: number;
   gridRows?: string[];
   gridColumns?: string[];
+  limitOnePerColumn?: boolean;
+  requireResponsePerRow?: boolean;
+  timeMode?: 'time' | 'duration';
+  dateIncludeTime?: boolean;
+  dateIncludeYear?: boolean;
+  fileUpload?: FormFileUploadConfig;
+  mediaUrl?: string | null;
+  mediaCaption?: string;
   validation?: FormValidation;
   points?: number;
 }
@@ -166,6 +246,8 @@ export interface PublicFormDefinition {
   docId: string;
   title: string;
   schemaVersion: number;
+  publishedVersion?: number;
+  shortSlug?: string | null;
   description: string;
   theme: FormTheme;
   settings: Omit<FormSettings, 'showCorrectAnswers' | 'showMissedQuestions'> & {
@@ -175,6 +257,8 @@ export interface PublicFormDefinition {
   sections: FormSection[];
   questions: PublicFormQuestion[];
   alreadySubmitted?: boolean;
+  closedReason?: 'manual' | 'deadline' | 'max_responses' | 'unpublished' | null;
+  closedMessage?: string;
 }
 
 export type FormAnswerValue = string | string[] | Record<string, string | string[]> | null;

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -7,19 +7,26 @@ import {
   ChevronDown,
   Circle,
   Copy,
+  FileUp,
   GitBranch,
   GripHorizontal,
+  Heart,
+  ImagePlus,
   KeyRound,
   MoreVertical,
   Plus,
   ShieldCheck,
   Shuffle,
+  Star,
+  ThumbsUp,
   Trash2,
+  Video,
   X,
 } from 'lucide-react';
 import type {
   FormQuestion,
   FormQuestionType,
+  FormRatingIcon,
   FormSection,
   FormValidationKind,
 } from '../../lib/forms/types';
@@ -28,11 +35,13 @@ import {
   SUBMIT_SENTINEL,
   deriveSoftTint,
   isChoiceType,
+  isContentBlockType,
   isGridType,
   isSafeRegexPattern,
   isTextType,
   makeFormId,
 } from '../../lib/forms/engine';
+import { sanitizeMediaSrc, toSafeVideoEmbedUrl } from '../../lib/forms/themeUtils';
 import { ExpressiveSelect } from '../expressive/ExpressiveSelect';
 import { FormSwitch } from './FormBanner';
 
@@ -59,6 +68,8 @@ const VALIDATION_OPTIONS_TEXT: { value: FormValidationKind; label: string }[] = 
   { value: 'url', label: 'Valid web URL' },
   { value: 'number', label: 'Number' },
   { value: 'integer', label: 'Whole number' },
+  { value: 'text_contains', label: 'Text contains' },
+  { value: 'text_not_contains', label: 'Text does not contain' },
   { value: 'length', label: 'Character length' },
   { value: 'regex', label: 'Regular expression' },
 ];
@@ -67,6 +78,47 @@ const VALIDATION_OPTIONS_CHECKBOX: { value: FormValidationKind; label: string }[
   { value: 'none', label: 'No validation' },
   { value: 'checkbox_count', label: 'Selection count' },
 ];
+
+const FILE_TYPE_CHOICES: { id: string; label: string }[] = [
+  { id: 'pdf', label: 'PDF' },
+  { id: 'image', label: 'Image' },
+  { id: 'doc', label: 'Document' },
+  { id: 'sheet', label: 'Spreadsheet' },
+  { id: 'slide', label: 'Presentation' },
+  { id: 'audio', label: 'Audio' },
+  { id: 'video', label: 'Video' },
+];
+
+const RATING_ICON_OPTIONS: { value: FormRatingIcon; label: string }[] = [
+  { value: 'star', label: 'Stars' },
+  { value: 'heart', label: 'Hearts' },
+  { value: 'thumb', label: 'Thumbs' },
+];
+
+function RatingGlyph({ icon, className }: { icon: FormRatingIcon; className?: string }) {
+  if (icon === 'heart') return <Heart className={className} />;
+  if (icon === 'thumb') return <ThumbsUp className={className} />;
+  return <Star className={className} />;
+}
+
+function readRasterImageFile(file: File): Promise<string | null> {
+  return new Promise((resolve) => {
+    if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) {
+      resolve(null);
+      return;
+    }
+    if (file.size > 1_200_000) {
+      resolve(null);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      resolve(typeof reader.result === 'string' ? sanitizeMediaSrc(reader.result) : null);
+    };
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(file);
+  });
+}
 
 export function FormQuestionCard({
   question,
@@ -93,8 +145,14 @@ export function FormQuestionCard({
     Boolean(question.options?.some((o) => Boolean(o.goToSectionId))),
   );
   const [answerKeyOpen, setAnswerKeyOpen] = useState(false);
+  const [imageTargetOptId, setImageTargetOptId] = useState<string | null>(null);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [videoDraft, setVideoDraft] = useState(question.mediaUrl ?? '');
+  const optionImgInputRef = useRef<HTMLInputElement>(null);
+  const blockImgInputRef = useRef<HTMLInputElement>(null);
 
   const softTint = deriveSoftTint(primaryColor);
+  const isContentBlock = isContentBlockType(question.type);
 
   const branchOptions = [
     { value: '', label: 'Continue to next section' },
@@ -115,6 +173,20 @@ export function FormQuestionCard({
       next.scaleMinLabel = next.scaleMinLabel ?? '';
       next.scaleMaxLabel = next.scaleMaxLabel ?? '';
     }
+    if (nextType === 'rating') {
+      next.ratingIcon = next.ratingIcon ?? 'star';
+      next.ratingMax = next.ratingMax ?? 5;
+    }
+    if (nextType === 'file_upload') {
+      next.fileUpload = next.fileUpload ?? {
+        allowedTypes: ['pdf', 'image'],
+        maxFiles: 1,
+        maxSizeMb: 10,
+      };
+    }
+    if (nextType === 'time') {
+      next.timeMode = next.timeMode ?? 'time';
+    }
     if (isGridType(nextType)) {
       if (!next.gridRows || next.gridRows.length === 0) next.gridRows = ['Row 1', 'Row 2'];
       if (!next.gridColumns || next.gridColumns.length === 0) next.gridColumns = ['Column 1', 'Column 2', 'Column 3'];
@@ -129,7 +201,7 @@ export function FormQuestionCard({
     onChange(next);
   };
 
-  const updateOption = (optId: string, patch: Partial<{ label: string; goToSectionId: string | null }>) => {
+  const updateOption = (optId: string, patch: Partial<{ label: string; imageUrl: string | null; goToSectionId: string | null }>) => {
     onChange({
       ...question,
       options: (question.options ?? []).map((o) => (o.id === optId ? { ...o, ...patch } : o)),
@@ -192,6 +264,229 @@ export function FormQuestionCard({
     question.validation?.kind === 'regex' && question.validation.pattern
       ? isSafeRegexPattern(question.validation.pattern)
       : null;
+
+  // Content blocks: title_block, image_block, video_block
+  if (isContentBlock) {
+    const safeBlockImg = question.type === 'image_block' ? sanitizeMediaSrc(question.mediaUrl) : null;
+    const safeEmbedVideo = question.type === 'video_block' ? toSafeVideoEmbedUrl(question.mediaUrl ?? '') : null;
+
+    return (
+      <div
+        data-testid={`form-question-card-${question.id}`}
+        onClick={() => {
+          if (!active) onActivate();
+        }}
+        className={`group relative bg-white rounded-[8px] border transition-shadow ${
+          active ? 'border-[#C7B8E8] shadow-[0_2px_10px_rgba(32,33,36,0.12)]' : 'border-[#DADCE0] hover:shadow-[0_1px_4px_rgba(32,33,36,0.08)]'
+        }`}
+        style={active ? { borderTopWidth: '3px', borderTopColor: primaryColor } : undefined}
+      >
+        <div
+          {...dragHandleProps}
+          className={`flex justify-center pt-1.5 pb-0.5 cursor-grab active:cursor-grabbing ${
+            active ? 'opacity-70' : 'opacity-0 group-hover:opacity-50'
+          } transition-opacity`}
+          title="Drag to reorder"
+        >
+          <GripHorizontal className="w-4 h-4 text-[#9AA0A6]" />
+        </div>
+        <div className="px-4 sm:px-6 pb-5 pt-1 space-y-3">
+          {active ? (
+            <>
+              <input
+                type="text"
+                value={question.title}
+                onChange={(e) => onChange({ ...question, title: e.target.value })}
+                placeholder={question.type === 'title_block' ? 'Title' : question.type === 'image_block' ? 'Image title' : 'Video title'}
+                className="w-full px-3 py-2 bg-[#F8F9FA] border-b border-[#DADCE0] text-[15px] font-medium text-[#202124] outline-none rounded-t-[4px]"
+                style={{ borderBottomColor: primaryColor }}
+              />
+              {question.type === 'title_block' && (
+                <textarea
+                  rows={2}
+                  value={question.description}
+                  onChange={(e) => onChange({ ...question, description: e.target.value })}
+                  placeholder="Description (optional)"
+                  className="w-full px-2 py-1.5 border-b border-[#E0E0E0] text-[13px] text-[#5F6368] outline-none resize-y"
+                />
+              )}
+              {question.type === 'image_block' && (
+                <div className="space-y-2.5">
+                  <input
+                    ref={blockImgInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      const src = await readRasterImageFile(file);
+                      if (!src) {
+                        setMediaError('Use a PNG, JPG, WebP, or GIF under 1.2 MB.');
+                        return;
+                      }
+                      setMediaError(null);
+                      onChange({ ...question, mediaUrl: src });
+                    }}
+                  />
+                  {safeBlockImg ? (
+                    <div className="relative rounded-lg overflow-hidden border border-[#E0E0E0] bg-[#F8F9FA]">
+                      <img src={safeBlockImg} alt={question.mediaCaption || question.title || 'Form image'} className="w-full max-h-72 object-contain mx-auto" />
+                      <button
+                        type="button"
+                        onClick={() => onChange({ ...question, mediaUrl: null })}
+                        aria-label="Remove image"
+                        className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/60 text-white flex items-center justify-center hover:bg-black/80 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => blockImgInputRef.current?.click()}
+                        className="h-9 px-3.5 rounded-lg border border-[#DADCE0] text-[13px] font-medium text-[#3C4043] hover:bg-[#F8F9FA] inline-flex items-center gap-2 cursor-pointer"
+                      >
+                        <ImagePlus className="w-4 h-4" /> Upload image
+                      </button>
+                      <input
+                        type="url"
+                        placeholder="or paste image URL (https://...)"
+                        onBlur={(e) => {
+                          const raw = e.target.value.trim();
+                          if (!raw) return;
+                          const safe = sanitizeMediaSrc(raw);
+                          if (!safe) {
+                            setMediaError('Enter a valid https:// image URL.');
+                          } else {
+                            setMediaError(null);
+                            onChange({ ...question, mediaUrl: safe });
+                          }
+                        }}
+                        className="flex-1 min-w-[200px] h-9 px-3 rounded-lg border border-[#DADCE0] text-[13px] outline-none"
+                      />
+                    </div>
+                  )}
+                  <input
+                    type="text"
+                    value={question.mediaCaption ?? ''}
+                    onChange={(e) => onChange({ ...question, mediaCaption: e.target.value })}
+                    placeholder="Caption / hover text (optional)"
+                    className="w-full px-1 py-1 border-b border-[#E0E0E0] text-[12.5px] text-[#5F6368] outline-none"
+                  />
+                  {mediaError && <p className="text-[12px] text-[#D93025]">{mediaError}</p>}
+                </div>
+              )}
+              {question.type === 'video_block' && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center gap-2">
+                    <Video className="w-4 h-4 text-[#5F6368] shrink-0" />
+                    <input
+                      type="url"
+                      value={videoDraft}
+                      onChange={(e) => setVideoDraft(e.target.value)}
+                      onBlur={() => {
+                        const raw = videoDraft.trim();
+                        if (!raw) {
+                          setMediaError(null);
+                          onChange({ ...question, mediaUrl: null });
+                          return;
+                        }
+                        const safe = toSafeVideoEmbedUrl(raw);
+                        if (!safe) {
+                          setMediaError('Paste a valid YouTube or Vimeo video URL.');
+                        } else {
+                          setMediaError(null);
+                          onChange({ ...question, mediaUrl: safe });
+                        }
+                      }}
+                      placeholder="https://www.youtube.com/watch?v=... or https://vimeo.com/..."
+                      className="flex-1 h-9 px-3 rounded-lg border border-[#DADCE0] text-[13px] outline-none"
+                    />
+                  </div>
+                  {safeEmbedVideo && (
+                    <div className="aspect-video w-full rounded-lg overflow-hidden border border-[#E0E0E0] bg-black">
+                      <iframe
+                        src={safeEmbedVideo}
+                        title={question.title || 'Embedded video'}
+                        className="w-full h-full"
+                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                        allowFullScreen
+                      />
+                    </div>
+                  )}
+                  <input
+                    type="text"
+                    value={question.mediaCaption ?? ''}
+                    onChange={(e) => onChange({ ...question, mediaCaption: e.target.value })}
+                    placeholder="Caption (optional)"
+                    className="w-full px-1 py-1 border-b border-[#E0E0E0] text-[12.5px] text-[#5F6368] outline-none"
+                  />
+                  {mediaError && <p className="text-[12px] text-[#D93025]">{mediaError}</p>}
+                </div>
+              )}
+              <div className="pt-2.5 border-t border-[#E8EAED] flex items-center justify-end gap-1">
+                <button
+                  type="button"
+                  disabled={!canMoveUp}
+                  onClick={onMoveUp}
+                  aria-label="Move block up"
+                  className="w-8 h-8 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] disabled:opacity-30 cursor-pointer"
+                >
+                  <ArrowUp className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={!canMoveDown}
+                  onClick={onMoveDown}
+                  aria-label="Move block down"
+                  className="w-8 h-8 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] disabled:opacity-30 cursor-pointer"
+                >
+                  <ArrowDown className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onDuplicate}
+                  aria-label="Duplicate block"
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] cursor-pointer"
+                >
+                  <Copy className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onDelete}
+                  aria-label="Delete block"
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#FCE8E6] hover:text-[#D93025] cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="space-y-2">
+              <div className="text-[16px] font-medium text-[#202124]">
+                {question.title || (question.type === 'title_block' ? 'Untitled title' : question.type === 'image_block' ? 'Image' : 'Video')}
+              </div>
+              {question.type === 'title_block' && question.description && (
+                <p className="text-[13px] text-[#5F6368]">{question.description}</p>
+              )}
+              {question.type === 'image_block' && safeBlockImg && (
+                <img src={safeBlockImg} alt={question.mediaCaption || question.title} className="max-h-56 rounded-md border border-[#E0E0E0] object-contain" />
+              )}
+              {question.type === 'video_block' && safeEmbedVideo && (
+                <div className="text-[12.5px] text-[#5F6368] inline-flex items-center gap-1.5 bg-[#F8F9FA] px-2.5 py-1 rounded">
+                  <Video className="w-3.5 h-3.5" /> Embedded video attached
+                </div>
+              )}
+              {question.mediaCaption && <p className="text-[12px] text-[#5F6368]">{question.mediaCaption}</p>}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -472,78 +767,168 @@ export function FormQuestionCard({
           /* Normal preview / option editor body */
           <div className="space-y-2.5">
             {isChoiceType(question.type) && (
-              <div className="space-y-2">
-                {(question.options ?? []).map((opt, idx) => (
-                  <div key={opt.id} className="flex flex-col sm:flex-row sm:items-center gap-2">
-                    <div className="flex items-center gap-2.5 flex-1 min-w-0">
-                      {question.type === 'multiple_choice' ? (
-                        <Circle className="w-4 h-4 text-[#9AA0A6] shrink-0" />
-                      ) : question.type === 'checkboxes' ? (
-                        <CheckSquare className="w-4 h-4 text-[#9AA0A6] shrink-0" />
-                      ) : (
-                        <span className="text-[13px] text-[#5F6368] w-4 text-right tabular-nums shrink-0">
-                          {idx + 1}.
-                        </span>
-                      )}
-                      {active ? (
-                        <input
-                          type="text"
-                          value={opt.label}
-                          onChange={(e) => updateOption(opt.id, { label: e.target.value })}
-                          className="flex-1 min-w-0 py-1 border-b border-transparent hover:border-[#DADCE0] focus:border-[#673AB7] text-[14px] text-[#202124] outline-none"
-                        />
-                      ) : (
-                        <span className="text-[14px] text-[#3C4043] truncate">{opt.label}</span>
-                      )}
-                      {isQuiz && (question.quiz?.correctAnswers ?? []).includes(opt.label) && (
-                        <Check
-                          className="w-4 h-4 text-[#1E8E3E] shrink-0"
-                          aria-label="Correct answer"
-                        />
-                      )}
-                      {!active && (question.type === 'multiple_choice' || question.type === 'dropdown') && describeBranchTarget(opt.goToSectionId) && (
-                        <span className="text-[11px] text-[#5F6368] bg-[#F1F3F4] px-2 py-0.5 rounded shrink-0">
-                          → {describeBranchTarget(opt.goToSectionId)}
-                        </span>
-                      )}
-                      {active && (question.options?.length ?? 0) > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => removeOption(opt.id)}
-                          aria-label="Remove option"
-                          className="w-7 h-7 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] shrink-0 cursor-pointer"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
+              <div className="space-y-2.5">
+                <input
+                  ref={optionImgInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    const target = imageTargetOptId;
+                    setImageTargetOptId(null);
+                    if (!file || !target) return;
+                    const src = await readRasterImageFile(file);
+                    if (!src) {
+                      setMediaError('Option image must be PNG/JPG/WebP/GIF under 1.2 MB.');
+                      return;
+                    }
+                    setMediaError(null);
+                    updateOption(target, { imageUrl: src });
+                  }}
+                />
+                {(question.options ?? []).map((opt, idx) => {
+                  const safeOptImg = sanitizeMediaSrc(opt.imageUrl);
+                  return (
+                    <div key={opt.id} className="space-y-1.5">
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                        <div className="flex items-center gap-2.5 flex-1 min-w-0">
+                          {question.type === 'multiple_choice' ? (
+                            <Circle className="w-4 h-4 text-[#9AA0A6] shrink-0" />
+                          ) : question.type === 'checkboxes' ? (
+                            <CheckSquare className="w-4 h-4 text-[#9AA0A6] shrink-0" />
+                          ) : (
+                            <span className="text-[13px] text-[#5F6368] w-4 text-right tabular-nums shrink-0">
+                              {idx + 1}.
+                            </span>
+                          )}
+                          {active ? (
+                            <input
+                              type="text"
+                              value={opt.label}
+                              onChange={(e) => updateOption(opt.id, { label: e.target.value })}
+                              className="flex-1 min-w-0 py-1 border-b border-transparent hover:border-[#DADCE0] focus:border-[#673AB7] text-[14px] text-[#202124] outline-none"
+                            />
+                          ) : (
+                            <span className="text-[14px] text-[#3C4043] truncate">{opt.label}</span>
+                          )}
+                          {isQuiz && (question.quiz?.correctAnswers ?? []).includes(opt.label) && (
+                            <Check
+                              className="w-4 h-4 text-[#1E8E3E] shrink-0"
+                              aria-label="Correct answer"
+                            />
+                          )}
+                          {!active && (question.type === 'multiple_choice' || question.type === 'dropdown') && describeBranchTarget(opt.goToSectionId) && (
+                            <span className="text-[11px] text-[#5F6368] bg-[#F1F3F4] px-2 py-0.5 rounded shrink-0">
+                              → {describeBranchTarget(opt.goToSectionId)}
+                            </span>
+                          )}
+                          {active && question.type !== 'dropdown' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setImageTargetOptId(opt.id);
+                                optionImgInputRef.current?.click();
+                              }}
+                              title="Add image to option"
+                              aria-label={`Add image to ${opt.label}`}
+                              className="w-7 h-7 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] shrink-0 cursor-pointer"
+                            >
+                              <ImagePlus className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {active && (question.options?.length ?? 0) > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => removeOption(opt.id)}
+                              aria-label="Remove option"
+                              className="w-7 h-7 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] shrink-0 cursor-pointer"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+
+                        {active && showBranching && (question.type === 'multiple_choice' || question.type === 'dropdown') && (
+                          <div className="sm:w-52 shrink-0">
+                            <ExpressiveSelect
+                              value={opt.goToSectionId ?? ''}
+                              options={branchOptions}
+                              onChange={(val) => updateOption(opt.id, { goToSectionId: val || null })}
+                              ariaLabel={`Branch destination for ${opt.label}`}
+                              compact
+                              fullWidth
+                              accent={primaryColor}
+                              accentTint={softTint}
+                            />
+                          </div>
+                        )}
+                      </div>
+                      {safeOptImg && (
+                        <div className="ml-6 relative inline-block rounded-md border border-[#E0E0E0] overflow-hidden bg-[#F8F9FA]">
+                          <img src={safeOptImg} alt={opt.label} className="max-h-24 max-w-[180px] object-contain" />
+                          {active && (
+                            <button
+                              type="button"
+                              onClick={() => updateOption(opt.id, { imageUrl: null })}
+                              aria-label="Remove option image"
+                              className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/60 text-white flex items-center justify-center hover:bg-black/80 cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
-
-                    {active && showBranching && (question.type === 'multiple_choice' || question.type === 'dropdown') && (
-                      <div className="sm:w-52 shrink-0">
-                        <ExpressiveSelect
-                          value={opt.goToSectionId ?? ''}
-                          options={branchOptions}
-                          onChange={(val) => updateOption(opt.id, { goToSectionId: val || null })}
-                          ariaLabel={`Branch destination for ${opt.label}`}
-                          compact
-                          fullWidth
-                          accent={primaryColor}
-                          accentTint={softTint}
-                        />
-                      </div>
+                  );
+                })}
+                {question.allowOther && (question.type === 'multiple_choice' || question.type === 'checkboxes') && (
+                  <div className="flex items-center gap-2.5 text-[14px] text-[#5F6368]">
+                    {question.type === 'multiple_choice' ? (
+                      <Circle className="w-4 h-4 text-[#9AA0A6] shrink-0" />
+                    ) : (
+                      <CheckSquare className="w-4 h-4 text-[#9AA0A6] shrink-0" />
+                    )}
+                    <span className="border-b border-dotted border-[#9AA0A6] flex-1 max-w-[180px]">Other:</span>
+                    {active && (
+                      <button
+                        type="button"
+                        onClick={() => onChange({ ...question, allowOther: false })}
+                        aria-label="Remove Other option"
+                        className="w-7 h-7 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
                     )}
                   </div>
-                ))}
-                {active && (
-                  <button
-                    type="button"
-                    onClick={addOption}
-                    className="inline-flex items-center gap-2 text-[13.5px] text-[#5F6368] hover:text-[#202124] py-1 cursor-pointer"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Add option</span>
-                  </button>
                 )}
+                {active && (
+                  <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={addOption}
+                      className="inline-flex items-center gap-2 text-[13.5px] text-[#5F6368] hover:text-[#202124] py-1 cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Add option</span>
+                    </button>
+                    {(question.type === 'multiple_choice' || question.type === 'checkboxes') && !question.allowOther && (
+                      <>
+                        <span className="text-[13px] text-[#80868B]">or</span>
+                        <button
+                          type="button"
+                          onClick={() => onChange({ ...question, allowOther: true })}
+                          className="text-[13.5px] font-medium hover:underline py-1 cursor-pointer"
+                          style={{ color: primaryColor }}
+                        >
+                          add &ldquo;Other&rdquo;
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+                {mediaError && <p className="text-[12px] text-[#D93025]">{mediaError}</p>}
               </div>
             )}
 
@@ -559,15 +944,191 @@ export function FormQuestionCard({
               </div>
             )}
 
+            {question.type === 'file_upload' && (
+              <div className="space-y-3 rounded-lg border border-[#E0E0E0] bg-[#FAFAFC] p-3.5">
+                <div className="flex items-center gap-2 text-[13px] text-[#3C4043] font-medium">
+                  <FileUp className="w-4 h-4" style={{ color: primaryColor }} />
+                  <span>File upload settings</span>
+                </div>
+                {active ? (
+                  <div className="space-y-3">
+                    <div className="space-y-1.5">
+                      <div className="text-[12px] text-[#5F6368]">Allow only specific file types</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {FILE_TYPE_CHOICES.map((ft) => {
+                          const current = question.fileUpload?.allowedTypes ?? ['pdf', 'image'];
+                          const selected = current.includes(ft.id);
+                          return (
+                            <button
+                              key={ft.id}
+                              type="button"
+                              onClick={() => {
+                                const nextTypes = selected
+                                  ? current.filter((t) => t !== ft.id)
+                                  : [...current, ft.id];
+                                onChange({
+                                  ...question,
+                                  fileUpload: {
+                                    allowedTypes: nextTypes.length > 0 ? nextTypes : ['any'],
+                                    maxFiles: question.fileUpload?.maxFiles ?? 1,
+                                    maxSizeMb: question.fileUpload?.maxSizeMb ?? 10,
+                                  },
+                                });
+                              }}
+                              className={`px-2.5 py-1 rounded-full border text-[12px] transition-colors cursor-pointer ${
+                                selected ? 'text-white border-transparent font-medium' : 'bg-white border-[#DADCE0] text-[#3C4043] hover:bg-[#F1F3F4]'
+                              }`}
+                              style={selected ? { backgroundColor: primaryColor } : undefined}
+                            >
+                              {ft.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <div className="text-[12px] text-[#5F6368]">Maximum number of files</div>
+                        <ExpressiveSelect
+                          value={String(question.fileUpload?.maxFiles ?? 1)}
+                          options={[
+                            { value: '1', label: '1 file' },
+                            { value: '5', label: '5 files' },
+                            { value: '10', label: '10 files' },
+                          ]}
+                          onChange={(v) => onChange({
+                            ...question,
+                            fileUpload: {
+                              allowedTypes: question.fileUpload?.allowedTypes ?? ['pdf', 'image'],
+                              maxFiles: Number(v) || 1,
+                              maxSizeMb: question.fileUpload?.maxSizeMb ?? 10,
+                            },
+                          })}
+                          compact
+                          fullWidth
+                          accent={primaryColor}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="text-[12px] text-[#5F6368]">Maximum file size</div>
+                        <ExpressiveSelect
+                          value={String(question.fileUpload?.maxSizeMb ?? 10)}
+                          options={[
+                            { value: '1', label: '1 MB' },
+                            { value: '10', label: '10 MB' },
+                            { value: '100', label: '100 MB' },
+                          ]}
+                          onChange={(v) => onChange({
+                            ...question,
+                            fileUpload: {
+                              allowedTypes: question.fileUpload?.allowedTypes ?? ['pdf', 'image'],
+                              maxFiles: question.fileUpload?.maxFiles ?? 1,
+                              maxSizeMb: Number(v) || 10,
+                            },
+                          })}
+                          compact
+                          fullWidth
+                          accent={primaryColor}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[12.5px] text-[#5F6368]">
+                    Accepts {(question.fileUpload?.allowedTypes ?? ['any']).join(', ').toUpperCase()} · up to {question.fileUpload?.maxFiles ?? 1} file(s), {question.fileUpload?.maxSizeMb ?? 10} MB max
+                  </p>
+                )}
+              </div>
+            )}
+
+            {question.type === 'rating' && (
+              <div className="space-y-3">
+                {active && (
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="w-28">
+                      <ExpressiveSelect<FormRatingIcon>
+                        value={question.ratingIcon ?? 'star'}
+                        options={RATING_ICON_OPTIONS}
+                        onChange={(ratingIcon) => onChange({ ...question, ratingIcon })}
+                        compact
+                        fullWidth
+                        accent={primaryColor}
+                      />
+                    </div>
+                    <div className="w-24">
+                      <ExpressiveSelect
+                        value={String(question.ratingMax ?? 5)}
+                        options={['3', '4', '5', '6', '7', '8', '9', '10'].map((n) => ({ value: n, label: `${n} max` }))}
+                        onChange={(v) => onChange({ ...question, ratingMax: Number(v) || 5 })}
+                        compact
+                        fullWidth
+                        accent={primaryColor}
+                      />
+                    </div>
+                  </div>
+                )}
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  {Array.from({ length: question.ratingMax ?? 5 }, (_, i) => i + 1).map((n) => (
+                    <div key={n} className="flex flex-col items-center gap-1 text-[#9AA0A6]">
+                      <span className="text-[11px] tabular-nums">{n}</span>
+                      <RatingGlyph icon={question.ratingIcon ?? 'star'} className="w-5 h-5" />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {question.type === 'date' && (
-              <div className="w-48 border-b border-dotted border-[#9AA0A6] py-1.5 text-[13.5px] text-[#80868B]">
-                YYYY-MM-DD
+              <div className="space-y-2">
+                <div className="w-52 border-b border-dotted border-[#9AA0A6] py-1.5 text-[13.5px] text-[#80868B]">
+                  {question.dateIncludeYear === false ? 'MM / DD' : 'YYYY / MM / DD'}
+                  {question.dateIncludeTime ? '  HH:MM' : ''}
+                </div>
+                {active && (
+                  <div className="flex flex-wrap items-center gap-4 pt-1 text-[12.5px] text-[#3C4043]">
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <FormSwitch
+                        checked={Boolean(question.dateIncludeTime)}
+                        onChange={(v) => onChange({ ...question, dateIncludeTime: v })}
+                        label="Include time"
+                        accent={primaryColor}
+                      />
+                      <span>Include time</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <FormSwitch
+                        checked={question.dateIncludeYear !== false}
+                        onChange={(v) => onChange({ ...question, dateIncludeYear: v })}
+                        label="Include year"
+                        accent={primaryColor}
+                      />
+                      <span>Include year</span>
+                    </label>
+                  </div>
+                )}
               </div>
             )}
 
             {question.type === 'time' && (
-              <div className="w-36 border-b border-dotted border-[#9AA0A6] py-1.5 text-[13.5px] text-[#80868B]">
-                HH:MM
+              <div className="space-y-2">
+                <div className="w-40 border-b border-dotted border-[#9AA0A6] py-1.5 text-[13.5px] text-[#80868B]">
+                  {question.timeMode === 'duration' ? 'HH : MM : SS' : 'HH : MM'}
+                </div>
+                {active && (
+                  <div className="w-40 pt-1">
+                    <ExpressiveSelect<'time' | 'duration'>
+                      value={question.timeMode ?? 'time'}
+                      options={[
+                        { value: 'time', label: 'Time of day' },
+                        { value: 'duration', label: 'Duration' },
+                      ]}
+                      onChange={(timeMode) => onChange({ ...question, timeMode })}
+                      compact
+                      fullWidth
+                      accent={primaryColor}
+                    />
+                  </div>
+                )}
               </div>
             )}
 
@@ -724,6 +1285,28 @@ export function FormQuestionCard({
                     </button>
                   )}
                 </div>
+                {active && (
+                  <div className="sm:col-span-2 flex flex-wrap items-center gap-5 pt-2 border-t border-[#ECEEF1] text-[12.5px] text-[#3C4043]">
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <FormSwitch
+                        checked={Boolean(question.requireResponsePerRow ?? question.required)}
+                        onChange={(v) => onChange({ ...question, requireResponsePerRow: v, required: v })}
+                        label="Require a response in each row"
+                        accent={primaryColor}
+                      />
+                      <span>Require a response in each row</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <FormSwitch
+                        checked={Boolean(question.limitOnePerColumn)}
+                        onChange={(v) => onChange({ ...question, limitOnePerColumn: v })}
+                        label="Limit to one response per column"
+                        accent={primaryColor}
+                      />
+                      <span>Limit to one response per column</span>
+                    </label>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -813,6 +1396,22 @@ export function FormQuestionCard({
                   className="h-9 px-3 rounded-lg border border-[#DADCE0] text-[13px] tabular-nums outline-none"
                 />
               </div>
+            )}
+
+            {(question.validation?.kind === 'text_contains' ||
+              question.validation?.kind === 'text_not_contains') && (
+              <input
+                type="text"
+                value={question.validation.pattern ?? ''}
+                onChange={(e) =>
+                  onChange({
+                    ...question,
+                    validation: { ...question.validation!, pattern: e.target.value },
+                  })
+                }
+                placeholder={question.validation.kind === 'text_contains' ? 'Text that must appear' : 'Text that must not appear'}
+                className="w-full h-9 px-3 rounded-lg border border-[#DADCE0] text-[13px] outline-none"
+              />
             )}
 
             {question.validation?.kind === 'regex' && (
