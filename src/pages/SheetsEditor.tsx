@@ -46,7 +46,6 @@ import { EditorShell, type EditorCoreActions } from '../components/EditorShell';
 import { CommentsPanel } from '../components/CommentsPanel';
 import { VersionHistoryPanel } from '../components/VersionHistoryPanel';
 import { ShareDialog } from '../components/ShareDialog';
-import { ChartView } from '../components/ChartView';
 import { SheetCanvasGrid } from '../components/sheets/SheetCanvasGrid';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
@@ -62,15 +61,24 @@ import {
   type SheetsNamedRange,
   type SheetsViewSettings,
 } from '../components/sheets/SheetsMenuDialogs';
-import { buildSheetsActions, SHEETS_SUBMENUS } from '../lib/sheets/sheetsActions';
 import {
-  FormulaEngine,
+  ColumnStatsSidebar,
+  PivotTableSidebar,
+  ReactiveChartsSidebar,
+  SlicersSidebar,
+} from '../components/sheets/SheetsSidebars';
+import { buildSheetsActions, SHEETS_SUBMENUS, type PasteSpecialMode } from '../lib/sheets/sheetsActions';
+import {
   addressFromRowCol,
   cellKey,
   formatCellValue,
   parseCellAddress,
   parseRange,
+  type FormulaEngineOptions,
 } from '../lib/sheets/formulaEngine';
+import { useFormulaWorker } from '../lib/sheets/useFormulaWorker';
+import { canonicalizeFormula, localizeFormula } from '../lib/sheets/numberFormat';
+import { computeHiddenRows } from '../lib/sheets/dataTools';
 import {
   applyFunctionCompletion,
   getActiveFunctionCall,
@@ -137,10 +145,13 @@ import type {
   ConditionalRule,
   DocMeta,
   DocRole,
+  FilterView,
+  NamedFunction,
   ProtectedRange,
   SheetChart,
   SheetMergeIdRange,
   SheetMeta,
+  SheetSlicer,
   SyncStatus,
   UserProfile,
 } from '../lib/types';
@@ -326,7 +337,7 @@ function SheetsEditorInner({
     sheet: null,
   });
 
-  const [rightPanel, setRightPanel] = useState<'none' | 'comments' | 'history' | 'charts'>('none');
+  const [rightPanel, setRightPanel] = useState<'none' | 'comments' | 'history' | 'charts' | 'pivot' | 'stats' | 'slicers'>('none');
   const [companionTool, setCompanionTool] = useState<CompanionTool | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [chartModalOpen, setChartModalOpen] = useState(false);
@@ -338,7 +349,27 @@ function SheetsEditorInner({
   const [newChartValues, setNewChartValues] = useState('C2:C7');
   const [activeDialog, setActiveDialog] = useState<SheetsDialogKind>(null);
   const [copiedStyle, setCopiedStyle] = useState<CellStyle | null>(null);
+  const copiedRangeRef = useRef<{
+    r1: number;
+    c1: number;
+    r2: number;
+    c2: number;
+    cells: { dr: number; dc: number; raw: string; evalStr: string; style?: CellStyle; note?: string }[];
+    colWidths: number[];
+    conditionalRules: ConditionalRule[];
+  } | null>(null);
   const [namedRanges, setNamedRanges] = useState<SheetsNamedRange[]>([]);
+  const [namedFunctions, setNamedFunctions] = useState<NamedFunction[]>([]);
+  const filterViewsStorageKey = `workdesk_filter_views_${docId}_${user.email}`;
+  const [filterViews, setFilterViews] = useState<FilterView[]>(() => {
+    try {
+      const raw = localStorage.getItem(filterViewsStorageKey);
+      return raw ? (JSON.parse(raw) as FilterView[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [activeFilterViewId, setActiveFilterViewId] = useState<string | null>(null);
   const [wrapMenuOpen, setWrapMenuOpen] = useState(false);
   const [rotateMenuOpen, setRotateMenuOpen] = useState(false);
   const [statusMetric, setStatusMetric] = useState<StatusBarMetric>('sum');
@@ -356,6 +387,8 @@ function SheetsEditorInner({
       timezone: 'UTC',
       recalcMode: 'change',
       iterativeCalc: false,
+      maxIterations: 50,
+      convergenceThreshold: 0.001,
     };
     try {
       const raw = localStorage.getItem(SHEETS_PREFS_KEY);
@@ -373,7 +406,7 @@ function SheetsEditorInner({
   const wrapMenuRef = useRef<HTMLDivElement | null>(null);
   const rotateMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const toggleRightPanel = (next: 'comments' | 'history' | 'charts') => {
+  const toggleRightPanel = (next: 'comments' | 'history' | 'charts' | 'pivot' | 'stats' | 'slicers') => {
     setRightPanel((prev) => {
       const target = prev === next ? 'none' : next;
       if (target !== 'none') setCompanionTool(null);
@@ -391,11 +424,29 @@ function SheetsEditorInner({
     migrateWorkbookToStableIds(ydoc);
     const proj = projectWorkbook(ydoc);
     const chartsArr = ydoc.getArray<SheetChart>('charts').toArray();
+    const nrArr = ydoc.getArray<SheetsNamedRange>('namedRanges').toArray();
+    const nfArr = ydoc.getArray<NamedFunction>('namedFunctions').toArray();
+    const wbSettings = ydoc.getMap<unknown>('workbookSettings');
 
     workbookProjRef.current = proj;
     setWorkbookProj(proj);
     setSheets(proj.sheets);
     setCharts(chartsArr);
+    setNamedRanges(nrArr);
+    setNamedFunctions(nfArr);
+    if (wbSettings.size > 0) {
+      setViewSettings((prev) => ({
+        ...prev,
+        ...(typeof wbSettings.get('locale') === 'string' ? { locale: wbSettings.get('locale') as string } : {}),
+        ...(typeof wbSettings.get('timezone') === 'string' ? { timezone: wbSettings.get('timezone') as string } : {}),
+        ...(wbSettings.get('recalcMode') === 'change' || wbSettings.get('recalcMode') === 'minute' || wbSettings.get('recalcMode') === 'hour'
+          ? { recalcMode: wbSettings.get('recalcMode') as 'change' | 'minute' | 'hour' }
+          : {}),
+        ...(typeof wbSettings.get('iterativeCalc') === 'boolean' ? { iterativeCalc: wbSettings.get('iterativeCalc') as boolean } : {}),
+        ...(typeof wbSettings.get('maxIterations') === 'number' ? { maxIterations: wbSettings.get('maxIterations') as number } : {}),
+        ...(typeof wbSettings.get('convergenceThreshold') === 'number' ? { convergenceThreshold: wbSettings.get('convergenceThreshold') as number } : {}),
+      }));
+    }
     if (proj.sheets.length > 0 && !proj.sheets.some((s) => s.id === activeSheetId)) {
       setActiveSheetId(proj.sheets[0].id);
     }
@@ -404,11 +455,16 @@ function SheetsEditorInner({
   useEffect(() => {
     const h = getSheetCRDTHandles(ydoc);
     const chartsArr = ydoc.getArray<SheetChart>('charts');
+    const nrArr = ydoc.getArray<SheetsNamedRange>('namedRanges');
+    const nfArr = ydoc.getArray<NamedFunction>('namedFunctions');
+    const wbSettings = ydoc.getMap<unknown>('workbookSettings');
 
     undoManagerRef.current = new Y.UndoManager([
       h.cellsRoot,
       h.sheetsArr,
       chartsArr,
+      nrArr,
+      nfArr,
       h.rowOrderRoot,
       h.colOrderRoot,
       h.colStylesRoot,
@@ -421,6 +477,9 @@ function SheetsEditorInner({
     const onChange = () => syncFromYDoc();
     h.sheetsArr.observeDeep(onChange);
     chartsArr.observeDeep(onChange);
+    nrArr.observeDeep(onChange);
+    nfArr.observeDeep(onChange);
+    wbSettings.observe(onChange);
     h.cellsRoot.observeDeep(onChange);
     h.rowOrderRoot.observeDeep(onChange);
     h.colOrderRoot.observeDeep(onChange);
@@ -446,6 +505,9 @@ function SheetsEditorInner({
     return () => {
       h.sheetsArr.unobserveDeep(onChange);
       chartsArr.unobserveDeep(onChange);
+      nrArr.unobserveDeep(onChange);
+      nfArr.unobserveDeep(onChange);
+      wbSettings.unobserve(onChange);
       h.cellsRoot.unobserveDeep(onChange);
       h.rowOrderRoot.unobserveDeep(onChange);
       h.colOrderRoot.unobserveDeep(onChange);
@@ -458,6 +520,14 @@ function SheetsEditorInner({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ydoc, docId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(filterViewsStorageKey, JSON.stringify(filterViews));
+    } catch {
+      // ignore storage errors
+    }
+  }, [filterViews, filterViewsStorageKey]);
 
   const activeSheet = useMemo(
     () => sheets.find((s) => s.id === activeSheetId) ?? sheets[0] ?? {
@@ -488,10 +558,68 @@ function SheetsEditorInner({
     [workbookProj]
   );
 
-  const formulaEngine = useMemo(
-    () => new FormulaEngine({ sheets: rawBySheetName, defaultSheetName: activeSheet.name }),
-    [rawBySheetName, activeSheet.name]
+  const workerOptions = useMemo<FormulaEngineOptions>(
+    () => ({
+      locale: viewSettings.locale,
+      timezone: viewSettings.timezone,
+      iterativeCalc: viewSettings.iterativeCalc,
+      maxIterations: viewSettings.maxIterations,
+      convergenceThreshold: viewSettings.convergenceThreshold,
+      namedRanges: namedRanges.map((nr) => {
+        const sh = sheets.find((s) => s.id === nr.sheetId);
+        return { name: nr.name, range: nr.range, sheetName: sh?.name ?? activeSheet.name };
+      }),
+      namedFunctions,
+    }),
+    [
+      viewSettings.locale,
+      viewSettings.timezone,
+      viewSettings.iterativeCalc,
+      viewSettings.maxIterations,
+      viewSettings.convergenceThreshold,
+      namedRanges,
+      namedFunctions,
+      sheets,
+      activeSheet.name,
+    ],
   );
+
+  const workerEval = useFormulaWorker(
+    rawBySheetName,
+    activeSheet.name,
+    workerOptions,
+    viewSettings.recalcMode,
+  );
+  const formulaEngine = workerEval.engineFallback;
+  const activeSpillRanges = useMemo(
+    () => workerEval.result.spillRanges.filter((sr) => sr.sheetName === activeSheet.name),
+    [workerEval.result.spillRanges, activeSheet.name],
+  );
+  const getActiveEvalValue = useCallback(
+    (r: number, c: number) => workerEval.getValue(activeSheet.name, r, c),
+    [workerEval, activeSheet.name],
+  );
+  const activeFilterView = useMemo(
+    () => filterViews.find((fv) => fv.id === activeFilterViewId && fv.sheetId === activeSheet.id) ?? null,
+    [filterViews, activeFilterViewId, activeSheet.id],
+  );
+  const hiddenRows = useMemo(() => {
+    const slicers = activeSheet.slicers ?? [];
+    if (!activeFilterView && !slicers.some((s) => s.selectedValues.length > 0)) return undefined;
+    let maxRow = 0;
+    for (const k of Object.keys(activeProjected?.cellsByPos ?? {})) {
+      const r = Number(k.split(':')[0]);
+      if (r > maxRow) maxRow = r;
+    }
+    if (maxRow <= 0) return undefined;
+    return computeHiddenRows(
+      maxRow + 1,
+      (r, c) => formatCellValue(getActiveEvalValue(r, c), 'general'),
+      activeFilterView,
+      slicers,
+      activeSheet.frozenRows > 0 ? activeSheet.frozenRows : 1,
+    );
+  }, [activeSheet.slicers, activeSheet.frozenRows, activeFilterView, activeProjected?.cellsByPos, getActiveEvalValue]);
 
   const activeSheetCells = activeProjected?.cellsByPos ?? {};
   const activeCellKey = cellKey(selected.row, selected.col);
@@ -536,9 +664,10 @@ function SheetsEditorInner({
 
   const compileForStorage = (value: string, sheetId = activeSheet.id): string => {
     if (!value || !value.startsWith('=')) return value;
+    const canonical = canonicalizeFormula(value, viewSettings.locale);
     const proj = workbookProjRef.current;
-    if (!proj) return value;
-    return compileFormulaToTokens(value, proj.workbookAxis, sheetId);
+    if (!proj) return canonical;
+    return compileFormulaToTokens(canonical, proj.workbookAxis, sheetId);
   };
 
   const isPointingMode = useMemo(() => {
@@ -804,7 +933,8 @@ function SheetsEditorInner({
       showSnackbar({ message: prot.description ? `Protected: ${prot.description}` : 'Cell is in a protected range.', tone: 'info' });
       return;
     }
-    const raw = initialText !== undefined ? initialText : (activeCellData?.value ?? '');
+    const baseRaw = initialText !== undefined ? initialText : (activeCellData?.value ?? '');
+    const raw = baseRaw.startsWith('=') ? localizeFormula(baseRaw, viewSettings.locale) : baseRaw;
     editingSourceRef.current = 'cell';
     setEditingSource('cell');
     pointedRefSpanRef.current = null;
@@ -1349,13 +1479,35 @@ function SheetsEditorInner({
     const c1 = Math.min(selected.col, rangeEnd.col);
     const c2 = Math.max(selected.col, rangeEnd.col);
     const matrix: string[][] = [];
+    const cells: { dr: number; dc: number; raw: string; evalStr: string; style?: CellStyle; note?: string }[] = [];
     for (let r = r1; r <= r2; r++) {
       const line: string[] = [];
       for (let c = c1; c <= c2; c++) {
-        line.push(formatCellValue(formulaEngine.evaluateCell(activeSheet.name, r, c), 'general'));
+        const evalStr = formatCellValue(getActiveEvalValue(r, c), 'general');
+        const cellData = activeSheetCells[cellKey(r, c)];
+        line.push(evalStr);
+        cells.push({
+          dr: r - r1,
+          dc: c - c1,
+          raw: cellData?.value ?? '',
+          evalStr,
+          style: cellData?.style ? { ...cellData.style } : undefined,
+          note: cellData?.note,
+        });
       }
       matrix.push(line);
     }
+    const colWidths: number[] = [];
+    for (let c = c1; c <= c2; c++) {
+      colWidths.push(activeSheet.colWidths[c] ?? 116);
+    }
+    const conditionalRules = (activeSheet.conditionalRules ?? []).filter((cr) => {
+      const rng = parseRange(cr.range.includes(':') ? cr.range : `${cr.range}:${cr.range}`);
+      if (!rng) return false;
+      return !(rng.r2 < r1 || rng.r1 > r2 || rng.c2 < c1 || rng.c1 > c2);
+    });
+    copiedRangeRef.current = { r1, c1, r2, c2, cells, colWidths, conditionalRules };
+    if (activeCellData?.style) setCopiedStyle({ ...activeCellData.style });
     navigator.clipboard?.writeText(serializeTsv(matrix)).catch(() => {});
   };
 
@@ -1519,11 +1671,141 @@ function SheetsEditorInner({
     setRightPanel('charts');
   };
 
+  const updateChart = (id: string, patch: Partial<SheetChart>) => {
+    if (!canEdit) return;
+    const chartsArr = ydoc.getArray<SheetChart>('charts');
+    const idx = chartsArr.toArray().findIndex((c) => c.id === id);
+    if (idx === -1) return;
+    ydoc.transact(() => {
+      const cur = chartsArr.get(idx);
+      chartsArr.delete(idx, 1);
+      chartsArr.insert(idx, [{ ...cur, ...patch }]);
+    });
+  };
+
   const deleteChart = (id: string) => {
     if (!canEdit) return;
     const chartsArr = ydoc.getArray<SheetChart>('charts');
     const idx = chartsArr.toArray().findIndex((c) => c.id === id);
     if (idx !== -1) chartsArr.delete(idx, 1);
+  };
+
+  const handleInsertPivotSheet = (
+    name: string,
+    headers: string[],
+    rows: (string | number)[][],
+    totalsRow: (string | number)[],
+  ) => {
+    if (!canEdit) return;
+    const id = `s_piv_${uid('tab')}`;
+    const existingNames = new Set(sheets.map((s) => s.name));
+    let sheetName = name.slice(0, 31);
+    let suffix = 2;
+    while (existingNames.has(sheetName)) {
+      sheetName = `${name.slice(0, 27)} ${suffix++}`;
+    }
+    const h = getSheetCRDTHandles(ydoc);
+    ydoc.transact(() => {
+      createSheetInCRDT(ydoc, {
+        id,
+        name: sheetName,
+        rowCount: Math.max(100, rows.length + 20),
+        colCount: Math.max(26, headers.length + 4),
+        frozenRows: 1,
+        frozenCols: 0,
+        colWidths: {},
+        rowHeights: {},
+      });
+      const sm = ensureYMap<unknown>(h.cellsRoot, id);
+      const rArr = h.rowOrderRoot.get(id)!;
+      const cArr = h.colOrderRoot.get(id)!;
+      headers.forEach((hd, c) => {
+        sm.set(stableCellKey(rArr.get(0), cArr.get(c)), {
+          value: String(hd),
+          style: { bold: true, bg: '#E6F4EA', color: '#0D5524' },
+        });
+      });
+      rows.forEach((row, ri) => {
+        row.forEach((val, c) => {
+          sm.set(stableCellKey(rArr.get(ri + 1), cArr.get(c)), { value: String(val) });
+        });
+      });
+      totalsRow.forEach((val, c) => {
+        sm.set(stableCellKey(rArr.get(rows.length + 1), cArr.get(c)), {
+          value: String(val),
+          style: { bold: true, bg: '#F8FAFD' },
+        });
+      });
+    });
+    setActiveSheetId(id);
+    showSnackbar({ message: `Created pivot table in “${sheetName}”.`, tone: 'success' });
+  };
+
+  const handleAddNamedRange = (name: string, range: string) => {
+    if (!canEdit) return;
+    ydoc.getArray<SheetsNamedRange>('namedRanges').push([
+      { id: uid('nr'), name, range, sheetId: activeSheet.id },
+    ]);
+  };
+
+  const handleDeleteNamedRange = (id: string) => {
+    if (!canEdit) return;
+    const arr = ydoc.getArray<SheetsNamedRange>('namedRanges');
+    const idx = arr.toArray().findIndex((nr) => nr.id === id);
+    if (idx !== -1) arr.delete(idx, 1);
+  };
+
+  const handleAddNamedFunction = (fn: Omit<NamedFunction, 'id'>) => {
+    if (!canEdit) return;
+    ydoc.getArray<NamedFunction>('namedFunctions').push([{ ...fn, id: uid('nf') }]);
+  };
+
+  const handleDeleteNamedFunction = (id: string) => {
+    if (!canEdit) return;
+    const arr = ydoc.getArray<NamedFunction>('namedFunctions');
+    const idx = arr.toArray().findIndex((nf) => nf.id === id);
+    if (idx !== -1) arr.delete(idx, 1);
+  };
+
+  const handleCreateFilterView = (
+    name: string,
+    col: number,
+    operator: FilterView['criteria'][number]['operator'],
+    value: string,
+  ) => {
+    const newView: FilterView = {
+      id: uid('fv'),
+      sheetId: activeSheet.id,
+      name,
+      criteria: [{ col, operator, value }],
+    };
+    setFilterViews((prev) => [...prev, newView]);
+    setActiveFilterViewId(newView.id);
+    showSnackbar({ message: `Private filter view “${name}” activated.`, tone: 'success' });
+  };
+
+  const handleDeleteFilterView = (id: string) => {
+    setFilterViews((prev) => prev.filter((fv) => fv.id !== id));
+    if (activeFilterViewId === id) setActiveFilterViewId(null);
+  };
+
+  const handleAddSlicer = (col: number, title: string) => {
+    if (!canEdit) return;
+    const next: SheetSlicer[] = [
+      ...(activeSheet.slicers ?? []),
+      { id: uid('slc'), sheetId: activeSheet.id, col, title, selectedValues: [] },
+    ];
+    updateSheetMeta(activeSheet.id, { slicers: next });
+  };
+
+  const handleUpdateSlicerValues = (id: string, selectedValues: string[]) => {
+    const next = (activeSheet.slicers ?? []).map((s) => (s.id === id ? { ...s, selectedValues } : s));
+    updateSheetMeta(activeSheet.id, { slicers: next });
+  };
+
+  const handleDeleteSlicer = (id: string) => {
+    const next = (activeSheet.slicers ?? []).filter((s) => s.id !== id);
+    updateSheetMeta(activeSheet.id, { slicers: next });
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1573,8 +1855,13 @@ function SheetsEditorInner({
     return () => window.removeEventListener('mousedown', onOutside);
   }, [statusMenuOpen, wrapMenuOpen, rotateMenuOpen]);
 
-  // Live colored formula references
-  const activeFormulaText = editing ? draftValue : (activeCellData?.value ?? '');
+  // Live colored formula references (localized when editing in non-US locale)
+  const activeRawFormulaText = activeCellData?.value ?? '';
+  const activeFormulaText = editing
+    ? draftValue
+    : activeRawFormulaText.startsWith('=')
+      ? localizeFormula(activeRawFormulaText, viewSettings.locale)
+      : activeRawFormulaText;
   const formulaRefs = useMemo(
     () => (activeFormulaText.startsWith('=') ? extractFormulaReferences(activeFormulaText) : []),
     [activeFormulaText]
@@ -1759,7 +2046,25 @@ function SheetsEditorInner({
 
   const updateViewSettings = useCallback((patch: Partial<SheetsViewSettings>) => {
     setViewSettings((prev) => ({ ...prev, ...patch }));
-  }, []);
+    const sharedKeys: (keyof SheetsViewSettings)[] = [
+      'locale',
+      'timezone',
+      'recalcMode',
+      'iterativeCalc',
+      'maxIterations',
+      'convergenceThreshold',
+    ];
+    if (canEdit && sharedKeys.some((k) => k in patch)) {
+      const wbSettings = ydoc.getMap<unknown>('workbookSettings');
+      ydoc.transact(() => {
+        for (const k of sharedKeys) {
+          if (k in patch && patch[k] !== undefined) {
+            wbSettings.set(k, patch[k]);
+          }
+        }
+      });
+    }
+  }, [canEdit, ydoc]);
 
   const insertColAt = (targetCol: number) => {
     if (!canEdit) return;
@@ -1843,29 +2148,181 @@ function SheetsEditorInner({
       .catch(() => showSnackbar({ message: 'Clipboard blocked by browser.', tone: 'info' }));
   };
 
-  const pasteFormatOnly = () => {
-    if (!canEdit || !copiedStyle) {
-      showSnackbar({ message: 'Copy a styled cell first.', tone: 'info' });
-      return;
-    }
-    applyStyleToSelection(copiedStyle);
-  };
-
-  const pasteTranspose = () => {
+  const handlePasteSpecial = (mode: PasteSpecialMode) => {
     if (!canEdit) return;
-    navigator.clipboard
-      ?.readText()
-      .then((txt) => {
-        const rows = parseTsv(txt);
+    const snap = copiedRangeRef.current;
+    if (mode === 'values') {
+      if (snap) {
+        const h = getSheetCRDTHandles(ydoc);
         ydoc.transact(() => {
-          rows.forEach((row, dr) => {
-            row.forEach((val, dc) => {
-              setCellValue(selected.row + dc, selected.col + dr, val);
+          const sm = ensureYMap<unknown>(h.cellsRoot, activeSheet.id);
+          snap.cells.forEach((cell) => {
+            const { key } = resolveStableKey(activeSheet.id, selected.row + cell.dr, selected.col + cell.dc);
+            const cur = sm.get(key) as CellData | undefined;
+            sm.set(key, {
+              value: cell.evalStr,
+              ...(cur?.style ? { style: cur.style } : {}),
+              ...(cur?.note ? { note: cur.note } : {}),
             });
           });
         });
-      })
-      .catch(() => showSnackbar({ message: 'Clipboard blocked by browser.', tone: 'info' }));
+        showSnackbar({ message: 'Pasted values only.', tone: 'success' });
+      } else {
+        pasteValuesOnly();
+      }
+      return;
+    }
+    if (mode === 'format') {
+      if (snap) {
+        const h = getSheetCRDTHandles(ydoc);
+        ydoc.transact(() => {
+          const sm = ensureYMap<unknown>(h.cellsRoot, activeSheet.id);
+          snap.cells.forEach((cell) => {
+            if (!cell.style) return;
+            const { key } = resolveStableKey(activeSheet.id, selected.row + cell.dr, selected.col + cell.dc);
+            const cur = (sm.get(key) as CellData | undefined) ?? { value: '' };
+            sm.set(key, { ...cur, style: { ...cell.style } });
+          });
+        });
+        showSnackbar({ message: 'Pasted formatting only.', tone: 'success' });
+      } else if (copiedStyle) {
+        applyStyleToSelection(copiedStyle);
+      } else {
+        showSnackbar({ message: 'Copy a styled cell first.', tone: 'info' });
+      }
+      return;
+    }
+    if (mode === 'formula') {
+      if (!snap) {
+        pasteSelection();
+        return;
+      }
+      const h = getSheetCRDTHandles(ydoc);
+      ydoc.transact(() => {
+        const sm = ensureYMap<unknown>(h.cellsRoot, activeSheet.id);
+        snap.cells.forEach((cell) => {
+          const { key } = resolveStableKey(activeSheet.id, selected.row + cell.dr, selected.col + cell.dc);
+          const cur = sm.get(key) as CellData | undefined;
+          sm.set(key, {
+            value: compileForStorage(cell.raw, activeSheet.id),
+            ...(cur?.style ? { style: cur.style } : {}),
+            ...(cur?.note ? { note: cur.note } : {}),
+          });
+        });
+      });
+      showSnackbar({ message: 'Pasted formulas only.', tone: 'success' });
+      return;
+    }
+    if (mode === 'conditional') {
+      if (!snap || snap.conditionalRules.length === 0) {
+        showSnackbar({ message: 'No conditional formatting rules in copied range.', tone: 'info' });
+        return;
+      }
+      const cloned: ConditionalRule[] = snap.conditionalRules.map((rule) => ({
+        ...rule,
+        id: uid('cf'),
+        range: selectionAddr,
+        r1Id: activeProjected?.axis.rowIds[selR1],
+        c1Id: activeProjected?.axis.colIds[selC1],
+        r2Id: activeProjected?.axis.rowIds[selR2],
+        c2Id: activeProjected?.axis.colIds[selC2],
+      }));
+      updateSheetMeta(activeSheet.id, {
+        conditionalRules: [...(activeSheet.conditionalRules ?? []), ...cloned],
+      });
+      showSnackbar({ message: 'Pasted conditional formatting.', tone: 'success' });
+      return;
+    }
+    if (mode === 'validation') {
+      if (!snap) {
+        showSnackbar({ message: 'Copy cells with validation first.', tone: 'info' });
+        return;
+      }
+      const h = getSheetCRDTHandles(ydoc);
+      ydoc.transact(() => {
+        const sm = ensureYMap<unknown>(h.cellsRoot, activeSheet.id);
+        snap.cells.forEach((cell) => {
+          if (!cell.style?.validation) return;
+          const { key } = resolveStableKey(activeSheet.id, selected.row + cell.dr, selected.col + cell.dc);
+          const cur = (sm.get(key) as CellData | undefined) ?? { value: '' };
+          sm.set(key, {
+            ...cur,
+            style: { ...cur.style, validation: [...cell.style.validation] },
+          });
+        });
+      });
+      showSnackbar({ message: 'Pasted data validation.', tone: 'success' });
+      return;
+    }
+    if (mode === 'transpose') {
+      if (snap) {
+        ydoc.transact(() => {
+          snap.cells.forEach((cell) => {
+            setCellValue(selected.row + cell.dc, selected.col + cell.dr, cell.raw || cell.evalStr);
+          });
+        });
+        showSnackbar({ message: 'Pasted transposed.', tone: 'success' });
+      } else {
+        navigator.clipboard
+          ?.readText()
+          .then((txt) => {
+            const rows = parseTsv(txt);
+            ydoc.transact(() => {
+              rows.forEach((row, dr) => {
+                row.forEach((val, dc) => {
+                  setCellValue(selected.row + dc, selected.col + dr, val);
+                });
+              });
+            });
+          })
+          .catch(() => showSnackbar({ message: 'Clipboard blocked by browser.', tone: 'info' }));
+      }
+      return;
+    }
+    if (mode === 'colWidths') {
+      if (!snap || snap.colWidths.length === 0) {
+        showSnackbar({ message: 'Copy columns first.', tone: 'info' });
+        return;
+      }
+      const h = getSheetCRDTHandles(ydoc);
+      ydoc.transact(() => {
+        const cArr = ensureAxisArray(h.colOrderRoot, activeSheet.id, selected.col + snap.colWidths.length, deterministicColId);
+        const cwMap = ensureYMap<number>(h.colWidthsRoot, activeSheet.id);
+        snap.colWidths.forEach((w, offset) => {
+          const cId = cArr.get(selected.col + offset);
+          if (cId) cwMap.set(cId, w);
+        });
+      });
+      showSnackbar({ message: 'Pasted column widths.', tone: 'success' });
+      return;
+    }
+    if (mode === 'exceptBorders') {
+      if (!snap) {
+        pasteSelection();
+        return;
+      }
+      const h = getSheetCRDTHandles(ydoc);
+      ydoc.transact(() => {
+        const sm = ensureYMap<unknown>(h.cellsRoot, activeSheet.id);
+        snap.cells.forEach((cell) => {
+          const { key } = resolveStableKey(activeSheet.id, selected.row + cell.dr, selected.col + cell.dc);
+          const cur = (sm.get(key) as CellData | undefined) ?? { value: '' };
+          const styleNoBorders: CellStyle = cell.style ? { ...cell.style } : {};
+          delete styleNoBorders.border;
+          delete styleNoBorders.borders;
+          sm.set(key, {
+            value: compileForStorage(cell.raw, activeSheet.id),
+            style: {
+              ...styleNoBorders,
+              ...(cur.style?.border !== undefined ? { border: cur.style.border } : {}),
+              ...(cur.style?.borders ? { borders: cur.style.borders } : {}),
+            },
+            ...(cell.note ? { note: cell.note } : cur.note ? { note: cur.note } : {}),
+          });
+        });
+      });
+      showSnackbar({ message: 'Pasted all except borders.', tone: 'success' });
+    }
   };
 
   const insertPrebuiltTable = (kind: 'tracker' | 'budget' | 'roster') => {
@@ -2185,12 +2642,16 @@ function SheetsEditorInner({
       } else if (mod && e.altKey && (e.key === 'm' || e.key === 'M')) {
         e.preventDefault();
         toggleRightPanel('comments');
+      } else if (e.shiftKey && e.key === 'F2') {
+        e.preventDefault();
+        setNoteDraft(activeCellData?.note ?? '');
+        setNoteModalOpen(true);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canEdit, selR1, selR2, selC1, selC2, activeSheet.id]);
+  }, [canEdit, selR1, selR2, selC1, selC2, activeSheet.id, activeCellData?.note]);
 
   const coreActions = useMemo<EditorCoreActions>(
     () => ({
@@ -2225,10 +2686,16 @@ function SheetsEditorInner({
         onUpdateSheetMeta: updateSheetMeta,
         onOpenDialog: setActiveDialog,
         onOpenComments: () => toggleRightPanel('comments'),
+        onOpenNote: () => {
+          setNoteDraft(activeCellData?.note ?? '');
+          setNoteModalOpen(true);
+        },
         onOpenCharts: () => toggleRightPanel('charts'),
         onOpenChartModal: () => setChartModalOpen(true),
-        onPasteFormat: pasteFormatOnly,
-        onPasteTranspose: pasteTranspose,
+        onOpenPivot: () => toggleRightPanel('pivot'),
+        onOpenColumnStats: () => toggleRightPanel('stats'),
+        onOpenSlicers: () => toggleRightPanel('slicers'),
+        onPasteSpecial: handlePasteSpecial,
         onClearValues: clearSelection,
         onClearFormatting: clearSelectionFormatting,
         onDeleteRow: deleteRowAt,
@@ -2563,6 +3030,35 @@ function SheetsEditorInner({
         </div>
         )}
 
+        {/* Private Filter View Banner / Cycle Warning */}
+        {(activeFilterView || (workerEval.result.cycles.length > 0 && !viewSettings.iterativeCalc)) && (
+          <div className="no-print px-3 py-1 bg-[#E6F4EA] border-b border-[#CEEAD6] flex items-center justify-between text-xs text-[#0D5524] shrink-0">
+            <div className="flex items-center gap-3 min-w-0">
+              {activeFilterView && (
+                <span className="inline-flex items-center gap-1.5 font-medium truncate">
+                  <ListFilter className="w-3.5 h-3.5 shrink-0" />
+                  Private filter view: <strong>{activeFilterView.name}</strong>
+                  <span className="text-[#137333]/80 font-normal">(only visible to you)</span>
+                </span>
+              )}
+              {workerEval.result.cycles.length > 0 && !viewSettings.iterativeCalc && (
+                <span className="inline-flex items-center gap-1 text-[#B3261E] font-medium">
+                  Circular dependency detected ({workerEval.result.cycles.length} cycle{workerEval.result.cycles.length > 1 ? 's' : ''}) — enable Iterative calc in File → Settings
+                </span>
+              )}
+            </div>
+            {activeFilterView && (
+              <button
+                type="button"
+                onClick={() => setActiveFilterViewId(null)}
+                className="px-2.5 py-0.5 rounded-full bg-white border border-[#CEEAD6] text-[11px] font-medium text-[#0D5524] hover:bg-[#F8FAFD] cursor-pointer shrink-0"
+              >
+                Exit view
+              </button>
+            )}
+          </div>
+        )}
+
         {/* 60fps Virtualized <canvas> Grid Viewport */}
         <SheetCanvasGrid
           sheet={activeSheet}
@@ -2576,6 +3072,11 @@ function SheetsEditorInner({
           colStyles={activeProjected?.colStyles}
           rowStyles={activeProjected?.rowStyles}
           formulaEngine={formulaEngine}
+          getEvalValue={workerEval.getValue}
+          spillRanges={activeSpillRanges}
+          getSparkline={workerEval.getSparkline}
+          hiddenRows={hiddenRows}
+          locale={viewSettings.locale}
           formulaRefs={formulaRefs}
           selected={selected}
           rangeEnd={rangeEnd}
@@ -2858,51 +3359,72 @@ function SheetsEditorInner({
 
       {/* Right Panels */}
       {rightPanel === 'charts' && (
-        <aside aria-label="Embedded charts" className="no-print w-full sm:w-[360px] shrink-0 bg-slate-50 border-l border-slate-200 flex flex-col h-full z-20">
-          <div className="px-4 py-3 bg-white border-b border-slate-200 flex items-center justify-between">
-            <h2 className="font-display text-sm font-semibold text-slate-900">Charts</h2>
-            <div className="flex items-center gap-1">
-              {canEdit && (
-                <button
-                  type="button"
-                  onClick={() => setChartModalOpen(true)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-slate-900 text-white rounded-md hover:bg-slate-800"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Add
-                </button>
-              )}
-              <button type="button" onClick={() => setRightPanel('none')} aria-label="Close charts panel" className="p-1 rounded hover:bg-slate-100 text-slate-500">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-          <div className="flex-1 overflow-y-auto thin-scrollbar p-3 space-y-3">
-            {charts.length === 0 ? (
-              <p className="text-xs text-slate-500 text-center py-8">No charts yet. Click Add to visualize a range.</p>
-            ) : (
-              charts.map((chart) => {
-                const targetSheet = sheets.find((s) => s.id === chart.sheetId) ?? activeSheet;
-                const data = extractChartSeries(chart, targetSheet.name, rawBySheetName);
-                return (
-                  <div key={chart.id} className="relative group">
-                    <ChartView title={chart.title} type={chart.type} data={data} color={chart.color} />
-                    {canEdit && (
-                      <button
-                        type="button"
-                        onClick={() => deleteChart(chart.id)}
-                        aria-label={`Delete chart ${chart.title}`}
-                        className="absolute top-2.5 right-2.5 p-1 rounded bg-white/90 text-slate-400 hover:text-red-600 opacity-0 group-hover:opacity-100 transition-opacity"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </aside>
+        <ReactiveChartsSidebar
+          charts={charts}
+          getSeries={(chart) => {
+            const targetSheet = sheets.find((s) => s.id === chart.sheetId) ?? activeSheet;
+            return extractChartSeries(chart, targetSheet.name, rawBySheetName);
+          }}
+          onCreateChart={() => setChartModalOpen(true)}
+          onUpdateChart={updateChart}
+          onDeleteChart={deleteChart}
+          onClose={() => setRightPanel('none')}
+          canEdit={canEdit}
+        />
+      )}
+      {rightPanel === 'pivot' && (
+        <PivotTableSidebar
+          defaultRange={selR1 !== selR2 || selC1 !== selC2 ? selectionAddr : 'A1:F20'}
+          getCellDisplay={(r, c) => formatCellValue(getActiveEvalValue(r, c), 'general')}
+          onInsertPivotSheet={handleInsertPivotSheet}
+          onClose={() => setRightPanel('none')}
+          canEdit={canEdit}
+        />
+      )}
+      {rightPanel === 'stats' && (
+        <ColumnStatsSidebar
+          colIndex={selected.col}
+          headerName={formatCellValue(getActiveEvalValue(0, selected.col), 'general')}
+          values={(() => {
+            let maxR = 0;
+            for (const k of Object.keys(activeSheetCells)) {
+              const [r, c] = k.split(':').map(Number);
+              if (c === selected.col && r > maxR) maxR = r;
+            }
+            const out: string[] = [];
+            const startR = activeSheet.frozenRows > 0 ? activeSheet.frozenRows : 1;
+            for (let r = startR; r <= maxR; r++) {
+              out.push(formatCellValue(getActiveEvalValue(r, selected.col), 'general'));
+            }
+            return out;
+          })()}
+          onClose={() => setRightPanel('none')}
+        />
+      )}
+      {rightPanel === 'slicers' && (
+        <SlicersSidebar
+          slicers={activeSheet.slicers ?? []}
+          columnHeaders={Array.from({ length: Math.min(activeSheet.colCount, 26) }, (_, c) =>
+            formatCellValue(getActiveEvalValue(0, c), 'general'),
+          )}
+          getUniqueValuesForCol={(col) => {
+            const set = new Set<string>();
+            let maxR = 0;
+            for (const k of Object.keys(activeSheetCells)) {
+              const [r, c] = k.split(':').map(Number);
+              if (c === col && r > maxR) maxR = r;
+            }
+            const startR = activeSheet.frozenRows > 0 ? activeSheet.frozenRows : 1;
+            for (let r = startR; r <= maxR; r++) {
+              set.add(formatCellValue(getActiveEvalValue(r, col), 'general'));
+            }
+            return Array.from(set).sort();
+          }}
+          onAddSlicer={handleAddSlicer}
+          onUpdateSlicerValues={handleUpdateSlicerValues}
+          onDeleteSlicer={handleDeleteSlicer}
+          onClose={() => setRightPanel('none')}
+        />
       )}
       {rightPanel === 'comments' && (
         <CommentsPanel
@@ -3072,8 +3594,23 @@ function SheetsEditorInner({
         onDeleteConditionalRule={handleDeleteConditionalRule}
         onApplyValidation={handleApplyValidation}
         namedRanges={namedRanges}
-        onAddNamedRange={(name, range) => setNamedRanges((prev) => [...prev, { id: uid('nr'), name, range, sheetId: activeSheet.id }])}
-        onDeleteNamedRange={(id) => setNamedRanges((prev) => prev.filter((nr) => nr.id !== id))}
+        onAddNamedRange={handleAddNamedRange}
+        onDeleteNamedRange={handleDeleteNamedRange}
+        namedFunctions={namedFunctions}
+        onAddNamedFunction={handleAddNamedFunction}
+        onDeleteNamedFunction={handleDeleteNamedFunction}
+        filterViews={filterViews.filter((fv) => fv.sheetId === activeSheet.id)}
+        activeFilterViewId={activeFilterViewId}
+        columnHeaders={Array.from({ length: Math.min(activeSheet.colCount, 26) }, (_, c) =>
+          formatCellValue(getActiveEvalValue(0, c), 'general'),
+        )}
+        onCreateFilterView={handleCreateFilterView}
+        onActivateFilterView={setActiveFilterViewId}
+        onDeleteFilterView={handleDeleteFilterView}
+        onApplyNumberFormatPattern={(pattern) => {
+          applyStyleToSelection({ numberFormatPattern: pattern || undefined });
+          showSnackbar({ message: pattern ? 'Applied custom number format.' : 'Cleared custom format.', tone: 'success' });
+        }}
         onJumpToRange={(range) => {
           setNameBoxDraft(range);
           setTimeout(() => jumpToNameBox(), 0);

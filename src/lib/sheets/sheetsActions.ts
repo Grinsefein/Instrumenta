@@ -5,6 +5,16 @@ import type { TranslationKey } from '../i18n';
 import { exportSheetCsv, exportSheetHtml, exportSheetTsv, exportSheetXlsx } from '../export/exporters';
 import type { SheetsDialogKind, SheetsViewSettings } from '../../components/sheets/SheetsMenuDialogs';
 
+export type PasteSpecialMode =
+  | 'values'
+  | 'format'
+  | 'formula'
+  | 'conditional'
+  | 'validation'
+  | 'transpose'
+  | 'colWidths'
+  | 'exceptBorders';
+
 export interface BuildSheetsActionsInput {
   meta: DocMeta;
   sheets: SheetMeta[];
@@ -20,10 +30,13 @@ export interface BuildSheetsActionsInput {
   onUpdateSheetMeta: (sheetId: string, patch: Partial<SheetMeta>) => void;
   onOpenDialog: (dialog: SheetsDialogKind) => void;
   onOpenComments: () => void;
+  onOpenNote: () => void;
   onOpenCharts: () => void;
   onOpenChartModal: () => void;
-  onPasteFormat: () => void;
-  onPasteTranspose: () => void;
+  onOpenPivot: () => void;
+  onOpenColumnStats: () => void;
+  onOpenSlicers: () => void;
+  onPasteSpecial: (mode: PasteSpecialMode) => void;
   onClearValues: () => void;
   onClearFormatting: () => void;
   onDeleteRow: (row: number) => void;
@@ -45,7 +58,22 @@ export interface BuildSheetsActionsInput {
   onRunMacro: (macro: 'header' | 'sample' | 'cleanup') => void;
 }
 
-const QUICK_FUNCTIONS = ['SUM', 'AVERAGE', 'COUNT', 'MAX', 'MIN', 'IF', 'VLOOKUP', 'MEDIAN', 'COUNTIF', 'CONCAT'];
+const QUICK_FUNCTIONS = [
+  'SUM',
+  'AVERAGE',
+  'COUNT',
+  'MAX',
+  'MIN',
+  'IF',
+  'VLOOKUP',
+  'XLOOKUP',
+  'SUMPRODUCT',
+  'UNIQUE',
+  'SORT',
+  'FILTER',
+  'SPARKLINE',
+  'QUERY',
+];
 
 export const SHEETS_SUBMENUS: Record<string, { label: string; order: number; dividerBefore?: boolean }> = {
   'edit.pasteSpecial': { label: 'Paste special', order: 65 },
@@ -127,9 +155,16 @@ export function buildSheetsActions(ctx: BuildSheetsActionsInput): ActionDefiniti
       run: () => ctx.onOpenDialog('settings'),
     },
 
-    // Edit extras
-    { id: 'sheets.edit.pasteFormat', menuPath: ['edit', 'pasteSpecial', 'format'], label: 'Format only', shortcut: 'Mod+Alt+V', order: 20, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: ctx.onPasteFormat },
-    { id: 'sheets.edit.pasteTranspose', menuPath: ['edit', 'pasteSpecial', 'transpose'], label: 'Transpose', order: 30, dividerBefore: true, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: ctx.onPasteTranspose },
+    // Edit — All 8 Paste Special sub-modes
+    { id: 'sheets.edit.pasteValues', menuPath: ['edit', 'pasteSpecial', 'values'], label: 'Values only', shortcut: 'Mod+Shift+V', order: 10, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onPasteSpecial('values') },
+    { id: 'sheets.edit.pasteFormat', menuPath: ['edit', 'pasteSpecial', 'format'], label: 'Format only', shortcut: 'Mod+Alt+V', order: 20, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onPasteSpecial('format') },
+    { id: 'sheets.edit.pasteFormula', menuPath: ['edit', 'pasteSpecial', 'formula'], label: 'Formula only', order: 30, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onPasteSpecial('formula') },
+    { id: 'sheets.edit.pasteCond', menuPath: ['edit', 'pasteSpecial', 'conditional'], label: 'Conditional formatting only', order: 40, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onPasteSpecial('conditional') },
+    { id: 'sheets.edit.pasteVal', menuPath: ['edit', 'pasteSpecial', 'validation'], label: 'Data validation only', order: 50, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onPasteSpecial('validation') },
+    { id: 'sheets.edit.pasteTranspose', menuPath: ['edit', 'pasteSpecial', 'transpose'], label: 'Transpose', order: 60, dividerBefore: true, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onPasteSpecial('transpose') },
+    { id: 'sheets.edit.pasteColW', menuPath: ['edit', 'pasteSpecial', 'colWidths'], label: 'Column width only', order: 70, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onPasteSpecial('colWidths') },
+    { id: 'sheets.edit.pasteNoBorder', menuPath: ['edit', 'pasteSpecial', 'exceptBorders'], label: 'All except borders', order: 80, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onPasteSpecial('exceptBorders') },
+
     { id: 'sheets.edit.delValues', menuPath: ['edit', 'delete', 'values'], label: 'Values', order: 10, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: ctx.onClearValues },
     { id: 'sheets.edit.delRow', menuPath: ['edit', 'delete', 'row'], label: `Row ${selectedRow + 1}`, order: 20, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onDeleteRow(selectedRow) },
     { id: 'sheets.edit.delCol', menuPath: ['edit', 'delete', 'col'], label: `Column ${colLetter}`, order: 30, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onDeleteCol(selectedCol) },
@@ -164,6 +199,7 @@ export function buildSheetsActions(ctx: BuildSheetsActionsInput): ActionDefiniti
     { id: 'sheets.ins.cLeft', menuPath: ['insert', 'cols', 'left'], label: 'Insert 1 column left', order: 10, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: ctx.onInsertColLeft },
     { id: 'sheets.ins.cRight', menuPath: ['insert', 'cols', 'right'], label: 'Insert 1 column right', order: 20, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: ctx.onInsertColRight },
     { id: 'sheets.ins.sheet', menuPath: ['insert', 'sheet'], label: 'Sheet', shortcut: 'Shift+F11', order: 30, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: ctx.onAddSheetTab },
+    { id: 'sheets.ins.pivot', menuPath: ['insert', 'pivot'], label: 'Pivot table', order: 35, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: ctx.onOpenPivot },
     { id: 'sheets.ins.tbl.tracker', menuPath: ['insert', 'tables', 'tracker'], label: 'Project tracker', order: 10, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onInsertPrebuiltTable('tracker') },
     { id: 'sheets.ins.tbl.budget', menuPath: ['insert', 'tables', 'budget'], label: 'Budget planner', order: 20, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onInsertPrebuiltTable('budget') },
     { id: 'sheets.ins.tbl.roster', menuPath: ['insert', 'tables', 'roster'], label: 'Team roster', order: 30, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onInsertPrebuiltTable('roster') },
@@ -182,6 +218,7 @@ export function buildSheetsActions(ctx: BuildSheetsActionsInput): ActionDefiniti
     { id: 'sheets.ins.chip.date', menuPath: ['insert', 'chips', 'date'], label: 'Today’s date', order: 10, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onInsertSmartChip(new Date().toLocaleDateString()) },
     { id: 'sheets.ins.chip.person', menuPath: ['insert', 'chips', 'person'], label: `Person: @${ctx.userName}`, order: 20, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onInsertSmartChip(`@${ctx.userName}`) },
     { id: 'sheets.ins.comment', menuPath: ['insert', 'comment'], label: t('addComment'), shortcut: 'Mod+Alt+M', order: 95, dividerBefore: true, run: ctx.onOpenComments },
+    { id: 'sheets.ins.note', menuPath: ['insert', 'note'], label: 'Note (cell annotation)', shortcut: 'Shift+F2', order: 96, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: ctx.onOpenNote },
 
     // Format
     ...(([['general', 'Automatic'], ['number', 'Number (1,000.12)'], ['percent', 'Percent (10.12%)'], ['currency', 'Currency ($1,000.12)'], ['integer', 'Integer (1,000)'], ['date', 'Date']] as [NumberFormatKind, string][]).map(([fmt, label], i): ActionDefinition => ({
@@ -191,8 +228,9 @@ export function buildSheetsActions(ctx: BuildSheetsActionsInput): ActionDefiniti
       order: 10 + i,
       isEnabled: (c) => c.canEdit,
       disabledReason: getEditDisabledReason,
-      run: () => ctx.onApplyStyle({ format: fmt }),
+      run: () => ctx.onApplyStyle({ format: fmt, numberFormatPattern: undefined }),
     }))),
+    { id: 'sheets.fmt.num.custom', menuPath: ['format', 'number', 'custom'], label: 'Custom number format…', order: 90, dividerBefore: true, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onOpenDialog('numberFormat') },
     { id: 'sheets.fmt.bold', menuPath: ['format', 'text', 'bold'], label: 'Bold', shortcut: 'Mod+B', order: 10, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onApplyStyle({ bold: true }) },
     { id: 'sheets.fmt.italic', menuPath: ['format', 'text', 'italic'], label: 'Italic', shortcut: 'Mod+I', order: 20, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onApplyStyle({ italic: true }) },
     { id: 'sheets.fmt.underline', menuPath: ['format', 'text', 'underline'], label: 'Underline', shortcut: 'Mod+U', order: 30, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onApplyStyle({ underline: true }) },
@@ -225,8 +263,11 @@ export function buildSheetsActions(ctx: BuildSheetsActionsInput): ActionDefiniti
     { id: 'sheets.data.sortAsc', menuPath: ['data', 'sort', 'asc'], label: `Sort A → Z by column ${colLetter}`, order: 10, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onSortColumn(true) },
     { id: 'sheets.data.sortDesc', menuPath: ['data', 'sort', 'desc'], label: `Sort Z → A by column ${colLetter}`, order: 20, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onSortColumn(false) },
     { id: 'sheets.data.filter', menuPath: ['data', 'filter'], label: activeSheet.filterEnabled ? 'Remove filter' : 'Create a filter', order: 20, isChecked: () => Boolean(activeSheet.filterEnabled), isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onUpdateSheetMeta(activeSheet.id, { filterEnabled: !activeSheet.filterEnabled }) },
-    { id: 'sheets.data.namedRanges', menuPath: ['data', 'namedRanges'], label: 'Named ranges', order: 30, dividerBefore: true, run: () => ctx.onOpenDialog('namedRanges') },
+    { id: 'sheets.data.filterViews', menuPath: ['data', 'filterViews'], label: 'Filter views (private)…', order: 22, run: () => ctx.onOpenDialog('filterViews') },
+    { id: 'sheets.data.slicers', menuPath: ['data', 'slicers'], label: 'Add a slicer', order: 24, run: ctx.onOpenSlicers },
+    { id: 'sheets.data.namedRanges', menuPath: ['data', 'namedRanges'], label: 'Named ranges & functions', order: 30, dividerBefore: true, run: () => ctx.onOpenDialog('namedRanges') },
     { id: 'sheets.data.validation', menuPath: ['data', 'validation'], label: 'Data validation', order: 40, run: () => ctx.onOpenDialog('validation') },
+    { id: 'sheets.data.colStats', menuPath: ['data', 'colStats'], label: 'Column stats', order: 45, run: ctx.onOpenColumnStats },
     { id: 'sheets.data.dedupe', menuPath: ['data', 'cleanup', 'dedupe'], label: 'Remove duplicates', order: 10, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: ctx.onRemoveDuplicates },
     { id: 'sheets.data.trim', menuPath: ['data', 'cleanup', 'trim'], label: 'Trim whitespace', order: 20, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: ctx.onTrimWhitespace },
     { id: 'sheets.data.split', menuPath: ['data', 'split'], label: 'Split text to columns', order: 70, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onOpenDialog('splitText') },

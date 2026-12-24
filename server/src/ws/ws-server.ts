@@ -15,6 +15,10 @@ import {
   syntheticUserEmail,
   type Identity,
 } from '../middleware/identity.ts';
+import {
+  captureProtectionSnapshots,
+  enforceProtectedRangesAfterUpdate,
+} from './protectedRangesGuard.ts';
 
 const MAX_UPDATE_BYTES = 2 * 1024 * 1024; // 2 MB update cap
 const MAX_MSGS_PER_SEC = 60;
@@ -308,12 +312,30 @@ export function createWsHub(options: WsHubOptions): WsHub {
               return;
             }
 
+            const protectionSnaps = isWrite && !isRoleAtLeast(role, 'owner')
+              ? captureProtectionSnapshots(room.doc)
+              : null;
+
             const replyEncoder = encoding.createEncoder();
             encoding.writeVarUint(replyEncoder, MSG_SYNC);
             syncProtocol.readSyncMessage(decoder, replyEncoder, room.doc, {
               ws,
               userName: identity.name,
             });
+
+            if (protectionSnaps && protectionSnaps.size > 0) {
+              const enforcement = enforceProtectedRangesAfterUpdate(room.doc, protectionSnaps, {
+                email: identity.email,
+                role,
+              });
+              if (enforcement.rejectedCount > 0 && enforcement.correctionUpdate) {
+                const fixEncoder = encoding.createEncoder();
+                encoding.writeVarUint(fixEncoder, MSG_SYNC);
+                syncProtocol.writeUpdate(fixEncoder, enforcement.correctionUpdate);
+                sendBinary(ws, encoding.toUint8Array(fixEncoder));
+              }
+            }
+
             if (encoding.length(replyEncoder) > 1) {
               sendBinary(ws, encoding.toUint8Array(replyEncoder));
             }

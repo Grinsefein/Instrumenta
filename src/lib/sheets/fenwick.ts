@@ -18,7 +18,7 @@ export class FenwickAxis {
     let sum = 0;
     for (let i = 0; i < this.count; i++) {
       const ov = overrides?.[i];
-      const sz = typeof ov === 'number' && Number.isFinite(ov) && ov > 0 ? ov : this.defaultSize;
+      const sz = typeof ov === 'number' && Number.isFinite(ov) && ov >= 0 ? ov : this.defaultSize;
       this.sizes[i] = sz;
       this.tree[i + 1] = sz;
       sum += sz;

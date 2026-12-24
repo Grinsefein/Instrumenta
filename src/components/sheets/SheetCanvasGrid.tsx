@@ -5,10 +5,16 @@ import {
   cellKey,
   colToLetter,
   formatCellValue,
+  formatCellValueWithColor,
   isError,
   parseCellAddress,
+  parseSparklineValue,
+  type CellValue,
   type FormulaEngine,
+  type SparklineSpec,
+  type SpillRangeInfo,
 } from '../../lib/sheets/formulaEngine';
+import { pickReadableTextColor, resolveColorScaleBg } from '../../lib/sheets/dataTools';
 import type { FormulaRefSpan } from '../../lib/sheets/formulaRefs';
 import type { ActiveFunctionCall, FormulaAutocompleteResult } from '../../lib/sheets/formulaAssist';
 import {
@@ -75,6 +81,11 @@ export interface SheetCanvasGridProps {
   rowStyles?: Record<string, CellStyle>;
   formulaEngine: FormulaEngine;
   formulaRefs: FormulaRefSpan[];
+  locale?: string;
+  getEvalValue?: (sheetName: string, row: number, col: number) => CellValue;
+  spillRanges?: SpillRangeInfo[];
+  getSparkline?: (sheetName: string, row: number, col: number) => SparklineSpec | null;
+  hiddenRows?: Set<number>;
   selected: { row: number; col: number };
   rangeEnd: { row: number; col: number };
   canEdit: boolean;
@@ -264,6 +275,11 @@ export function SheetCanvasGrid({
   rowStyles,
   formulaEngine,
   formulaRefs,
+  locale,
+  getEvalValue,
+  spillRanges,
+  getSparkline,
+  hiddenRows,
   selected,
   rangeEnd,
   canEdit,
@@ -514,8 +530,13 @@ export function SheetCanvasGrid({
         out[r] = needed;
       }
     }
+    if (hiddenRows && hiddenRows.size > 0) {
+      for (const hr of hiddenRows) {
+        if (hr >= 0 && hr < sheet.rowCount) out[hr] = 0;
+      }
+    }
     return out;
-  }, [sheet.rowHeights, sheet.rowCount, sheet.name, cells, formulaEngine, showFormulas, colAxis, mergeLookup, getMeasureCtx, rowIds, colIds, defaultStyle, resolvedBands, colStyles, rowStyles]);
+  }, [sheet.rowHeights, sheet.rowCount, sheet.name, cells, formulaEngine, showFormulas, colAxis, mergeLookup, getMeasureCtx, rowIds, colIds, defaultStyle, resolvedBands, colStyles, rowStyles, hiddenRows]);
 
   const rowAxis = useMemo(
     () => new FenwickAxis(sheet.rowCount, DEFAULT_ROW_HEIGHT, effectiveRowOverrides),
@@ -537,13 +558,48 @@ export function SheetCanvasGrid({
   const selC1 = Math.min(selected.col, rangeEnd.col);
   const selC2 = Math.max(selected.col, rangeEnd.col);
 
-  // Conditional formatting lookup using pre-resolved rule bounds
+  // Precompute min/max stats for colorScale conditional rules
+  const colorScaleStats = useMemo(() => {
+    const map = new Map<string, { min: number; max: number }>();
+    for (const r of resolvedCondRules) {
+      if (r.rule.type !== 'colorScale') continue;
+      let min = Infinity;
+      let max = -Infinity;
+      for (let rr = r.r1; rr <= r.r2; rr++) {
+        for (let cc = r.c1; cc <= r.c2; cc++) {
+          const val = getEvalValue ? getEvalValue(sheet.name, rr, cc) : formulaEngine.evaluateCell(sheet.name, rr, cc);
+          if (typeof val === 'number' && Number.isFinite(val)) {
+            if (val < min) min = val;
+            if (val > max) max = val;
+          }
+        }
+      }
+      if (Number.isFinite(min) && Number.isFinite(max)) {
+        map.set(r.rule.id, { min, max });
+      }
+    }
+    return map;
+  }, [resolvedCondRules, getEvalValue, formulaEngine, sheet.name]);
+
+  // Conditional formatting lookup (supports single-color & 2/3-color gradient scales)
   const getConditionalStyle = useCallback(
     (r: number, c: number, evaluated: unknown): { bg?: string; color?: string } | undefined => {
       if (resolvedCondRules.length === 0) return undefined;
+      for (const entry of resolvedCondRules) {
+        if (entry.rule.type !== 'colorScale') continue;
+        if (r >= entry.r1 && r <= entry.r2 && c >= entry.c1 && c <= entry.c2) {
+          if (typeof evaluated === 'number' && Number.isFinite(evaluated)) {
+            const st = colorScaleStats.get(entry.rule.id);
+            if (st) {
+              const bg = resolveColorScaleBg(evaluated, entry.rule, st.min, st.max);
+              return { bg, color: pickReadableTextColor(bg) };
+            }
+          }
+        }
+      }
       return getConditionalFormattingStyle(r, c, evaluated, resolvedCondRules);
     },
-    [resolvedCondRules]
+    [resolvedCondRules, colorScaleStats]
   );
 
   // Subscribe directly to AwarenessStore to repaint remote cursors without re-rendering SheetsEditor
@@ -894,14 +950,18 @@ export function SheetCanvasGrid({
         const y = HEADER_ROW_H + rowAxis.offsetOf(r) - offsetY;
         const w = colAxis.endOf(spanC2) - colAxis.offsetOf(c);
         const h = rowAxis.endOf(spanR2) - rowAxis.offsetOf(r);
+        if (h <= 0 || w <= 0) return;
 
         const inSelection = !(spanR2 < selR1 || r > selR2 || spanC2 < selC1 || c > selC2);
         const isPrimary = r === selected.row && c === selected.col;
         const isProt = isCellInProtectedRange(r, c, protectedRanges) !== null;
 
-        const evaluated = raw !== '' ? formulaEngine.evaluateCell(sheet.name, r, c) : null;
+        const evaluated = getEvalValue
+          ? getEvalValue(sheet.name, r, c)
+          : (raw !== '' ? formulaEngine.evaluateCell(sheet.name, r, c) : null);
+        const hasVal = raw !== '' || (evaluated !== null && evaluated !== undefined && evaluated !== '');
         const errFlag = isError(evaluated);
-        const condStyle = raw !== '' ? getConditionalStyle(r, c, evaluated) : undefined;
+        const condStyle = hasVal ? getConditionalStyle(r, c, evaluated) : undefined;
         const style = resolveCellStyle({
           row: r,
           col: c,
@@ -950,14 +1010,58 @@ export function SheetCanvasGrid({
           ctx.fillRect(x, y, w, h);
         }
 
-        // Cell content rendering
-        const displayText =
+        // Inline SPARKLINE mini-chart rendering
+        const spark = getSparkline?.(sheet.name, r, c) ?? parseSparklineValue(evaluated);
+        if (spark && spark.values.length > 0 && !(showFormulas && raw.startsWith('='))) {
+          const padX = 5;
+          const padY = 4;
+          const cw = Math.max(4, w - padX * 2);
+          const ch = Math.max(4, h - padY * 2);
+          const sVals = spark.values;
+          const sMin = spark.min ?? Math.min(0, ...sVals);
+          const sMax = spark.max ?? Math.max(...sVals, sMin + 1);
+          const range = sMax - sMin || 1;
+          ctx.save();
+          if (spark.chartType === 'bar' || spark.chartType === 'column' || spark.chartType === 'winloss') {
+            const bw = Math.max(1.5, cw / sVals.length - 1.5);
+            const zeroY = y + padY + ch - ((0 - sMin) / range) * ch;
+            sVals.forEach((v, idx) => {
+              const bx = x + padX + idx * (cw / sVals.length);
+              if (spark.chartType === 'winloss') {
+                const bh = ch * 0.4;
+                ctx.fillStyle = v >= 0 ? (spark.color ?? '#137333') : (spark.negColor ?? '#C5221F');
+                ctx.fillRect(bx, v >= 0 ? zeroY - bh : zeroY + 1, bw, bh);
+              } else {
+                const valY = y + padY + ch - ((v - sMin) / range) * ch;
+                ctx.fillStyle = v >= 0 ? (spark.color ?? '#137333') : (spark.negColor ?? '#C5221F');
+                ctx.fillRect(bx, Math.min(valY, zeroY), bw, Math.max(1.5, Math.abs(zeroY - valY)));
+              }
+            });
+          } else {
+            ctx.strokeStyle = spark.color ?? '#137333';
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            sVals.forEach((v, idx) => {
+              const px = sVals.length === 1 ? x + padX + cw / 2 : x + padX + (idx / (sVals.length - 1)) * cw;
+              const py = y + padY + ch - ((v - sMin) / range) * ch;
+              if (idx === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            });
+            ctx.stroke();
+          }
+          ctx.restore();
+          return;
+        }
+
+        // Cell content rendering (supports custom Excel format patterns & locale colors)
+        const formatted =
           showFormulas && raw.startsWith('=')
-            ? raw
+            ? { text: raw, color: undefined }
             : evaluated !== null
-              ? formatCellValue(evaluated, style.format)
-              : '';
-        const textColor = errFlag ? '#D93025' : (style.color ?? '#1F1F1F');
+              ? formatCellValueWithColor(evaluated, style.format, locale, style.numberFormatPattern)
+              : { text: '', color: undefined };
+        const displayText = formatted.text;
+        const textColor = errFlag ? '#D93025' : (condStyle?.color ?? formatted.color ?? style.color ?? '#1F1F1F');
         const fontSize = style.fontSize ?? 13;
         const align: CellAlign = style.align ?? (typeof evaluated === 'number' && !errFlag ? 'right' : 'left');
         const checkbox = isCheckboxCell({ value: raw, style });
@@ -1227,6 +1331,23 @@ export function SheetCanvasGrid({
         ctx.restore();
       }
 
+      // Pass 3b: Dashed border around dynamic array spill output ranges
+      if (spillRanges && spillRanges.length > 0) {
+        for (const sr of spillRanges) {
+          if (sr.sheetName !== sheet.name) continue;
+          const rx = HEADER_COL_W + colAxis.offsetOf(sr.c1) - offsetX;
+          const ry = HEADER_ROW_H + rowAxis.offsetOf(sr.r1) - offsetY;
+          const rw = colAxis.endOf(Math.min(sheet.colCount - 1, sr.c2)) - colAxis.offsetOf(sr.c1);
+          const rh = rowAxis.endOf(Math.min(sheet.rowCount - 1, sr.r2)) - rowAxis.offsetOf(sr.r1);
+          ctx.save();
+          ctx.strokeStyle = 'rgba(26, 115, 232, 0.55)';
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([4, 3]);
+          ctx.strokeRect(Math.floor(rx) + 0.5, Math.floor(ry) + 0.5, Math.max(0, Math.floor(rw) - 1), Math.max(0, Math.floor(rh) - 1));
+          ctx.restore();
+        }
+      }
+
       // Pass 4: Colored dashed formula reference highlights
       if (formulaRefs.length > 0) {
         for (const ref of formulaRefs) {
@@ -1442,6 +1563,7 @@ export function SheetCanvasGrid({
       for (let r = rStart; r <= rEnd; r++) {
         const y = HEADER_ROW_H + rowAxis.offsetOf(r) - offsetY;
         const h = rowAxis.sizeAt(r);
+        if (h <= 0) continue;
         const isActiveRow = r >= selR1 && r <= selR2;
         if (isActiveRow) {
           ctx.fillStyle = HEADER_ACTIVE_BG;
@@ -1575,6 +1697,10 @@ export function SheetCanvasGrid({
     editing,
     formulaEngine,
     formulaRefs,
+    locale,
+    getEvalValue,
+    spillRanges,
+    getSparkline,
     mergeLookup,
     protectedRanges,
     commentMap,

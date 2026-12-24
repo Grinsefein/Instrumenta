@@ -240,6 +240,7 @@ export interface CellStyle {
   bg?: string;
   align?: CellAlign;
   format?: NumberFormatKind;
+  numberFormatPattern?: string; // e.g. "#,##0.00 €;[Red]-#,##0.00 €"
   fontSize?: number;
   border?: boolean;
   borders?: CellBorders;
@@ -285,14 +286,72 @@ export interface ProtectedRange {
 export interface ConditionalRule {
   id: string;
   range: string;
+  type?: 'single' | 'colorScale';
   operator: 'gt' | 'lt' | 'eq' | 'contains';
   value: string;
   bg: string;
   color: string;
+  minColor?: string;
+  midColor?: string;
+  maxColor?: string;
   r1Id?: string;
   c1Id?: string;
   r2Id?: string;
   c2Id?: string;
+}
+
+export interface NamedFunction {
+  id: string;
+  name: string;
+  params: string[]; // e.g. ['x', 'y']
+  body: string; // e.g. 'x * y + 10'
+  description?: string;
+}
+
+export interface FilterViewCriterion {
+  col: number;
+  operator: 'contains' | 'eq' | 'gt' | 'lt' | 'nonEmpty';
+  value: string;
+}
+
+export interface FilterView {
+  id: string;
+  name: string;
+  sheetId: string;
+  criteria: FilterViewCriterion[];
+  hiddenValues?: Record<number, string[]>;
+}
+
+export interface SheetSlicer {
+  id: string;
+  sheetId: string;
+  title: string;
+  col: number;
+  selectedValues: string[]; // empty array = show all
+  sourceRange?: string;
+}
+
+export type PivotAggKind = 'sum' | 'count' | 'average' | 'min' | 'max';
+
+export interface PivotTableConfig {
+  id: string;
+  name: string;
+  sourceSheetId: string;
+  sourceRange: string;
+  rowCol: number;
+  colCol?: number; // optional secondary pivot column field
+  valueCol: number;
+  agg: PivotAggKind;
+  targetSheetId?: string;
+}
+
+export interface SpreadsheetSettings {
+  locale: string;
+  timezone: string;
+  recalcMode: 'change' | 'minute' | 'hour';
+  iterativeCalc: boolean;
+  maxIterations: number;
+  convergenceThreshold: number;
 }
 
 export interface AlternatingColorBand {
@@ -337,6 +396,8 @@ export interface SheetMeta {
   mergedCellsById?: SheetMergeIdRange[];
   protectedRanges?: ProtectedRange[];
   filterEnabled?: boolean;
+  slicers?: SheetSlicer[];
+  pivotTables?: PivotTableConfig[];
   conditionalRules?: ConditionalRule[];
   hidden?: boolean;
   schemaVersion?: number;
