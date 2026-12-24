@@ -27,6 +27,7 @@ export interface ShareSettingsPatch {
   linkRole?: Exclude<DocRole, 'owner'>;
   linkExpiresAt?: number | null;
   disableDownloadCopyPrint?: boolean;
+  securityRestrictions?: { disableViewerDownloadPrintCopy: boolean };
 }
 
 interface ShareDialogProps {
@@ -56,7 +57,9 @@ export function ShareDialog({
   const [linkAccess, setLinkAccess] = useState<LinkAccessKind>(meta.linkAccess ?? 'restricted');
   const [linkRole, setLinkRole] = useState<Exclude<DocRole, 'owner'>>(meta.linkRole ?? 'viewer');
   const [expiry, setExpiry] = useState<ExpiryOption>('never');
-  const [disableExport, setDisableExport] = useState<boolean>(Boolean(meta.disableDownloadCopyPrint));
+  const [disableExport, setDisableExport] = useState<boolean>(
+    Boolean(meta.securityRestrictions?.disableViewerDownloadPrintCopy ?? meta.disableDownloadCopyPrint),
+  );
   const [saving, setSaving] = useState(false);
   const [activity, setActivity] = useState<DocActivityEntry[]>([]);
   const [activityLoading, setActivityLoading] = useState(false);
@@ -174,7 +177,10 @@ export function ShareDialog({
   const handleToggleDisableExport = async () => {
     const next = !disableExport;
     setDisableExport(next);
-    await applySettings({ disableDownloadCopyPrint: next });
+    await applySettings({
+      disableDownloadCopyPrint: next,
+      securityRestrictions: { disableViewerDownloadPrintCopy: next },
+    });
   };
 
   const copyLink = async () => {
@@ -188,6 +194,7 @@ export function ShareDialog({
   };
 
   const isOwner = currentRole === 'owner';
+  const canEditRestrictions = isOwner || currentRole === 'editor';
 
   return (
     <div
@@ -395,7 +402,7 @@ export function ShareDialog({
                 <input
                   type="checkbox"
                   checked={disableExport}
-                  disabled={!isOwner || saving}
+                  disabled={!canEditRestrictions || saving}
                   onChange={() => void handleToggleDisableExport()}
                   className="rounded border-slate-300 text-[#0B57D0] focus:ring-[#0B57D0]"
                 />

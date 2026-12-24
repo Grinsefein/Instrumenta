@@ -76,7 +76,9 @@ const LANG_OPTIONS = [
 export function buildSlidesMenus(ctx: BuildSlidesMenusInput): MenuDefinition[] {
   const { meta, slides, activeSlide, activeSlideIdx, selectedEl, theme, themeId, settings, canEdit, t } = ctx;
   const hasEl = Boolean(selectedEl);
-  const blockExport = !canEdit && Boolean(meta.disableDownloadCopyPrint);
+  const blockExport =
+    !canEdit &&
+    Boolean(meta.securityRestrictions?.disableViewerDownloadPrintCopy ?? meta.disableDownloadCopyPrint);
 
   return [
     // 1. FILE
@@ -92,6 +94,7 @@ export function buildSlidesMenus(ctx: BuildSlidesMenusInput): MenuDefinition[] {
         },
         {
           label: 'Make a copy',
+          disabled: blockExport,
           children: [
             { label: 'Entire presentation', onClick: ctx.onMakeCopy },
             { label: 'Selected slide', disabled: !canEdit || !activeSlide, onClick: () => ctx.onDuplicateSlide(activeSlideIdx) },

@@ -319,7 +319,7 @@ function DocsEditorInner({
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const seededRef = useRef(false);
 
-  const canEdit = role === 'owner' || role === 'editor';
+  const canEdit = (role === 'owner' || role === 'editor') && !meta.trashed;
   const baseFormat = PAGE_FORMATS[pageSize];
   const pageFormat =
     orientation === 'landscape'

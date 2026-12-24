@@ -64,7 +64,9 @@ const QUICK_FUNCTIONS = ['SUM', 'AVERAGE', 'COUNT', 'MAX', 'MIN', 'IF', 'VLOOKUP
 
 export function buildSheetsMenus(ctx: BuildSheetsMenusInput): MenuDefinition[] {
   const { meta, sheets, activeSheet, rawBySheetName, selectedRow, selectedCol, settings, canEdit, t } = ctx;
-  const blockExport = !canEdit && Boolean(meta.disableDownloadCopyPrint);
+  const blockExport =
+    !canEdit &&
+    Boolean(meta.securityRestrictions?.disableViewerDownloadPrintCopy ?? meta.disableDownloadCopyPrint);
 
   return [
     // 1. FILE
@@ -79,7 +81,7 @@ export function buildSheetsMenus(ctx: BuildSheetsMenusInput): MenuDefinition[] {
           ],
         },
         { label: 'Open / Import', shortcut: 'Ctrl+O', onClick: ctx.onOpenImport, disabled: !canEdit },
-        { label: 'Make a copy', onClick: ctx.onMakeCopy },
+        { label: 'Make a copy', onClick: ctx.onMakeCopy, disabled: blockExport },
         {
           label: 'Share',
           dividerBefore: true,

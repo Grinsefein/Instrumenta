@@ -165,7 +165,8 @@ if [[ "$RUN_SMOKE" -eq 1 ]]; then
   curl -fsS "http://127.0.0.1:${SMOKE_PORT}/api/v1/health" >/dev/null
   curl -fsS "http://127.0.0.1:${SMOKE_PORT}/api/health" >/dev/null
   curl -fsS "http://127.0.0.1:${SMOKE_PORT}/api/docs" >/dev/null
-  curl -fsS "http://127.0.0.1:${SMOKE_PORT}/api/android-bundles" >/dev/null
+  BUNDLE_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${SMOKE_PORT}/api/android-bundles")"
+  test "$BUNDLE_STATUS" -eq 404
   if [[ "$SKIP_BUILD" -eq 0 && -f dist/index.html ]]; then
     curl -fsS "http://127.0.0.1:${SMOKE_PORT}/" | grep -q '<div id="root">'
   fi

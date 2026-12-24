@@ -22,9 +22,10 @@ import {
   FolderPlus,
   ChevronRight,
   Home,
+  Pencil,
 } from 'lucide-react';
 import type { DocKind, DocMeta, FolderMeta, TemplateItem, UserProfile } from '../lib/types';
-import { MoveToFolderDialog } from '../components/MoveToFolderDialog';
+import { MoveToFolderModal, type MoveTarget } from '../components/MoveToFolderModal';
 import { WORKSPACE_TEMPLATES } from '../lib/templates';
 import {
   DriveGlyph,
@@ -84,10 +85,13 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const auth = useAuth();
 
   const [docs, setDocs] = useState<DocMeta[]>([]);
-  const [folders, setFolders] = useState<FolderMeta[]>([]);
+  const [folderItems, setFolderItems] = useState<FolderMeta[]>([]);
+  const [allFolders, setAllFolders] = useState<FolderMeta[]>([]);
+  const [breadcrumbs, setBreadcrumbs] = useState<FolderMeta[]>([]);
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
-  const [totalDocs, setTotalDocs] = useState(0);
-  const [hasMoreDocs, setHasMoreDocs] = useState(false);
+  const [totalItems, setTotalItems] = useState(0);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMoreItems, setHasMoreItems] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -116,14 +120,20 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const [androidModalOpen, setAndroidModalOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
-  const [moveTargetDoc, setMoveTargetDoc] = useState<DocMeta | null>(null);
+  const [moveTarget, setMoveTarget] = useState<MoveTarget | null>(null);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
+  const [createFolderParentId, setCreateFolderParentId] = useState<string | null>(null);
   const [creatingFolder, setCreatingFolder] = useState(false);
+  const [renameFolderTarget, setRenameFolderTarget] = useState<FolderMeta | null>(null);
+  const [renameFolderName, setRenameFolderName] = useState('');
+  const [renamingFolder, setRenamingFolder] = useState(false);
   const [deleteFolderTarget, setDeleteFolderTarget] = useState<FolderMeta | null>(null);
+  const [confirmDeleteDoc, setConfirmDeleteDoc] = useState<DocMeta | null>(null);
 
   const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(null);
   const [rowMenu, setRowMenu] = useState<{ doc: DocMeta; x: number; y: number } | null>(null);
+  const [folderMenu, setFolderMenu] = useState<{ folder: FolderMeta; x: number; y: number } | null>(null);
 
   const [localUser, setLocalUser] = useState<UserProfile>(() => getLocalUserProfile());
   const user = useMemo(
@@ -166,39 +176,58 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
 
   const fetchFolders = async () => {
     try {
-      const res = await apiFetch('/api/folders');
+      const qs = new URLSearchParams();
+      if (!auth.token && user.email) qs.set('userEmail', user.email);
+      const res = await apiFetch(`/api/folders${qs.toString() ? `?${qs.toString()}` : ''}`);
       if (res.ok) {
         const data = (await res.json()) as { folders: FolderMeta[] };
-        setFolders(data.folders ?? []);
+        setAllFolders(data.folders ?? []);
       }
     } catch {
       // ignore offline folder fetch failure gracefully
     }
   };
 
-  const fetchDocs = async (offset = 0, append = false) => {
+  const fetchWorkspaceItems = async (cursor: string | null = null, append = false) => {
     if (append) setLoadingMore(true);
     else setLoading(true);
     setError(null);
     try {
       const params = new URLSearchParams();
-      params.set('trashed', '1');
+      params.set('filter', filter);
+      params.set('owner', ownerFilter);
+      params.set('sort', sortOrder === 'title' ? 'title' : 'modified');
       params.set('limit', String(PAGE_SIZE));
-      params.set('offset', String(offset));
       if (debouncedSearch) {
         params.set('q', debouncedSearch);
         params.set('folderId', '*');
-      } else if (filter === 'all' && activeFolderId) {
-        params.set('folderId', activeFolderId);
-      } else if (filter === 'all' && folders.length > 0 && activeFolderId === null) {
+      } else if (filter === 'all') {
+        params.set('folderId', activeFolderId ?? 'root');
+      } else {
         params.set('folderId', '*');
       }
-      const res = await apiFetch(`/api/docs?${params.toString()}`);
-      if (!res.ok) throw new Error('Could not load workspace files');
-      const data = (await res.json()) as { docs: DocMeta[]; total?: number; hasMore?: boolean };
+      if (cursor) params.set('cursor', cursor);
+      if (!auth.token && user.email) params.set('userEmail', user.email);
+
+      const res = await apiFetch(`/api/workspace/items?${params.toString()}`);
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? 'Could not load workspace files');
+      }
+      const data = (await res.json()) as {
+        folders: FolderMeta[];
+        docs: DocMeta[];
+        breadcrumbs?: FolderMeta[];
+        total?: number;
+        nextCursor?: string | null;
+        hasMore?: boolean;
+      };
+      setFolderItems((prev) => (append ? [...prev, ...(data.folders ?? [])] : data.folders ?? []));
       setDocs((prev) => (append ? [...prev, ...(data.docs ?? [])] : data.docs ?? []));
-      setTotalDocs(data.total ?? (data.docs?.length ?? 0));
-      setHasMoreDocs(Boolean(data.hasMore));
+      if (!append) setBreadcrumbs(data.breadcrumbs ?? []);
+      setTotalItems(data.total ?? ((data.folders?.length ?? 0) + (data.docs?.length ?? 0)));
+      setNextCursor(data.nextCursor ?? null);
+      setHasMoreItems(Boolean(data.hasMore && data.nextCursor));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to reach workspace server');
     } finally {
@@ -210,12 +239,12 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   useEffect(() => {
     void fetchFolders();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [auth.token]);
+  }, [auth.token, user.email]);
 
   useEffect(() => {
-    void fetchDocs(0, false);
+    void fetchWorkspaceItems(null, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [auth.token, debouncedSearch, activeFolderId, filter]);
+  }, [auth.token, user.email, debouncedSearch, activeFolderId, filter, ownerFilter, sortOrder]);
 
   const toggleHideTemplates = () => {
     setHideTemplates((prev) => {
@@ -233,58 +262,6 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const activeApp: 'all' | DocKind =
     filter === 'doc' || filter === 'sheet' || filter === 'slide' || filter === 'form' ? filter : initialSection;
 
-  const folderBreadcrumbs = useMemo(() => {
-    const trail: FolderMeta[] = [];
-    const byId = new Map(folders.map((f) => [f.id, f]));
-    let curr = activeFolderId;
-    const seen = new Set<string>();
-    while (curr && byId.has(curr) && !seen.has(curr)) {
-      seen.add(curr);
-      const item = byId.get(curr)!;
-      trail.unshift(item);
-      curr = item.parentId;
-    }
-    return trail;
-  }, [folders, activeFolderId]);
-
-  const visibleFolders = useMemo(() => {
-    if (debouncedSearch || filter !== 'all') return [];
-    return folders.filter((f) => (f.parentId ?? null) === activeFolderId);
-  }, [folders, activeFolderId, debouncedSearch, filter]);
-
-  const visibleDocs = useMemo(() => {
-    const myEmail = user.email.toLowerCase();
-    const filtered = docs.filter((d) => {
-      if (filter === 'trash') {
-        if (!d.trashed) return false;
-      } else {
-        if (d.trashed) return false;
-        if (filter === 'doc' && d.kind !== 'doc') return false;
-        if (filter === 'sheet' && d.kind !== 'sheet') return false;
-        if (filter === 'slide' && d.kind !== 'slide') return false;
-        if (filter === 'form' && d.kind !== 'form') return false;
-        if (filter === 'starred' && !d.starred) return false;
-        if (filter === 'shared' && d.ownerEmail.toLowerCase() === myEmail) return false;
-        if (filter === 'all' && !debouncedSearch && activeFolderId !== null && (d.folderId ?? null) !== activeFolderId) {
-          return false;
-        }
-      }
-      if (ownerFilter === 'me' && d.ownerEmail.toLowerCase() !== myEmail) return false;
-      if (ownerFilter === 'not_me' && d.ownerEmail.toLowerCase() === myEmail) return false;
-      return true;
-    });
-
-    const sorted = [...filtered];
-    if (sortOrder === 'title') {
-      sorted.sort((a, b) => a.title.localeCompare(b.title));
-    } else if (sortOrder === 'modified') {
-      sorted.sort((a, b) => b.updatedAt - a.updatedAt);
-    } else {
-      sorted.sort((a, b) => b.updatedAt - a.updatedAt);
-    }
-    return sorted;
-  }, [docs, filter, ownerFilter, sortOrder, user.email, debouncedSearch, activeFolderId]);
-
   const groupedSheetDocs = useMemo(() => {
     const now = new Date();
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
@@ -294,7 +271,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     const prev30: DocMeta[] = [];
     const earlier: DocMeta[] = [];
 
-    for (const d of visibleDocs) {
+    for (const d of docs) {
       if (d.updatedAt >= startOfToday) today.push(d);
       else if (d.updatedAt >= thirtyDaysAgo) prev30.push(d);
       else earlier.push(d);
@@ -305,7 +282,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     if (prev30.length > 0) groups.push({ key: 'prev30', label: t('groupPrev30'), items: prev30 });
     if (earlier.length > 0) groups.push({ key: 'earlier', label: t('groupEarlier'), items: earlier });
     return groups;
-  }, [visibleDocs, t]);
+  }, [docs, t]);
 
   const stripAspect: 'portrait' | 'sheet' | 'slide' =
     filter === 'sheet' || filter === 'form' ? 'sheet' : filter === 'slide' ? 'slide' : 'portrait';
@@ -367,21 +344,28 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   };
 
   const toggleStar = async (doc: DocMeta) => {
-    const previous = doc.starred;
-    const next = !previous;
-    setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, starred: next } : d)));
+    const next = !doc.starred;
+    setDocs((prev) =>
+      filter === 'starred' && !next
+        ? prev.filter((d) => d.id !== doc.id)
+        : prev.map((d) => (d.id === doc.id ? { ...d, starred: next } : d)),
+    );
     try {
       const res = await apiFetch(`/api/docs/${doc.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ starred: next }),
+        body: JSON.stringify({
+          starred: next,
+          userEmail: user.email,
+          userName: user.name,
+        }),
       });
       if (!res.ok) {
-        setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, starred: previous } : d)));
+        void fetchWorkspaceItems(null, false);
         showSnackbar({ message: 'Could not update star status.', tone: 'error' });
       }
     } catch {
-      setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, starred: previous } : d)));
+      void fetchWorkspaceItems(null, false);
       showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
     }
   };
@@ -391,10 +375,15 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
       const res = await apiFetch(`/api/docs/${doc.id}/duplicate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ actorName: user.name, actorEmail: user.email }),
+        body: JSON.stringify({
+          actorName: user.name,
+          actorEmail: user.email,
+          userEmail: user.email,
+          userName: user.name,
+        }),
       });
       if (res.ok) {
-        await fetchDocs();
+        await fetchWorkspaceItems(null, false);
         showSnackbar({ message: `Duplicated “${doc.title}”.`, tone: 'success' });
       } else {
         showSnackbar({ message: 'Could not duplicate that file.', tone: 'error' });
@@ -405,45 +394,62 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   };
 
   const moveToTrash = async (doc: DocMeta) => {
-    const previous = doc.trashed;
-    const next = !previous;
-    setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, trashed: next } : d)));
+    const next = !doc.trashed;
     try {
       const res = await apiFetch(`/api/docs/${doc.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ trashed: next }),
+        body: JSON.stringify({
+          trashed: next,
+          userEmail: user.email,
+          userName: user.name,
+        }),
       });
       if (!res.ok) {
-        setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, trashed: previous } : d)));
         showSnackbar({ message: 'Could not update file status.', tone: 'error' });
         return;
       }
+      await fetchWorkspaceItems(null, false);
       showSnackbar({
         message: next ? `Moved “${doc.title}” to Trash.` : `Restored “${doc.title}”.`,
         tone: 'info',
       });
     } catch {
-      setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, trashed: previous } : d)));
       showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
     }
   };
 
-  const deleteForever = async (doc: DocMeta) => {
+  const handleConfirmDeleteDoc = async () => {
+    if (!confirmDeleteDoc) return;
+    const doc = confirmDeleteDoc;
+    setConfirmDeleteDoc(null);
     const snapshot = docs;
     setDocs((prev) => prev.filter((d) => d.id !== doc.id));
     try {
-      const res = await apiFetch(`/api/docs/${doc.id}`, { method: 'DELETE' });
+      const qs = !auth.token && user.email ? `?userEmail=${encodeURIComponent(user.email)}` : '';
+      const res = await apiFetch(`/api/docs/${doc.id}${qs}`, { method: 'DELETE' });
       if (!res.ok) {
         setDocs(snapshot);
         showSnackbar({ message: 'Only the owner can delete this file permanently.', tone: 'error' });
         return;
       }
+      setTotalItems((n) => Math.max(0, n - 1));
       showSnackbar({ message: `Deleted “${doc.title}” permanently.`, tone: 'info' });
     } catch {
       setDocs(snapshot);
       showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
     }
+  };
+
+  const openDoc = (doc: DocMeta) => {
+    if (doc.trashed) {
+      showSnackbar({
+        message: 'This file is in Trash. Restore it from the menu to open or edit.',
+        tone: 'info',
+      });
+      return;
+    }
+    onNavigate(`/${doc.kind}s/${doc.id}`);
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -530,16 +536,23 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
       const res = await apiFetch('/api/folders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: trimmed, parentId: activeFolderId }),
+        body: JSON.stringify({
+          name: trimmed,
+          parentId: createFolderParentId,
+          userEmail: user.email,
+          userName: user.name,
+        }),
       });
       if (res.ok) {
         const data = (await res.json()) as { folder: FolderMeta };
-        setFolders((prev) => [...prev, data.folder].sort((a, b) => a.name.localeCompare(b.name)));
         setNewFolderName('');
         setNewFolderOpen(false);
+        await fetchFolders();
+        await fetchWorkspaceItems(null, false);
         showSnackbar({ message: `Created folder “${data.folder.name}”.`, tone: 'success' });
       } else {
-        showSnackbar({ message: 'Could not create folder.', tone: 'error' });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        showSnackbar({ message: data.error ?? 'Could not create folder.', tone: 'error' });
       }
     } catch {
       showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
@@ -548,17 +561,91 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     }
   };
 
+  const handleRenameFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renameFolderTarget) return;
+    const trimmed = renameFolderName.trim();
+    if (!trimmed) return;
+    setRenamingFolder(true);
+    try {
+      const res = await apiFetch(`/api/folders/${renameFolderTarget.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: trimmed,
+          userEmail: user.email,
+          userName: user.name,
+        }),
+      });
+      if (res.ok) {
+        setRenameFolderTarget(null);
+        await fetchFolders();
+        await fetchWorkspaceItems(null, false);
+        showSnackbar({ message: `Renamed folder to “${trimmed}”.`, tone: 'success' });
+      } else {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        showSnackbar({ message: data.error ?? 'Could not rename folder.', tone: 'error' });
+      }
+    } catch {
+      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
+    } finally {
+      setRenamingFolder(false);
+    }
+  };
+
+  const toggleFolderTrash = async (folder: FolderMeta, trashed: boolean) => {
+    try {
+      const res = await apiFetch(`/api/folders/${folder.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          trashed,
+          userEmail: user.email,
+          userName: user.name,
+        }),
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        showSnackbar({ message: data.error ?? 'Could not update folder.', tone: 'error' });
+        return;
+      }
+      if (trashed && activeFolderId === folder.id) {
+        setActiveFolderId(folder.parentId ?? null);
+      }
+      await fetchFolders();
+      await fetchWorkspaceItems(null, false);
+      showSnackbar({
+        message: trashed ? `Moved folder “${folder.name}” to Trash.` : `Restored folder “${folder.name}”.`,
+        tone: 'info',
+      });
+    } catch {
+      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
+    }
+  };
+
   const handleConfirmDeleteFolder = async () => {
     if (!deleteFolderTarget) return;
     const target = deleteFolderTarget;
     setDeleteFolderTarget(null);
     try {
-      const res = await apiFetch(`/api/folders/${target.id}`, { method: 'DELETE' });
+      const params = new URLSearchParams();
+      if (target.trashedAt != null) params.set('cascade', '1');
+      if (!auth.token && user.email) params.set('userEmail', user.email);
+      const res = await apiFetch(
+        `/api/folders/${target.id}${params.toString() ? `?${params.toString()}` : ''}`,
+        { method: 'DELETE' },
+      );
       if (res.ok) {
         await fetchFolders();
-        await fetchDocs(0, false);
+        await fetchWorkspaceItems(null, false);
         if (activeFolderId === target.id) setActiveFolderId(target.parentId ?? null);
-        showSnackbar({ message: `Deleted folder “${target.name}”.`, tone: 'info' });
+        showSnackbar({
+          message:
+            target.trashedAt != null
+              ? `Deleted folder “${target.name}” permanently.`
+              : `Deleted folder “${target.name}”.`,
+          tone: 'info',
+        });
       } else {
         showSnackbar({ message: 'Could not delete folder.', tone: 'error' });
       }
@@ -567,7 +654,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     }
   };
 
-  const handleDriveComingSoon = () => {
+  const handleOpenWorkspaceFolders = () => {
     setFilter('all');
     setActiveFolderId(null);
     onNavigate('/');
@@ -581,7 +668,15 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const openOverflowMenu = (doc: DocMeta, e: React.MouseEvent) => {
     e.stopPropagation();
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    setRowMenu({ doc, x: rect.left - 180, y: rect.bottom + 4 });
+    setFolderMenu(null);
+    setRowMenu({ doc, x: Math.max(8, rect.left - 180), y: rect.bottom + 4 });
+  };
+
+  const openFolderOverflowMenu = (folder: FolderMeta, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    setRowMenu(null);
+    setFolderMenu({ folder, x: Math.max(8, rect.left - 160), y: rect.bottom + 4 });
   };
 
   const overflowMenuItems = useMemo<ContextMenuItem[]>(() => {
@@ -595,7 +690,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
           icon: <Trash2 className="w-4 h-4" />,
           danger: true,
           dividerBefore: true,
-          onClick: () => deleteForever(doc),
+          onClick: () => setConfirmDeleteDoc(doc),
         },
       ];
     }
@@ -608,7 +703,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
       {
         label: 'Move to folder',
         icon: <Folder className="w-4 h-4" />,
-        onClick: () => setMoveTargetDoc(doc),
+        onClick: () => setMoveTarget({ itemType: 'doc', item: doc }),
       },
       { label: t('duplicate'), icon: <Copy className="w-4 h-4" />, onClick: () => duplicateDoc(doc) },
       {
@@ -621,6 +716,68 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rowMenu, t]);
+
+  const folderMenuItems = useMemo<ContextMenuItem[]>(() => {
+    if (!folderMenu) return [];
+    const folder = folderMenu.folder;
+    if (folder.trashedAt != null) {
+      return [
+        {
+          label: t('restore'),
+          icon: <RotateCcw className="w-4 h-4" />,
+          onClick: () => void toggleFolderTrash(folder, false),
+        },
+        {
+          label: t('deleteForever'),
+          icon: <Trash2 className="w-4 h-4" />,
+          danger: true,
+          dividerBefore: true,
+          onClick: () => setDeleteFolderTarget(folder),
+        },
+      ];
+    }
+    return [
+      {
+        label: 'Open folder',
+        icon: <FolderOpen className="w-4 h-4" />,
+        onClick: () => {
+          setFilter('all');
+          setSearch('');
+          setActiveFolderId(folder.id);
+        },
+      },
+      {
+        label: 'New subfolder',
+        icon: <FolderPlus className="w-4 h-4" />,
+        onClick: () => {
+          setCreateFolderParentId(folder.id);
+          setNewFolderName('');
+          setNewFolderOpen(true);
+        },
+      },
+      {
+        label: 'Rename',
+        icon: <Pencil className="w-4 h-4" />,
+        onClick: () => {
+          setRenameFolderTarget(folder);
+          setRenameFolderName(folder.name);
+        },
+      },
+      {
+        label: 'Move to folder',
+        icon: <Folder className="w-4 h-4" />,
+        onClick: () => setMoveTarget({ itemType: 'folder', item: folder }),
+      },
+      {
+        label: t('moveToTrash'),
+        icon: <Trash2 className="w-4 h-4" />,
+        danger: true,
+        dividerBefore: true,
+        onClick: () => void toggleFolderTrash(folder, true),
+      },
+    ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [folderMenu, t]);
 
   const headerAppTitle =
     activeApp === 'doc'
@@ -784,6 +941,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
           type="button"
           data-testid="new-folder-btn"
           onClick={() => {
+            setCreateFolderParentId(activeFolderId);
             setNewFolderName('');
             setNewFolderOpen(true);
           }}
@@ -823,17 +981,17 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     return (
       <div
         key={doc.id}
-        role={doc.trashed ? undefined : 'button'}
-        tabIndex={doc.trashed ? undefined : 0}
-        onClick={() => !doc.trashed && onNavigate(`/${doc.kind}s/${doc.id}`)}
+        role="button"
+        tabIndex={0}
+        onClick={() => openDoc(doc)}
         onKeyDown={(e) => {
-          if (!doc.trashed && (e.key === 'Enter' || e.key === ' ')) {
+          if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            onNavigate(`/${doc.kind}s/${doc.id}`);
+            openDoc(doc);
           }
         }}
-        className={`h-[52px] px-3 sm:px-4 rounded-full grid grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(0,1.8fr)_180px_180px_44px] items-center gap-3 transition-colors ${
-          doc.trashed ? 'opacity-70' : 'hover:bg-[#F1F3F4] cursor-pointer'
+        className={`h-[52px] px-3 sm:px-4 rounded-full grid grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(0,1.8fr)_180px_180px_44px] items-center gap-3 transition-colors cursor-pointer ${
+          doc.trashed ? 'opacity-70 hover:bg-[#F1F3F4]' : 'hover:bg-[#F1F3F4]'
         }`}
       >
         <div className="flex items-center gap-3.5 min-w-0">
@@ -909,8 +1067,8 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
               data-testid="home-search-input"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search files (try owner:, type:doc, is:starred)"
-              title="Supports operators: owner:name, type:doc|sheet|slide|form, is:starred"
+              placeholder="Search (owner:, type:docs|sheets|slides|forms|folder, is:starred, in:trash)"
+              title="Supports operators: owner:name, type:docs|sheets|slides|forms|folder, is:starred, in:trash"
               aria-label={t('searchShort')}
               className="w-full h-full bg-transparent pl-12 pr-9 text-[15px] text-[#202124] placeholder:text-[#444746] outline-none rounded-full"
             />
@@ -1031,7 +1189,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                     data-testid="launcher-folders-button"
                     onClick={() => {
                       setLauncherOpen(false);
-                      handleDriveComingSoon();
+                      handleOpenWorkspaceFolders();
                     }}
                     className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-[#F0F4F9] cursor-pointer"
                   >
@@ -1312,7 +1470,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
           )}
 
           {/* Folder breadcrumbs */}
-          {filter === 'all' && !debouncedSearch && (activeFolderId !== null || visibleFolders.length > 0) && (
+          {filter === 'all' && !debouncedSearch && (activeFolderId !== null || folderItems.length > 0) && (
             <nav
               aria-label="Folder breadcrumbs"
               data-testid="folder-breadcrumbs"
@@ -1328,7 +1486,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                 <Home className="w-3.5 h-3.5" />
                 Workspace
               </button>
-              {folderBreadcrumbs.map((crumb) => (
+              {breadcrumbs.map((crumb) => (
                 <span key={crumb.id} className="inline-flex items-center gap-1 shrink-0">
                   <ChevronRight className="w-3.5 h-3.5 text-[#5F6368]" />
                   <button
@@ -1345,33 +1503,52 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
             </nav>
           )}
 
-          {/* Subfolder grid */}
-          {visibleFolders.length > 0 && (
+          {/* Folder grid */}
+          {folderItems.length > 0 && (
             <div className="mb-5 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
-              {visibleFolders.map((folder) => (
-                <div
-                  key={folder.id}
-                  data-testid={`folder-card-${folder.id}`}
-                  className="group flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border border-[#DFE1E5] bg-[#F8F9FA] hover:bg-[#EDF2FA] hover:border-[#C2D7FA] transition-colors"
-                >
-                  <button
-                    type="button"
-                    onClick={() => setActiveFolderId(folder.id)}
-                    className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+              {folderItems.map((folder) => {
+                const isTrashed = folder.trashedAt != null;
+                return (
+                  <div
+                    key={folder.id}
+                    data-testid={`folder-card-${folder.id}`}
+                    className={`group flex items-center justify-between gap-1.5 pl-3.5 pr-1.5 py-2 rounded-xl border transition-colors ${
+                      isTrashed
+                        ? 'border-[#E0E0E0] bg-[#F8F9FA]/70 opacity-75'
+                        : 'border-[#DFE1E5] bg-[#F8F9FA] hover:bg-[#EDF2FA] hover:border-[#C2D7FA]'
+                    }`}
                   >
-                    <Folder className="w-5 h-5 text-[#5F6368] fill-[#5F6368]/15 shrink-0" />
-                    <span className="text-[13.5px] font-medium text-[#202124] truncate">{folder.name}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeleteFolderTarget(folder)}
-                    aria-label={`Delete folder ${folder.name}`}
-                    className="p-1 rounded-full text-[#5F6368] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-white hover:text-[#C5221F] transition-opacity cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isTrashed) {
+                          showSnackbar({
+                            message: 'This folder is in Trash. Restore it from the menu to open.',
+                            tone: 'info',
+                          });
+                          return;
+                        }
+                        setFilter('all');
+                        setSearch('');
+                        setActiveFolderId(folder.id);
+                      }}
+                      className="flex items-center gap-2.5 min-w-0 flex-1 py-0.5 text-left cursor-pointer"
+                    >
+                      <Folder className="w-5 h-5 text-[#5F6368] fill-[#5F6368]/15 shrink-0" />
+                      <span className="text-[13.5px] font-medium text-[#202124] truncate">{folder.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`folder-menu-btn-${folder.id}`}
+                      onClick={(e) => openFolderOverflowMenu(folder, e)}
+                      aria-label={`More actions for folder ${folder.name}`}
+                      className="w-7 h-7 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-white shrink-0 cursor-pointer"
+                    >
+                      <MoreVertical className="w-4 h-4" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -1390,13 +1567,13 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
               <p className="text-[15px] text-[#C5221F] font-medium">{error}</p>
               <button
                 type="button"
-                onClick={() => void fetchDocs(0, false)}
+                onClick={() => void fetchWorkspaceItems(null, false)}
                 className="px-5 py-2 text-[13.5px] font-medium bg-[#1A73E8] text-white rounded-full hover:bg-[#1765CC] cursor-pointer"
               >
                 Try again
               </button>
             </div>
-          ) : visibleDocs.length === 0 ? (
+          ) : docs.length === 0 && folderItems.length === 0 ? (
             <div
               data-testid="home-empty-state"
               className="border border-[#E0E0E0] rounded-[4px] bg-white py-12 px-6 text-center space-y-1.5"
@@ -1424,9 +1601,9 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                         : t('emptyCreateHint')}
               </p>
             </div>
-          ) : viewMode === 'grid' ? (
+          ) : docs.length === 0 ? null : viewMode === 'grid' ? (
             <div className={cardGridClass}>
-              {visibleDocs.map((doc) => {
+              {docs.map((doc) => {
                 const previewAspect =
                   filter === 'slide'
                     ? 'aspect-[16/9]'
@@ -1436,25 +1613,25 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                 return (
                   <div
                     key={doc.id}
-                    role={doc.trashed ? undefined : 'button'}
-                    tabIndex={doc.trashed ? undefined : 0}
-                    onClick={() => !doc.trashed && onNavigate(`/${doc.kind}s/${doc.id}`)}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => openDoc(doc)}
                     onKeyDown={(e) => {
-                      if (!doc.trashed && (e.key === 'Enter' || e.key === ' ')) {
+                      if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        onNavigate(`/${doc.kind}s/${doc.id}`);
+                        openDoc(doc);
                       }
                     }}
-                    className={`group rounded-[4px] border border-[#DFE1E5] bg-white overflow-hidden transition-colors flex flex-col ${
+                    className={`group rounded-[4px] border border-[#DFE1E5] bg-white overflow-hidden transition-colors flex flex-col cursor-pointer ${
                       doc.trashed
-                        ? 'opacity-75'
+                        ? 'opacity-75 hover:border-[#9AA0A6]'
                         : doc.kind === 'sheet'
-                          ? 'hover:border-[#0F9D58] cursor-pointer'
+                          ? 'hover:border-[#0F9D58]'
                           : doc.kind === 'slide'
-                            ? 'hover:border-[#E37400] cursor-pointer'
+                            ? 'hover:border-[#E37400]'
                             : doc.kind === 'form'
-                              ? 'hover:border-[#673AB7] cursor-pointer'
-                              : 'hover:border-[#1A73E8] cursor-pointer'
+                              ? 'hover:border-[#673AB7]'
+                              : 'hover:border-[#1A73E8]'
                     }`}
                   >
                     <div className={`w-full ${previewAspect} overflow-hidden bg-[#F8F9FA]`}>
@@ -1503,19 +1680,19 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
               ))}
             </div>
           ) : (
-            <div className="space-y-0.5">{visibleDocs.map(renderListRow)}</div>
+            <div className="space-y-0.5">{docs.map(renderListRow)}</div>
           )}
 
-          {hasMoreDocs && (
+          {hasMoreItems && (
             <div className="mt-6 flex justify-center">
               <button
                 type="button"
                 data-testid="load-more-docs"
                 disabled={loadingMore}
-                onClick={() => void fetchDocs(docs.length, true)}
+                onClick={() => void fetchWorkspaceItems(nextCursor, true)}
                 className="px-5 py-2 rounded-full border border-[#DADCE0] bg-white text-[13.5px] font-medium text-[#1A73E8] hover:bg-[#F8F9FA] disabled:opacity-50 cursor-pointer"
               >
-                {loadingMore ? 'Loading…' : `Load more (${docs.length} of ${totalDocs})`}
+                {loadingMore ? 'Loading…' : `Load more (${folderItems.length + docs.length} of ${totalItems})`}
               </button>
             </div>
           )}
@@ -1527,13 +1704,27 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         open={drawerOpen}
         activeApp={activeApp}
         activeFilter={filter}
+        folders={allFolders}
+        activeFolderId={activeFolderId}
         onClose={() => setDrawerOpen(false)}
         onNavigateApp={handleNavigateApp}
-        onSelectFilter={(next) => setFilter(next)}
+        onSelectFilter={(next) => {
+          setFilter(next);
+          if (next !== 'all') setActiveFolderId(null);
+        }}
+        onSelectFolder={(fid) => {
+          setFilter('all');
+          setSearch('');
+          setActiveFolderId(fid);
+        }}
+        onCreateFolder={(parentId) => {
+          setCreateFolderParentId(parentId);
+          setNewFolderName('');
+          setNewFolderOpen(true);
+        }}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenAndroidApps={() => setAndroidModalOpen(true)}
         onOpenHelp={() => setHelpOpen(true)}
-        onOpenDriveComingSoon={handleDriveComingSoon}
         onOpenLegal={(kind) => setLegalKind(kind)}
       />
 
@@ -1564,13 +1755,22 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         />
       )}
 
-      {/* Overflow action menu */}
+      {/* Overflow action menu (docs) */}
       <ContextMenu
         open={Boolean(rowMenu)}
         x={rowMenu?.x ?? 0}
         y={rowMenu?.y ?? 0}
         items={overflowMenuItems}
         onClose={() => setRowMenu(null)}
+      />
+
+      {/* Overflow action menu (folders) */}
+      <ContextMenu
+        open={Boolean(folderMenu)}
+        x={folderMenu?.x ?? 0}
+        y={folderMenu?.y ?? 0}
+        items={folderMenuItems}
+        onClose={() => setFolderMenu(null)}
       />
 
       {/* Local Profile Editor Modal */}
@@ -1659,15 +1859,16 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
       <HomeLegalModal kind={legalKind} onClose={() => setLegalKind(null)} />
       <AndroidAppsModal open={androidModalOpen} onClose={() => setAndroidModalOpen(false)} />
 
-      {moveTargetDoc && (
-        <MoveToFolderDialog
-          open={Boolean(moveTargetDoc)}
-          doc={moveTargetDoc}
-          onClose={() => setMoveTargetDoc(null)}
-          onMoved={(updated) => {
-            setDocs((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      {moveTarget && (
+        <MoveToFolderModal
+          open={Boolean(moveTarget)}
+          target={moveTarget}
+          onClose={() => setMoveTarget(null)}
+          onMoved={(result) => {
             void fetchFolders();
-            showSnackbar({ message: `Moved “${updated.title}”.`, tone: 'success' });
+            void fetchWorkspaceItems(null, false);
+            const label = result.itemType === 'doc' ? result.doc.title : result.folder.name;
+            showSnackbar({ message: `Moved “${label}”.`, tone: 'success' });
           }}
         />
       )}
@@ -1727,10 +1928,65 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         </div>
       )}
 
+      {renameFolderTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="rename-folder-title"
+          data-testid="rename-folder-dialog"
+          className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/40 backdrop-blur-[2px] p-4"
+          onClick={() => setRenameFolderTarget(null)}
+        >
+          <form
+            onSubmit={(e) => void handleRenameFolder(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm bg-white rounded-[24px] border border-[#E0E0E0] shadow-[0_16px_48px_rgba(15,23,42,0.2)] overflow-hidden"
+          >
+            <div className="px-6 pt-5 pb-3 border-b border-[#E8EAED]">
+              <h2 id="rename-folder-title" className="font-display text-lg font-medium text-[#202124]">
+                Rename folder
+              </h2>
+            </div>
+            <div className="p-6">
+              <label htmlFor="home-rename-folder-input" className="block text-xs font-medium text-[#3C4043] mb-1.5">
+                Folder name
+              </label>
+              <input
+                id="home-rename-folder-input"
+                autoFocus
+                type="text"
+                data-testid="rename-folder-name-input"
+                value={renameFolderName}
+                onChange={(e) => setRenameFolderName(e.target.value)}
+                className="w-full text-sm px-3.5 py-2 border border-[#DADCE0] rounded-lg focus:border-[#1A73E8] outline-none"
+              />
+            </div>
+            <div className="px-6 py-4 bg-[#F8F9FA] border-t border-[#E8EAED] flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRenameFolderTarget(null)}
+                className="px-4 py-2 text-sm text-[#3C4043] hover:bg-[#E8EAED] rounded-full cursor-pointer"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="submit"
+                data-testid="confirm-rename-folder-btn"
+                disabled={renamingFolder || !renameFolderName.trim()}
+                className="px-5 py-2 text-sm font-medium bg-[#1A73E8] text-white rounded-full hover:bg-[#1765CC] disabled:opacity-40 cursor-pointer"
+              >
+                Save
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {deleteFolderTarget && (
         <div
           role="dialog"
           aria-modal="true"
+          data-testid="delete-folder-dialog"
           className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/40 backdrop-blur-[2px] p-4"
           onClick={() => setDeleteFolderTarget(null)}
         >
@@ -1739,10 +1995,14 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
             className="w-full max-w-sm bg-white rounded-[24px] border border-[#E0E0E0] shadow-[0_16px_48px_rgba(15,23,42,0.2)] p-6 space-y-4"
           >
             <h2 className="font-display text-base font-medium text-[#202124]">
-              Delete folder “{deleteFolderTarget.name}”?
+              {deleteFolderTarget.trashedAt != null
+                ? `Delete folder “${deleteFolderTarget.name}” forever?`
+                : `Delete folder “${deleteFolderTarget.name}”?`}
             </h2>
             <p className="text-sm text-[#5F6368]">
-              Files and subfolders inside will be moved up one level so nothing is lost.
+              {deleteFolderTarget.trashedAt != null
+                ? 'This folder and all files and subfolders inside it will be permanently deleted. This cannot be undone.'
+                : 'Files and subfolders inside will be moved up one level so nothing is lost.'}
             </p>
             <div className="flex justify-end gap-2">
               <button
@@ -1758,7 +2018,46 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                 onClick={() => void handleConfirmDeleteFolder()}
                 className="px-5 py-2 text-sm font-medium bg-[#C5221F] text-white rounded-full hover:bg-[#A50E0E] cursor-pointer"
               >
-                Delete folder
+                {deleteFolderTarget.trashedAt != null ? t('deleteForever') : 'Delete folder'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmDeleteDoc && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-testid="delete-doc-confirm-dialog"
+          className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/40 backdrop-blur-[2px] p-4"
+          onClick={() => setConfirmDeleteDoc(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm bg-white rounded-[24px] border border-[#E0E0E0] shadow-[0_16px_48px_rgba(15,23,42,0.2)] p-6 space-y-4"
+          >
+            <h2 className="font-display text-base font-medium text-[#202124]">
+              Delete “{confirmDeleteDoc.title}” forever?
+            </h2>
+            <p className="text-sm text-[#5F6368]">
+              This file will be permanently removed and cannot be restored.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteDoc(null)}
+                className="px-4 py-2 text-sm text-[#3C4043] hover:bg-[#E8EAED] rounded-full cursor-pointer"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-delete-doc-btn"
+                onClick={() => void handleConfirmDeleteDoc()}
+                className="px-5 py-2 text-sm font-medium bg-[#C5221F] text-white rounded-full hover:bg-[#A50E0E] cursor-pointer"
+              >
+                {t('deleteForever')}
               </button>
             </div>
           </div>

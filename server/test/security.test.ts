@@ -133,11 +133,9 @@ test('cross-account isolation, owner-only ACL/delete, and private read guards', 
     assert.equal(bobList.status, 200);
     assert.equal(bobList.json.docs.some((d: any) => d.id === docId), false);
 
-    // Bob's metadata read strips sharedWith and downgrades to viewer
+    // Bob has no grant or link on Alice's private doc -> 403 Forbidden
     const bobGet = await request(baseUrl, 'GET', `/api/docs/${docId}`, bobToken);
-    assert.equal(bobGet.status, 200);
-    assert.equal(bobGet.json.role, 'viewer');
-    assert.deepEqual(bobGet.json.doc.sharedWith, []);
+    assert.equal(bobGet.status, 403);
 
     // Bob cannot edit, delete, change ACL, or read comments/versions/previews
     assert.equal(
@@ -175,11 +173,12 @@ test('cross-account isolation, owner-only ACL/delete, and private read guards', 
 
 test('cross-document comment thread reply and status changes are blocked', async () => {
   await withServer(async ({ baseUrl }) => {
-    const docA = (await request(baseUrl, 'POST', '/api/docs', null, { kind: 'doc', title: 'Doc A' })).json.doc;
-    const docB = (await request(baseUrl, 'POST', '/api/docs', null, { kind: 'doc', title: 'Doc B' })).json.doc;
+    const ownerEmail = 'crossdoc@demo.local';
+    const docA = (await request(baseUrl, 'POST', '/api/docs', null, { kind: 'doc', title: 'Doc A', ownerEmail })).json.doc;
+    const docB = (await request(baseUrl, 'POST', '/api/docs', null, { kind: 'doc', title: 'Doc B', ownerEmail })).json.doc;
 
     const thread = (
-      await request(baseUrl, 'POST', `/api/docs/${docA.id}/comments`, null, { body: 'On Doc A' })
+      await request(baseUrl, 'POST', `/api/docs/${docA.id}/comments`, null, { body: 'On Doc A', authorEmail: ownerEmail })
     ).json.thread;
 
     const replyCross = await request(
@@ -187,7 +186,7 @@ test('cross-document comment thread reply and status changes are blocked', async
       'POST',
       `/api/docs/${docB.id}/comments/${thread.id}/replies`,
       null,
-      { body: 'Cross-doc reply' },
+      { body: 'Cross-doc reply', authorEmail: ownerEmail },
     );
     assert.equal(replyCross.status, 404);
 
@@ -196,7 +195,7 @@ test('cross-document comment thread reply and status changes are blocked', async
       'PATCH',
       `/api/docs/${docB.id}/comments/${thread.id}`,
       null,
-      { status: 'resolved' },
+      { status: 'resolved', userEmail: ownerEmail },
     );
     assert.equal(statusCross.status, 404);
   });
@@ -204,21 +203,25 @@ test('cross-document comment thread reply and status changes are blocked', async
 
 test('form response edit requires matching token/user and neutralizes formula prefixes in linked sheet', async () => {
   await withServer(async ({ baseUrl, instance }) => {
+    const ownerEmail = 'form-owner@demo.local';
+    const q = `?userEmail=${encodeURIComponent(ownerEmail)}`;
     const createRes = await request(baseUrl, 'POST', '/api/docs', null, {
       kind: 'form',
       title: 'Feedback Form',
       templateId: 'form-blank',
+      ownerEmail,
     });
     assert.equal(createRes.status, 201);
     const formId = createRes.json.doc.id;
 
     // Configure form with editable responses, email collection, and a linked sheet
-    const defRes = await request(baseUrl, 'GET', `/api/forms/${formId}`, null);
+    const defRes = await request(baseUrl, 'GET', `/api/forms/${formId}${q}`, null);
     assert.equal(defRes.status, 200);
     const def = defRes.json.form;
     const qId = def.questions[0].id;
     const saveDef = await request(baseUrl, 'PUT', `/api/forms/${formId}`, null, {
       ...def,
+      userEmail: ownerEmail,
       settings: {
         ...def.settings,
         collectEmail: true,
@@ -280,7 +283,9 @@ test('form response edit requires matching token/user and neutralizes formula pr
     assert.equal(validEdit.status, 200);
 
     // Link a sheet and confirm formula prefixes are neutralized with a leading apostrophe
-    const linkRes = await request(baseUrl, 'POST', `/api/forms/${formId}/link-sheet`, null, {});
+    const linkRes = await request(baseUrl, 'POST', `/api/forms/${formId}/link-sheet`, null, {
+      userEmail: ownerEmail,
+    });
     assert.equal(linkRes.status, 201);
     const sheetId = linkRes.json.sheetId;
     const sheetDoc = instance.store.getYDoc(sheetId);
@@ -367,8 +372,9 @@ test('malformed WebSocket upgrade URL returns 400 without crashing server', asyn
 
 test('folders CRUD, cycle prevention, and safe delete reparenting', async () => {
   await withServer(async ({ baseUrl }) => {
+    const ownerEmail = 'folders@demo.local';
     const rootFolder = (
-      await request(baseUrl, 'POST', '/api/folders', null, { name: 'Engineering' })
+      await request(baseUrl, 'POST', '/api/folders', null, { name: 'Engineering', userEmail: ownerEmail })
     ).json.folder;
     assert.ok(rootFolder?.id);
 
@@ -376,6 +382,7 @@ test('folders CRUD, cycle prevention, and safe delete reparenting', async () => 
       await request(baseUrl, 'POST', '/api/folders', null, {
         name: 'Specs',
         parentId: rootFolder.id,
+        userEmail: ownerEmail,
       })
     ).json.folder;
     assert.equal(childFolder.parentId, rootFolder.id);
@@ -383,6 +390,7 @@ test('folders CRUD, cycle prevention, and safe delete reparenting', async () => 
     // Cycle check: setting Engineering.parentId = Specs.id must fail with 400
     const cycleRes = await request(baseUrl, 'PATCH', `/api/folders/${rootFolder.id}`, null, {
       parentId: childFolder.id,
+      userEmail: ownerEmail,
     });
     assert.equal(cycleRes.status, 400);
 
@@ -391,15 +399,26 @@ test('folders CRUD, cycle prevention, and safe delete reparenting', async () => 
       kind: 'doc',
       title: 'RFC 001',
       folderId: childFolder.id,
+      ownerEmail,
     });
     assert.equal(docRes.status, 201);
     assert.equal(docRes.json.doc.folderId, childFolder.id);
 
     // Delete Specs -> RFC 001 must reparent to Engineering (not be deleted)
-    const delChild = await request(baseUrl, 'DELETE', `/api/folders/${childFolder.id}`, null);
+    const delChild = await request(
+      baseUrl,
+      'DELETE',
+      `/api/folders/${childFolder.id}?userEmail=${encodeURIComponent(ownerEmail)}`,
+      null,
+    );
     assert.equal(delChild.status, 200);
 
-    const docAfter = await request(baseUrl, 'GET', `/api/docs/${docRes.json.doc.id}`, null);
+    const docAfter = await request(
+      baseUrl,
+      'GET',
+      `/api/docs/${docRes.json.doc.id}?userEmail=${encodeURIComponent(ownerEmail)}`,
+      null,
+    );
     assert.equal(docAfter.status, 200);
     assert.equal(docAfter.json.doc.folderId, rootFolder.id);
   });
@@ -481,14 +500,14 @@ test('server search operators, pagination, expiring link sharing, and activity l
     assert.equal(bobActive.json.role, 'commenter');
     assert.equal(bobActive.json.doc.disableDownloadCopyPrint, true);
 
-    // Expired link falls back to restricted viewer
+    // Expired link falls back to private-by-default 'none' -> 403 Forbidden
     await request(baseUrl, 'PUT', `/api/docs/${d1.id}/permissions`, aliceToken, {
       linkAccess: 'anyone',
       linkRole: 'editor',
       linkExpiresAt: Date.now() - 1000,
     });
     const bobExpired = await request(baseUrl, 'GET', `/api/docs/${d1.id}`, bobToken);
-    assert.equal(bobExpired.json.role, 'viewer');
+    assert.equal(bobExpired.status, 403);
 
     // Activity log records creation and share updates
     const actRes = await request(baseUrl, 'GET', `/api/docs/${d1.id}/activity`, aliceToken);

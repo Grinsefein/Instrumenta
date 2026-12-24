@@ -2,6 +2,12 @@ export type DocKind = 'doc' | 'sheet' | 'slide' | 'form';
 
 export type DocRole = 'owner' | 'editor' | 'commenter' | 'viewer';
 
+export type EffectiveDocRole = 'none' | DocRole;
+
+export interface DocSecurityRestrictions {
+  disableViewerDownloadPrintCopy: boolean;
+}
+
 export type LinkAccessKind = 'restricted' | 'anyone';
 
 export interface PermissionEntry {
@@ -46,6 +52,7 @@ export interface DocMeta {
   linkRole?: Exclude<DocRole, 'owner'>;
   linkExpiresAt?: number | null;
   disableDownloadCopyPrint?: boolean;
+  securityRestrictions?: DocSecurityRestrictions;
   createdAt: number;
   updatedAt: number;
   latestSnapshotId: number | null;

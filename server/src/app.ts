@@ -1,5 +1,5 @@
 import express from 'express';
-import type { Express } from 'express';
+import type { Express, Request, Response, NextFunction } from 'express';
 import {
   AuthService,
   UserRepository,
@@ -27,6 +27,8 @@ export interface CreateAppOptions {
   jwtSecret?: string;
   allowRegistration?: boolean;
   tokenTtlDays?: number;
+  authRateLimitMax?: number;
+  authRateLimitWindowMs?: number;
   finalize?: boolean;
 }
 
@@ -39,6 +41,57 @@ export interface AppInstance {
   store: WorkspaceStore;
   config: AppConfig;
   setRoomCloser: (closer: (docId: string) => void) => void;
+}
+
+const DEFAULT_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  "img-src 'self' data: blob: https:",
+  "connect-src 'self' ws: wss: https:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'self'",
+].join('; ');
+
+function securityHeadersMiddleware(_req: Request, res: Response, next: NextFunction): void {
+  res.setHeader('Content-Security-Policy', DEFAULT_CSP);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  next();
+}
+
+function createAuthRateLimiter(maxRequests: number, windowMs: number) {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+      next();
+      return;
+    }
+    const now = Date.now();
+    if (buckets.size > 2000) {
+      for (const [k, v] of buckets) {
+        if (now >= v.resetAt) buckets.delete(k);
+      }
+    }
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    const existing = buckets.get(key);
+    if (!existing || now >= existing.resetAt) {
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (existing.count >= maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({ error: 'Too many authentication attempts. Please try again shortly.' });
+      return;
+    }
+    existing.count += 1;
+    next();
+  };
 }
 
 export function createApp(options: CreateAppOptions = {}): AppInstance {
@@ -57,6 +110,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     new WorkspaceStore({ dataDir: config.dataDir, storePath: config.storePath });
 
   const app = express();
+  app.use(securityHeadersMiddleware);
   app.use(express.json({ limit: '4mb' }));
 
   app.use(
@@ -68,9 +122,15 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     }),
   );
 
+  const rawRateMax = Number(process.env.AUTH_RATE_LIMIT_MAX ?? 30);
+  const rateLimitMax =
+    options.authRateLimitMax ?? (Number.isFinite(rawRateMax) && rawRateMax > 0 ? Math.floor(rawRateMax) : 30);
+  const rateLimitWindowMs = options.authRateLimitWindowMs ?? 60_000;
+
   const authMiddleware = createAuthMiddleware({ service: authService });
   app.use(
     '/api/v1/auth',
+    createAuthRateLimiter(rateLimitMax, rateLimitWindowMs),
     createAuthRouter({ service: authService, requireAuth: authMiddleware.requireAuth }),
   );
 

@@ -180,9 +180,13 @@ test('demo identity is isolated from registered users', async () => {
     assert.equal(demoGet.status, 200);
     assert.equal(demoGet.json.role, 'owner');
 
-    const demoPatch = await request(baseUrl, 'PATCH', '/api/docs/q4-architecture-brief', null, {
-      title: 'Demo renamed',
-    });
+    const demoPatch = await request(
+      baseUrl,
+      'PATCH',
+      '/api/docs/q4-architecture-brief?userEmail=paul@workdesk.app',
+      null,
+      { title: 'Demo renamed' },
+    );
     assert.equal(demoPatch.status, 200);
 
     // Register paul@workdesk.app; demo spoofing that email must lose owner rights.
@@ -200,8 +204,7 @@ test('demo identity is isolated from registered users', async () => {
       '/api/docs/q4-architecture-brief?userEmail=paul@workdesk.app',
       null,
     );
-    assert.equal(spoofGet.status, 200);
-    assert.equal(spoofGet.json.role, 'viewer');
+    assert.equal(spoofGet.status, 403);
 
     const spoofPatch = await request(
       baseUrl,
@@ -275,6 +278,8 @@ test('websocket rejects invalid tokens and accepts demo or valid tokens', async 
         ws.once('error', () => resolve({ status: 0 }));
       });
 
+    const prevDemoPublic = process.env.WORKDESK_DEMO_SEED_PUBLIC;
+    process.env.WORKDESK_DEMO_SEED_PUBLIC = 'true';
     try {
       const invalid = await openSocket(`${wsUrl}?token=bad-token`);
       assert.equal(invalid.status, 401);
@@ -290,6 +295,8 @@ test('websocket rejects invalid tokens and accepts demo or valid tokens', async 
       assert.ok(headerSocket.ws);
       assert.ok(instance.authService);
     } finally {
+      if (prevDemoPublic === undefined) delete process.env.WORKDESK_DEMO_SEED_PUBLIC;
+      else process.env.WORKDESK_DEMO_SEED_PUBLIC = prevDemoPublic;
       for (const ws of sockets) {
         if (ws.readyState === WebSocket.OPEN) ws.close();
         else ws.terminate();

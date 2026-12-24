@@ -2,10 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Eye,
+  Folder,
   GitBranch,
   Palette,
   Plus,
   Redo2,
+  RotateCcw,
   Rows3,
   Send,
   Star,
@@ -23,8 +25,10 @@ import type {
   FormTheme,
 } from '../lib/forms/types';
 import { SUBMIT_SENTINEL, detectBranchingIssues, makeFormId } from '../lib/forms/engine';
-import { apiFetch } from '../lib/auth';
+import { apiFetch, authUserToProfile, useAuth } from '../lib/auth';
+import { getLocalUserProfile } from '../lib/userProfile';
 import { KindGlyph } from '../components/AppIcons';
+import { MoveToFolderModal } from '../components/MoveToFolderModal';
 import { useSnackbar } from '../components/expressive/SnackbarProvider';
 import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
 import { FormBanner, formFontClass } from '../components/forms/FormBanner';
@@ -44,6 +48,9 @@ type BuilderTab = 'questions' | 'responses' | 'settings';
 
 export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   const { showSnackbar } = useSnackbar();
+  const auth = useAuth();
+  const userEmail = auth.user ? authUserToProfile(auth.user).email : getLocalUserProfile().email;
+  const userQs = userEmail ? `?userEmail=${encodeURIComponent(userEmail)}` : '';
   const [doc, setDoc] = useState<DocMeta | null>(null);
   const [form, setForm] = useState<FormDefinition | null>(null);
   const [loading, setLoading] = useState(true);
@@ -54,6 +61,8 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   const [activeQuestionId, setActiveQuestionId] = useState<string | null>(null);
   const [themeOpen, setThemeOpen] = useState(false);
   const [sendOpen, setSendOpen] = useState(false);
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const [showFlowMap, setShowFlowMap] = useState(false);
 
   // Responses state
@@ -84,7 +93,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}`);
+      const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}${userQs}`);
       if (!res.ok) throw new Error('Could not load this form.');
       const data = (await res.json()) as { doc: DocMeta; form: FormDefinition };
       setDoc(data.doc);
@@ -95,12 +104,12 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
     } finally {
       setLoading(false);
     }
-  }, [docId]);
+  }, [docId, userQs]);
 
   const loadResponses = useCallback(async () => {
     setRespLoading(true);
     try {
-      const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/responses`);
+      const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/responses${userQs}`);
       if (res.ok) {
         const data = (await res.json()) as { responses: FormResponse[]; summary: FormSummary };
         setResponses(data.responses);
@@ -220,8 +229,27 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
     await apiFetch(`/api/docs/${encodeURIComponent(docId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ starred: next }),
+      body: JSON.stringify({ starred: next, userEmail }),
     });
+  };
+
+  const restoreFromTrash = async () => {
+    if (!doc) return;
+    setRestoring(true);
+    try {
+      const res = await apiFetch(`/api/docs/${encodeURIComponent(docId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trashed: false, userEmail }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { doc: DocMeta };
+        setDoc((prev) => (prev ? { ...prev, ...data.doc } : data.doc));
+        showSnackbar({ message: 'Form restored from Trash.', tone: 'success' });
+      }
+    } finally {
+      setRestoring(false);
+    }
   };
 
   const addQuestion = (sectionId?: string) => {
@@ -483,6 +511,19 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
             >
               <Star className={`w-4.5 h-4.5 ${doc.starred ? 'fill-amber-400 text-amber-500' : ''}`} />
             </button>
+
+            {!doc.trashed && (
+              <button
+                type="button"
+                data-testid="form-move-folder-btn"
+                onClick={() => setMoveOpen(true)}
+                aria-label="Move to folder"
+                title="Move to folder"
+                className="hidden sm:flex w-8 h-8 rounded-full items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] shrink-0 cursor-pointer"
+              >
+                <Folder className="w-4 h-4" />
+              </button>
+            )}
 
             <span className="hidden md:inline-flex items-center gap-1 text-[12px] text-[#5F6368] whitespace-nowrap shrink-0">
               {saveState === 'saving' ? (
@@ -911,6 +952,39 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
         onOpenLive={() => onNavigate(`/forms/${encodeURIComponent(docId)}/view`)}
         onClose={() => setSendOpen(false)}
       />
+
+      {doc && (
+        <MoveToFolderModal
+          open={moveOpen}
+          target={{ itemType: 'doc', item: doc }}
+          onClose={() => setMoveOpen(false)}
+          onMoved={(res) => {
+            if (res.itemType === 'doc') {
+              setDoc((prev) => (prev ? { ...prev, ...res.doc } : res.doc));
+              showSnackbar({ message: `Moved “${res.doc.title}”.`, tone: 'success' });
+            }
+          }}
+        />
+      )}
+
+      {doc?.trashed && (
+        <div
+          data-testid="form-trashed-banner"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 px-4 py-2.5 rounded-full bg-[#FCE8E6] border border-[#F6AEA9] shadow-lg text-xs text-[#A50E0E]"
+        >
+          <Trash2 className="w-4 h-4 shrink-0" />
+          <span className="font-medium">This form is in Trash and cannot be edited.</span>
+          <button
+            type="button"
+            disabled={restoring}
+            onClick={() => void restoreFromTrash()}
+            className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-white border border-[#F6AEA9] font-medium hover:bg-[#FDF2F2] disabled:opacity-50 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            {restoring ? 'Restoring…' : 'Restore'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

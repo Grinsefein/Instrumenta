@@ -1,5 +1,6 @@
 import type { Request } from 'express';
-import type { DocRole } from '../../../src/lib/types.ts';
+import type { DocMeta, DocRole, EffectiveDocRole } from '../../../src/lib/types.ts';
+import { isRoleAtLeast } from '../../../src/lib/security/sanitize.ts';
 import type { UserDTO, UserRepository } from '../shared/index.ts';
 import type { WorkspaceStore } from '../store.ts';
 
@@ -9,6 +10,20 @@ export interface Identity {
   name: string;
   isAuthenticated: boolean;
   user: UserDTO | null;
+}
+
+export function isDemoSeedPublic(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.WORKDESK_DEMO_SEED_PUBLIC?.trim().toLowerCase() === 'true';
+}
+
+export function isDownloadCopyPrintBlocked(
+  meta: Pick<DocMeta, 'disableDownloadCopyPrint' | 'securityRestrictions'>,
+  role: EffectiveDocRole,
+): boolean {
+  const restricted = Boolean(
+    meta.securityRestrictions?.disableViewerDownloadPrintCopy ?? meta.disableDownloadCopyPrint,
+  );
+  return restricted && !isRoleAtLeast(role, 'editor');
 }
 
 export function syntheticUserEmail(user: UserDTO): string {
@@ -76,6 +91,11 @@ function resolveLinkRole(meta: { linkAccess?: string; linkRole?: DocRole; linkEx
   return role === 'owner' ? 'viewer' : role;
 }
 
+/**
+ * Private-by-default listing filter: a document appears in GET /api/docs only
+ * if the caller owns it, has an explicit collaborator grant, or the document is
+ * explicitly tagged `isPublicDemo: true` while `WORKDESK_DEMO_SEED_PUBLIC=true`.
+ */
 export function canViewDocInList(
   store: WorkspaceStore,
   users: UserRepository,
@@ -84,39 +104,52 @@ export function canViewDocInList(
 ): boolean {
   const meta = store.getDocMeta(docId);
   if (!meta) return false;
-  if (!isRegisteredEmail(meta.ownerEmail, users)) return true;
-  if (identity.kind !== 'authenticated') return false;
-  return store.getExplicitRoleForUser(docId, identity.email) !== null;
+  if (meta.isPublicDemo === true && isDemoSeedPublic()) {
+    return true;
+  }
+  const ownerIsRegistered = isRegisteredEmail(meta.ownerEmail, users);
+  if (ownerIsRegistered) {
+    return identity.kind === 'authenticated' && store.getExplicitRoleForUser(docId, identity.email) !== null;
+  }
+  if (identity.kind === 'authenticated' || identity.kind === 'demo') {
+    return store.getExplicitRoleForUser(docId, identity.email) !== null;
+  }
+  return false;
 }
 
 /**
- * Resolves the caller's role for a document. Unauthenticated callers can never
- * own or edit documents owned by a registered account (unless granted via an
- * active non-expired share link), and other registered accounts must be
- * explicitly shared or use an active share link.
+ * Resolves the caller's effective role for a document (private-by-default `'none'`).
+ * Non-owners without an explicit grant, active share link, or explicit
+ * `isPublicDemo: true` exemption (gated by `WORKDESK_DEMO_SEED_PUBLIC=true`)
+ * always resolve to `'none'`.
  */
 export function resolveDocRole(
   store: WorkspaceStore,
   users: UserRepository,
   docId: string,
   identity: Identity,
-): DocRole {
+): EffectiveDocRole {
   const meta = store.getDocMeta(docId);
-  if (!meta) return 'viewer';
+  if (!meta) return 'none';
   const ownerIsRegistered = isRegisteredEmail(meta.ownerEmail, users);
   const linkRole = resolveLinkRole(meta);
+  const demoExemption = meta.isPublicDemo === true && isDemoSeedPublic();
+
   if (identity.kind === 'authenticated') {
     const explicit = store.getExplicitRoleForUser(docId, identity.email);
     if (explicit) return explicit;
     if (linkRole) return linkRole;
-    return ownerIsRegistered ? 'viewer' : 'editor';
+    return demoExemption ? 'editor' : 'none';
   }
   if (ownerIsRegistered) {
-    return linkRole ?? 'viewer';
+    return linkRole ?? (demoExemption ? 'editor' : 'none');
   }
   if (identity.kind === 'demo') {
-    return store.getRoleForUser(docId, identity.email);
+    const explicit = store.getExplicitRoleForUser(docId, identity.email);
+    if (explicit) return explicit;
+    if (linkRole) return linkRole;
+    return demoExemption ? 'editor' : 'none';
   }
-  const role = store.getRoleForUser(docId, '');
-  return role === 'owner' ? 'viewer' : role;
+  if (linkRole) return linkRole;
+  return demoExemption ? 'editor' : 'none';
 }

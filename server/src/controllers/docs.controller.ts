@@ -1,10 +1,11 @@
 import type { Express, Request, Response } from 'express';
-import type { DocKind, DocRole, LinkAccessKind } from '../../../src/lib/types.ts';
+import type { DocKind, DocRole, EffectiveDocRole, LinkAccessKind } from '../../../src/lib/types.ts';
 import { isRoleAtLeast, isValidDocId } from '../../../src/lib/security/sanitize.ts';
 import type { UserRepository } from '../shared/index.ts';
 import type { WorkspaceStore } from '../store.ts';
 import {
   canViewDocInList,
+  isDownloadCopyPrintBlocked,
   isRegisteredEmail,
   resolveDocRole,
   resolveIdentity,
@@ -32,26 +33,46 @@ function actorForComment(identity: Identity, bodyName: unknown, bodyEmail: unkno
   };
 }
 
+function sanitizeExportFilename(title: string, ext: string): string {
+  const safe = title.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60) || 'document';
+  return `${safe}.${ext}`;
+}
+
 export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void {
   const { store, users, closeRoom } = deps;
 
-  function resolveRole(req: Request, res: Response, docId: string): DocRole | null {
+  function resolveDocAccess(
+    req: Request,
+    res: Response,
+    docId: string,
+  ): { identity: Identity; role: EffectiveDocRole } | null {
     if (!isValidDocId(docId)) {
       res.status(400).json({ error: 'Invalid document id' });
       return null;
     }
+    const meta = store.getDocMeta(docId);
+    if (!meta) {
+      res.status(404).json({ error: 'Document not found' });
+      return null;
+    }
     const identity = resolveIdentity(req, users);
-    return resolveDocRole(store, users, docId, identity);
+    const role = resolveDocRole(store, users, docId, identity);
+    return { identity, role };
   }
 
-  function requireRole(req: Request, res: Response, docId: string, minimum: DocRole): DocRole | null {
-    const role = resolveRole(req, res, docId);
-    if (!role) return null;
-    if (!isRoleAtLeast(role, minimum)) {
+  function requireRole(
+    req: Request,
+    res: Response,
+    docId: string,
+    minimum: DocRole,
+  ): { identity: Identity; role: EffectiveDocRole } | null {
+    const access = resolveDocAccess(req, res, docId);
+    if (!access) return null;
+    if (!isRoleAtLeast(access.role, minimum)) {
       res.status(403).json({ error: 'Insufficient permissions for this document' });
       return null;
     }
-    return role;
+    return access;
   }
 
   app.get('/api/docs', (req, res) => {
@@ -138,8 +159,11 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
   app.get('/api/folders', (req, res) => {
     const identity = resolveIdentity(req, users);
     const folders = store.listFolders().filter((f) => {
-      if (!isRegisteredEmail(f.ownerEmail, users)) return true;
-      return identity.kind === 'authenticated' && f.ownerEmail.toLowerCase() === identity.email.toLowerCase();
+      if (isRegisteredEmail(f.ownerEmail, users)) {
+        return identity.kind === 'authenticated' && f.ownerEmail.toLowerCase() === identity.email.toLowerCase();
+      }
+      if (!identity.email) return false;
+      return f.ownerEmail.toLowerCase() === identity.email.toLowerCase();
     });
     res.json({ folders });
   });
@@ -168,12 +192,15 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       res.status(404).json({ error: 'Folder not found' });
       return;
     }
+    const identity = resolveIdentity(req, users);
     if (isRegisteredEmail(existing.ownerEmail, users)) {
-      const identity = resolveIdentity(req, users);
       if (identity.kind !== 'authenticated' || identity.email.toLowerCase() !== existing.ownerEmail.toLowerCase()) {
         res.status(403).json({ error: 'Only the folder owner can modify this folder' });
         return;
       }
+    } else if (!identity.email || identity.email.toLowerCase() !== existing.ownerEmail.toLowerCase()) {
+      res.status(403).json({ error: 'Only the folder owner can modify this folder' });
+      return;
     }
     const { name, parentId, color } = req.body ?? {};
     const result = store.updateFolder(folderId, {
@@ -195,12 +222,15 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       res.status(404).json({ error: 'Folder not found' });
       return;
     }
+    const identity = resolveIdentity(req, users);
     if (isRegisteredEmail(existing.ownerEmail, users)) {
-      const identity = resolveIdentity(req, users);
       if (identity.kind !== 'authenticated' || identity.email.toLowerCase() !== existing.ownerEmail.toLowerCase()) {
         res.status(403).json({ error: 'Only the folder owner can delete this folder' });
         return;
       }
+    } else if (!identity.email || identity.email.toLowerCase() !== existing.ownerEmail.toLowerCase()) {
+      res.status(403).json({ error: 'Only the folder owner can delete this folder' });
+      return;
     }
     store.deleteFolder(folderId);
     res.json({ ok: true });
@@ -227,27 +257,19 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
 
   app.get('/api/docs/:id', (req, res) => {
     const { id } = req.params;
-    if (!isValidDocId(id)) {
-      res.status(400).json({ error: 'Invalid document id' });
-      return;
-    }
-    const doc = store.getDocMeta(id);
-    if (!doc) {
-      res.status(404).json({ error: 'Document not found' });
-      return;
-    }
-    const identity = resolveIdentity(req, users);
-    const role = resolveDocRole(store, users, id, identity);
-    const sanitizedDoc =
-      isRegisteredEmail(doc.ownerEmail, users) && !isRoleAtLeast(role, 'editor')
-        ? { ...doc, sharedWith: [] }
-        : doc;
-    res.json({ doc: sanitizedDoc, role });
+    const access = requireRole(req, res, id, 'viewer');
+    if (!access) return;
+    const doc = store.getDocMeta(id)!;
+    const sanitizedDoc = !isRoleAtLeast(access.role, 'editor')
+      ? { ...doc, sharedWith: [] }
+      : doc;
+    res.json({ doc: sanitizedDoc, role: access.role });
   });
 
   app.patch('/api/docs/:id', (req, res) => {
     const { id } = req.params;
-    if (!requireRole(req, res, id, 'editor')) return;
+    const access = requireRole(req, res, id, 'editor');
+    if (!access) return;
     const { title, starred, trashed, folderId } = req.body ?? {};
     const prev = store.getDocMeta(id);
     const updated = store.updateDocMeta(id, {
@@ -260,7 +282,7 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       res.status(404).json({ error: 'Document not found' });
       return;
     }
-    const identity = resolveIdentity(req, users);
+    const { identity } = access;
     if (typeof title === 'string' && prev && updated.title !== prev.title) {
       store.recordActivity(id, 'renamed', identity.name, identity.email, `Renamed to "${updated.title}"`);
     }
@@ -276,10 +298,7 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
 
   app.delete('/api/docs/:id', (req, res) => {
     const { id } = req.params;
-    const meta = isValidDocId(id) ? store.getDocMeta(id) : null;
-    const requiredRole: DocRole =
-      meta && isRegisteredEmail(meta.ownerEmail, users) ? 'owner' : 'editor';
-    if (!requireRole(req, res, id, requiredRole)) return;
+    if (!requireRole(req, res, id, 'owner')) return;
     const ok = store.deleteDocPermanent(id);
     if (!ok) {
       res.status(404).json({ error: 'Document not found' });
@@ -291,8 +310,16 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
 
   app.post('/api/docs/:id/duplicate', (req, res) => {
     const { id } = req.params;
-    if (!requireRole(req, res, id, 'editor')) return;
-    const identity = resolveIdentity(req, users);
+    const access = requireRole(req, res, id, 'viewer');
+    if (!access) return;
+    const meta = store.getDocMeta(id)!;
+    if (isDownloadCopyPrintBlocked(meta, access.role)) {
+      res.status(403).json({
+        error: 'Copying is disabled for viewers and commenters on this document.',
+      });
+      return;
+    }
+    const { identity } = access;
     const copy = store.duplicateDoc(
       id,
       identity.name || 'Anonymous',
@@ -305,13 +332,63 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     res.status(201).json({ doc: copy });
   });
 
+  app.get('/api/docs/:id/export', (req, res) => {
+    const { id } = req.params;
+    const access = requireRole(req, res, id, 'viewer');
+    if (!access) return;
+    const meta = store.getDocMeta(id)!;
+    if (isDownloadCopyPrintBlocked(meta, access.role)) {
+      res.status(403).json({
+        error: 'Download, print, and copy are disabled for viewers and commenters on this document.',
+      });
+      return;
+    }
+    const format = typeof req.query.format === 'string' ? req.query.format.toLowerCase() : 'json';
+    const textPreview = store.getSearchableText(id);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    if (format === 'txt') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${sanitizeExportFilename(meta.title, 'txt')}"`);
+      res.send(textPreview);
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${sanitizeExportFilename(meta.title, 'json')}"`);
+    res.send(
+      JSON.stringify({
+        id: meta.id,
+        kind: meta.kind,
+        title: meta.title,
+        updatedAt: meta.updatedAt,
+        content: textPreview,
+      }),
+    );
+  });
+
   app.put('/api/docs/:id/permissions', (req, res) => {
     const { id } = req.params;
-    const meta = isValidDocId(id) ? store.getDocMeta(id) : null;
-    const requiredRole: DocRole =
-      meta && isRegisteredEmail(meta.ownerEmail, users) ? 'owner' : 'editor';
-    if (!requireRole(req, res, id, requiredRole)) return;
-    const { sharedWith, linkAccess, linkRole, linkExpiresAt, disableDownloadCopyPrint } = req.body ?? {};
+    const access = requireRole(req, res, id, 'editor');
+    if (!access) return;
+    const {
+      sharedWith,
+      linkAccess,
+      linkRole,
+      linkExpiresAt,
+      disableDownloadCopyPrint,
+      securityRestrictions,
+    } = req.body ?? {};
+
+    const touchesAcl =
+      sharedWith !== undefined ||
+      linkAccess !== undefined ||
+      linkRole !== undefined ||
+      linkExpiresAt !== undefined;
+    if (touchesAcl && !isRoleAtLeast(access.role, 'owner')) {
+      res.status(403).json({ error: 'Only the owner can change collaborators or link access' });
+      return;
+    }
+
     const patch: Parameters<WorkspaceStore['updateDocMeta']>[1] = {};
     if (sharedWith !== undefined) {
       if (!Array.isArray(sharedWith)) {
@@ -338,15 +415,26 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     } else if (typeof linkExpiresAt === 'number' && Number.isFinite(linkExpiresAt)) {
       patch.linkExpiresAt = linkExpiresAt > 0 ? linkExpiresAt : null;
     }
-    if (typeof disableDownloadCopyPrint === 'boolean') {
-      patch.disableDownloadCopyPrint = disableDownloadCopyPrint;
+
+    const incomingRestriction =
+      securityRestrictions &&
+      typeof securityRestrictions === 'object' &&
+      typeof (securityRestrictions as { disableViewerDownloadPrintCopy?: unknown }).disableViewerDownloadPrintCopy === 'boolean'
+        ? (securityRestrictions as { disableViewerDownloadPrintCopy: boolean }).disableViewerDownloadPrintCopy
+        : typeof disableDownloadCopyPrint === 'boolean'
+          ? disableDownloadCopyPrint
+          : undefined;
+    if (incomingRestriction !== undefined) {
+      patch.disableDownloadCopyPrint = incomingRestriction;
+      patch.securityRestrictions = { disableViewerDownloadPrintCopy: incomingRestriction };
     }
+
     const updated = store.updateDocMeta(id, patch);
     if (!updated) {
       res.status(404).json({ error: 'Document not found' });
       return;
     }
-    const identity = resolveIdentity(req, users);
+    const { identity } = access;
     store.recordActivity(
       id,
       patch.linkAccess !== undefined || patch.linkRole !== undefined ? 'link_updated' : 'shared',
@@ -354,7 +442,9 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       identity.email,
       patch.linkAccess !== undefined
         ? `Link access set to ${updated.linkAccess} (${updated.linkRole ?? 'viewer'})`
-        : `Updated collaborator access (${updated.sharedWith.length} people)`,
+        : patch.sharedWith !== undefined
+          ? `Updated collaborator access (${updated.sharedWith.length} people)`
+          : `Updated security restrictions (disable viewer download/print/copy: ${Boolean(updated.securityRestrictions?.disableViewerDownloadPrintCopy)})`,
     );
     closeRoom(id);
     res.json({ doc: updated });
@@ -362,52 +452,26 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
 
   app.get('/api/docs/:id/activity', (req, res) => {
     const { id } = req.params;
-    if (!isValidDocId(id)) {
-      res.status(400).json({ error: 'Invalid document id' });
-      return;
-    }
-    const meta = store.getDocMeta(id);
-    if (!meta) {
-      res.status(404).json({ error: 'Document not found' });
-      return;
-    }
-    if (isRegisteredEmail(meta.ownerEmail, users)) {
-      const identity = resolveIdentity(req, users);
-      if (!canViewDocInList(store, users, id, identity)) {
-        res.status(403).json({ error: 'Insufficient permissions for this document' });
-        return;
-      }
-    }
+    if (!requireRole(req, res, id, 'viewer')) return;
     res.json({ activity: store.listActivity(id) });
   });
 
   // Versions / Snapshots
   app.get('/api/docs/:id/versions', (req, res) => {
     const { id } = req.params;
-    if (!isValidDocId(id)) {
-      res.status(400).json({ error: 'Invalid document id' });
-      return;
-    }
-    const meta = store.getDocMeta(id);
-    if (meta && isRegisteredEmail(meta.ownerEmail, users)) {
-      const identity = resolveIdentity(req, users);
-      if (!canViewDocInList(store, users, id, identity)) {
-        res.status(403).json({ error: 'Insufficient permissions for this document' });
-        return;
-      }
-    }
+    if (!requireRole(req, res, id, 'viewer')) return;
     res.json({ versions: store.listSnapshots(id) });
   });
 
   app.post('/api/docs/:id/versions', (req, res) => {
     const { id } = req.params;
-    if (!requireRole(req, res, id, 'editor')) return;
+    const access = requireRole(req, res, id, 'editor');
+    if (!access) return;
     const { name } = req.body ?? {};
-    const identity = resolveIdentity(req, users);
     const snap = store.saveSnapshot(
       id,
       typeof name === 'string' && name.trim() ? name.trim().slice(0, 100) : null,
-      identity.name || 'Anonymous',
+      access.identity.name || 'Anonymous',
     );
     if (!snap) {
       res.status(404).json({ error: 'Document not found' });
@@ -418,18 +482,7 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
 
   app.get('/api/docs/:id/versions/:snapshotId/preview', (req, res) => {
     const { id, snapshotId } = req.params;
-    if (!isValidDocId(id)) {
-      res.status(400).json({ error: 'Invalid document id' });
-      return;
-    }
-    const meta = store.getDocMeta(id);
-    if (meta && isRegisteredEmail(meta.ownerEmail, users)) {
-      const identity = resolveIdentity(req, users);
-      if (!canViewDocInList(store, users, id, identity)) {
-        res.status(403).json({ error: 'Insufficient permissions for this document' });
-        return;
-      }
-    }
+    if (!requireRole(req, res, id, 'viewer')) return;
     const preview = store.getSnapshotContent(id, Number(snapshotId));
     if (!preview) {
       res.status(404).json({ error: 'Snapshot not found' });
@@ -440,9 +493,9 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
 
   app.post('/api/docs/:id/versions/:snapshotId/restore', (req, res) => {
     const { id, snapshotId } = req.params;
-    if (!requireRole(req, res, id, 'editor')) return;
-    const identity = resolveIdentity(req, users);
-    const result = store.restoreSnapshot(id, Number(snapshotId), identity.name || 'Anonymous');
+    const access = requireRole(req, res, id, 'editor');
+    if (!access) return;
+    const result = store.restoreSnapshot(id, Number(snapshotId), access.identity.name || 'Anonymous');
     if (!result.ok) {
       res.status(404).json({ error: 'Snapshot not found' });
       return;
@@ -453,31 +506,20 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
   // Comments
   app.get('/api/docs/:id/comments', (req, res) => {
     const { id } = req.params;
-    if (!isValidDocId(id)) {
-      res.status(400).json({ error: 'Invalid document id' });
-      return;
-    }
-    const meta = store.getDocMeta(id);
-    if (meta && isRegisteredEmail(meta.ownerEmail, users)) {
-      const identity = resolveIdentity(req, users);
-      if (!canViewDocInList(store, users, id, identity)) {
-        res.status(403).json({ error: 'Insufficient permissions for this document' });
-        return;
-      }
-    }
+    if (!requireRole(req, res, id, 'viewer')) return;
     res.json({ threads: store.listComments(id) });
   });
 
   app.post('/api/docs/:id/comments', (req, res) => {
     const { id } = req.params;
-    if (!requireRole(req, res, id, 'commenter')) return;
+    const access = requireRole(req, res, id, 'commenter');
+    if (!access) return;
     const { anchorText, anchorRef, authorName, authorEmail, authorColor, body } = req.body ?? {};
     if (typeof body !== 'string' || !body.trim()) {
       res.status(400).json({ error: 'Comment body is required' });
       return;
     }
-    const identity = resolveIdentity(req, users);
-    const actor = actorForComment(identity, authorName, authorEmail, authorColor);
+    const actor = actorForComment(access.identity, authorName, authorEmail, authorColor);
     const thread = store.createCommentThread({
       docId: id,
       anchorText: typeof anchorText === 'string' ? anchorText : '',
@@ -496,14 +538,14 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
 
   app.post('/api/docs/:id/comments/:threadId/replies', (req, res) => {
     const { id, threadId } = req.params;
-    if (!requireRole(req, res, id, 'commenter')) return;
+    const access = requireRole(req, res, id, 'commenter');
+    if (!access) return;
     const { authorName, authorEmail, authorColor, body } = req.body ?? {};
     if (typeof body !== 'string' || !body.trim()) {
       res.status(400).json({ error: 'Reply body is required' });
       return;
     }
-    const identity = resolveIdentity(req, users);
-    const actor = actorForComment(identity, authorName, authorEmail, authorColor);
+    const actor = actorForComment(access.identity, authorName, authorEmail, authorColor);
     const thread = store.addCommentReply(id, threadId, {
       authorName: actor.authorName,
       authorEmail: actor.authorEmail,

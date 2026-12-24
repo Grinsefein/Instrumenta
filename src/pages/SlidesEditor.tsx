@@ -550,7 +550,7 @@ function SlidesEditorInner({
 }: InnerProps) {
   const { t } = useI18n();
   const { showSnackbar } = useSnackbar();
-  const canEdit = role === 'owner' || role === 'editor';
+  const canEdit = (role === 'owner' || role === 'editor') && !meta.trashed;
   const ydoc = session.doc;
   const undoManagerRef = useRef<Y.UndoManager | null>(null);
 

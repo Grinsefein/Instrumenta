@@ -5,7 +5,7 @@ import * as decoding from 'lib0/decoding';
 import * as syncProtocol from 'y-protocols/sync';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import type * as Y from 'yjs';
-import type { DocRole } from '../../../src/lib/types.ts';
+import type { DocRole, EffectiveDocRole } from '../../../src/lib/types.ts';
 import { isRoleAtLeast, isValidDocId } from '../../../src/lib/security/sanitize.ts';
 import { extractBearerToken, type AuthService, type UserRepository } from '../shared/index.ts';
 import type { WorkspaceStore } from '../store.ts';
@@ -207,6 +207,11 @@ export function createWsHub(options: WsHubOptions): WsHub {
       }
 
       const serverRole = resolveDocRole(store, users, docId, identity);
+      if (!isRoleAtLeast(serverRole, 'viewer')) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request, docId, url.searchParams, identity, serverRole);
       });
@@ -221,15 +226,19 @@ export function createWsHub(options: WsHubOptions): WsHub {
       docId: string,
       params: URLSearchParams,
       identity: Identity,
-      serverRole: DocRole,
+      serverRole: EffectiveDocRole,
     ) => {
+      if (!isRoleAtLeast(serverRole, 'viewer')) {
+        ws.close(1008, 'Forbidden');
+        return;
+      }
       const requestedRole = params.get('role') ?? '';
       // Allow client to self-downgrade role for previewing Viewer/Commenter mode, never elevate
       const role: DocRole =
         ['viewer', 'commenter', 'editor', 'owner'].includes(requestedRole) &&
         !isRoleAtLeast(requestedRole, serverRole)
           ? (requestedRole as DocRole)
-          : serverRole;
+          : (serverRole as DocRole);
 
       const room = getOrCreateRoom(docId);
       room.conns.set(ws, {

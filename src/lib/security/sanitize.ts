@@ -109,7 +109,7 @@ export async function sanitizeHtml(html: string): Promise<string> {
   return sanitizeHtmlString(html);
 }
 
-export function isRoleAtLeast(role: string | undefined, required: 'viewer' | 'commenter' | 'editor' | 'owner'): boolean {
-  const rank: Record<string, number> = { viewer: 1, commenter: 2, editor: 3, owner: 4 };
-  return (rank[role ?? 'viewer'] ?? 0) >= rank[required];
+export function isRoleAtLeast(role: string | undefined, required: 'none' | 'viewer' | 'commenter' | 'editor' | 'owner'): boolean {
+  const rank: Record<string, number> = { none: 0, viewer: 1, commenter: 2, editor: 3, owner: 4 };
+  return (rank[role ?? 'none'] ?? 0) >= rank[required];
 }

@@ -42,11 +42,19 @@ function startTestServer() {
 test('Forms end-to-end API: create, strip public keys, submit, limit-1, grade, CSV, and live Sheets sync', async () => {
   const srv = await startTestServer();
   try {
+    const ownerEmail = 'form-owner@demo.local';
+    const ownerQs = `?userEmail=${encodeURIComponent(ownerEmail)}`;
+
     // 1. Create a quiz form from template
     const createRes = await fetch(`${srv.baseUrl}/api/docs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'form', title: 'Unit Quiz', templateId: 'form-quiz' }),
+      body: JSON.stringify({
+        kind: 'form',
+        title: 'Unit Quiz',
+        templateId: 'form-quiz',
+        ownerEmail,
+      }),
     });
     assert.equal(createRes.status, 201);
     const { doc } = await createRes.json();
@@ -93,14 +101,16 @@ test('Forms end-to-end API: create, strip public keys, submit, limit-1, grade, C
     assert.equal(submitted.grading.totalPossible, 50);
 
     // 5. Link to a live workspace Sheet
-    const linkRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/link-sheet`, { method: 'POST' });
+    const linkRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/link-sheet${ownerQs}`, {
+      method: 'POST',
+    });
     assert.equal(linkRes.status, 201);
     const { sheetId, created } = await linkRes.json();
     assert.equal(created, true);
     assert.ok(sheetId);
 
     // 6. Export formula-safe CSV
-    const csvRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/export/csv`);
+    const csvRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/export/csv${ownerQs}`);
     assert.equal(csvRes.status, 200);
     assert.match(csvRes.headers.get('content-type') ?? '', /text\/csv/);
     const csvText = await csvRes.text();
@@ -108,7 +118,7 @@ test('Forms end-to-end API: create, strip public keys, submit, limit-1, grade, C
 
     // 7. Manual grade update on paragraph question
     const gradeRes = await fetch(
-      `${srv.baseUrl}/api/forms/${doc.id}/responses/${submitted.responseId}/grade`,
+      `${srv.baseUrl}/api/forms/${doc.id}/responses/${submitted.responseId}/grade${ownerQs}`,
       {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -121,18 +131,18 @@ test('Forms end-to-end API: create, strip public keys, submit, limit-1, grade, C
 
     // 8. Delete response cleans up list
     const delRes = await fetch(
-      `${srv.baseUrl}/api/forms/${doc.id}/responses/${submitted.responseId}`,
+      `${srv.baseUrl}/api/forms/${doc.id}/responses/${submitted.responseId}${ownerQs}`,
       { method: 'DELETE' },
     );
     assert.equal(delRes.status, 200);
-    const listRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses`);
+    const listRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses${ownerQs}`);
     const listBody = await listRes.json();
     assert.equal(listBody.responses.length, 0);
 
     // 9. Enforce limitOneResponse
-    const formGet = await fetch(`${srv.baseUrl}/api/forms/${doc.id}`);
+    const formGet = await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`);
     const { form: fullForm } = await formGet.json();
-    const putRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}`, {
+    const putRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

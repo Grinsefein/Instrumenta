@@ -76,7 +76,9 @@ export function buildDocsMenus(ctx: BuildDocsMenusInput): MenuDefinition[] {
   } = ctx;
 
   const currentLineSpacing = settings.lineSpacing;
-  const blockExport = !canEdit && Boolean(meta.disableDownloadCopyPrint);
+  const blockExport =
+    !canEdit &&
+    Boolean(meta.securityRestrictions?.disableViewerDownloadPrintCopy ?? meta.disableDownloadCopyPrint);
   const effectiveViewing = !canEdit || Boolean(ctx.viewingPreview);
 
   return [
@@ -92,7 +94,7 @@ export function buildDocsMenus(ctx: BuildDocsMenusInput): MenuDefinition[] {
           ],
         },
         { label: 'Open', shortcut: 'Ctrl+O', onClick: ctx.onOpenImport, disabled: !canEdit },
-        { label: 'Make a copy', onClick: ctx.onMakeCopy },
+        { label: 'Make a copy', onClick: ctx.onMakeCopy, disabled: blockExport },
         {
           label: 'Share',
           dividerBefore: true,

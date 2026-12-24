@@ -9,7 +9,9 @@ import type {
   DocKind,
   DocMeta,
   DocRole,
+  DocSecurityRestrictions,
   DocSnapshot,
+  EffectiveDocRole,
   FolderMeta,
   LinkAccessKind,
   PermissionEntry,
@@ -43,6 +45,7 @@ export interface WorkspaceStoreOptions {
 
 const COMPACT_UPDATE_THRESHOLD = 200;
 const MAX_SNAPSHOTS_PER_DOC = 40;
+export const STORE_SCHEMA_VERSION = 1;
 
 interface StoredUpdate {
   id: number;
@@ -57,6 +60,7 @@ interface StoredSnapshot extends DocSnapshot {
 }
 
 interface PersistedDatabase {
+  schemaVersion: number;
   nextUpdateId: number;
   nextSnapshotId: number;
   doc_meta: Record<string, DocMeta>;
@@ -71,6 +75,7 @@ interface PersistedDatabase {
 }
 
 const DEFAULT_DB: PersistedDatabase = {
+  schemaVersion: STORE_SCHEMA_VERSION,
   nextUpdateId: 1,
   nextSnapshotId: 1,
   doc_meta: {},
@@ -83,6 +88,87 @@ const DEFAULT_DB: PersistedDatabase = {
   activity_log: {},
   seededVersion: 0,
 };
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function getBackupStorePath(storePath: string): string {
+  const dir = path.dirname(storePath);
+  const ext = path.extname(storePath) || '.json';
+  const base = path.basename(storePath, ext);
+  return path.join(dir, `${base}.bak${ext}`);
+}
+
+function getUniqueCorruptStorePath(storePath: string): string {
+  const dir = path.dirname(storePath);
+  const ext = path.extname(storePath) || '.json';
+  const base = path.basename(storePath, ext);
+  const ts = Date.now();
+  let candidate = path.join(dir, `${base}.corrupt.${ts}${ext}`);
+  let suffix = 1;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(dir, `${base}.corrupt.${ts}-${suffix}${ext}`);
+    suffix += 1;
+  }
+  return candidate;
+}
+
+function validateAndNormalizeDatabase(raw: unknown): PersistedDatabase {
+  if (!isPlainObject(raw)) {
+    throw new Error('Root value must be a JSON object.');
+  }
+  if (!isPlainObject(raw.doc_meta)) {
+    throw new Error('Missing or invalid "doc_meta" object.');
+  }
+  if (raw.doc_update !== undefined && !Array.isArray(raw.doc_update)) {
+    throw new Error('Invalid "doc_update": expected an array.');
+  }
+  if (raw.doc_snapshot !== undefined && !Array.isArray(raw.doc_snapshot)) {
+    throw new Error('Invalid "doc_snapshot": expected an array.');
+  }
+  for (const key of ['comment_thread', 'form_definition', 'form_response', 'folders', 'activity_log'] as const) {
+    if (raw[key] !== undefined && !isPlainObject(raw[key])) {
+      throw new Error(`Invalid "${key}": expected an object.`);
+    }
+  }
+  if (raw.nextUpdateId !== undefined && (typeof raw.nextUpdateId !== 'number' || !Number.isFinite(raw.nextUpdateId) || raw.nextUpdateId < 1)) {
+    throw new Error('Invalid "nextUpdateId": expected a positive finite number.');
+  }
+  if (raw.nextSnapshotId !== undefined && (typeof raw.nextSnapshotId !== 'number' || !Number.isFinite(raw.nextSnapshotId) || raw.nextSnapshotId < 1)) {
+    throw new Error('Invalid "nextSnapshotId": expected a positive finite number.');
+  }
+  if (raw.schemaVersion !== undefined && (typeof raw.schemaVersion !== 'number' || !Number.isInteger(raw.schemaVersion) || raw.schemaVersion < 1)) {
+    throw new Error('Invalid "schemaVersion": expected a positive integer.');
+  }
+  if (raw.seededVersion !== undefined && (typeof raw.seededVersion !== 'number' || !Number.isInteger(raw.seededVersion) || raw.seededVersion < 0)) {
+    throw new Error('Invalid "seededVersion": expected a non-negative integer.');
+  }
+
+  const parsed = raw as Partial<PersistedDatabase>;
+  const docMeta = parsed.doc_meta ?? {};
+  const seededVersion =
+    typeof parsed.seededVersion === 'number'
+      ? parsed.seededVersion
+      : Object.keys(docMeta).length > 0
+        ? DEMO_SEED_VERSION
+        : 0;
+
+  return {
+    ...DEFAULT_DB,
+    ...parsed,
+    schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : STORE_SCHEMA_VERSION,
+    doc_meta: docMeta,
+    doc_update: Array.isArray(parsed.doc_update) ? parsed.doc_update : [],
+    doc_snapshot: Array.isArray(parsed.doc_snapshot) ? parsed.doc_snapshot : [],
+    comment_thread: parsed.comment_thread ?? {},
+    form_definition: parsed.form_definition ?? {},
+    form_response: parsed.form_response ?? {},
+    folders: parsed.folders ?? {},
+    activity_log: parsed.activity_log ?? {},
+    seededVersion,
+  };
+}
 
 function ensureDir(dirPath: string) {
   if (!fs.existsSync(dirPath)) {
@@ -130,35 +216,36 @@ export class WorkspaceStore {
   }
 
   private loadFromDisk(): PersistedDatabase {
-    try {
-      if (fs.existsSync(this.storePath)) {
-        const raw = fs.readFileSync(this.storePath, 'utf8');
-        const parsed = JSON.parse(raw) as Partial<PersistedDatabase>;
-        const docMeta = parsed.doc_meta ?? {};
-        const seededVersion =
-          typeof parsed.seededVersion === 'number'
-            ? parsed.seededVersion
-            : Object.keys(docMeta).length > 0
-              ? DEMO_SEED_VERSION
-              : 0;
-        return {
-          ...DEFAULT_DB,
-          ...parsed,
-          doc_meta: docMeta,
-          doc_update: Array.isArray(parsed.doc_update) ? parsed.doc_update : [],
-          doc_snapshot: Array.isArray(parsed.doc_snapshot) ? parsed.doc_snapshot : [],
-          comment_thread: parsed.comment_thread ?? {},
-          form_definition: parsed.form_definition ?? {},
-          form_response: parsed.form_response ?? {},
-          folders: parsed.folders ?? {},
-          activity_log: parsed.activity_log ?? {},
-          seededVersion,
-        };
-      }
-    } catch (err) {
-      console.error('Failed to load workspace store, starting fresh:', err);
+    if (!fs.existsSync(this.storePath)) {
+      return structuredClone(DEFAULT_DB);
     }
-    return structuredClone(DEFAULT_DB);
+
+    let raw: string;
+    let parsed: unknown;
+    try {
+      raw = fs.readFileSync(this.storePath, 'utf8');
+      parsed = JSON.parse(raw);
+      return validateAndNormalizeDatabase(parsed);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      const corruptPath = getUniqueCorruptStorePath(this.storePath);
+      fs.copyFileSync(this.storePath, corruptPath);
+
+      if (process.env.ALLOW_CORRUPT_STORE_RESET === '1') {
+        console.warn(
+          `Corrupt workspace store at "${this.storePath}" (${reason}). ` +
+          `Quarantined copy saved to "${corruptPath}". ` +
+          'Resetting to a fresh store because ALLOW_CORRUPT_STORE_RESET=1.'
+        );
+        return structuredClone(DEFAULT_DB);
+      }
+
+      throw new Error(
+        `Fatal: workspace store "${this.storePath}" failed JSON parse or schema validation (${reason}). ` +
+        `A copy has been saved to "${corruptPath}" and the original file was left untouched. ` +
+        'Inspect/restore from backup (workspace-store.bak.json) or set ALLOW_CORRUPT_STORE_RESET=1 to explicitly reset.'
+      );
+    }
   }
 
   private schedulePersist() {
@@ -172,6 +259,12 @@ export class WorkspaceStore {
   flushToDisk() {
     try {
       ensureDir(path.dirname(this.storePath));
+      if (fs.existsSync(this.storePath)) {
+        const bakPath = getBackupStorePath(this.storePath);
+        const bakTmp = `${bakPath}.tmp`;
+        fs.copyFileSync(this.storePath, bakTmp);
+        fs.renameSync(bakTmp, bakPath);
+      }
       const tmp = `${this.storePath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(this.db));
       fs.renameSync(tmp, this.storePath);
@@ -220,13 +313,23 @@ export class WorkspaceStore {
     return match ? match.role : null;
   }
 
-  getRoleForUser(docId: string, email: string): DocRole {
+  getRoleForUser(docId: string, email: string): EffectiveDocRole {
     const meta = this.getDocMeta(docId);
-    if (!meta) return 'viewer';
+    if (!meta) return 'none';
     const explicit = this.getExplicitRoleForUser(docId, email);
     if (explicit) return explicit;
-    // Default collaborative workspace access in demo mode allows editing unless explicitly restricted
-    return 'editor';
+    if (meta.linkAccess === 'anyone') {
+      const expired =
+        typeof meta.linkExpiresAt === 'number' && meta.linkExpiresAt > 0 && Date.now() > meta.linkExpiresAt;
+      if (!expired) {
+        const rawLinkRole: string = meta.linkRole ?? 'viewer';
+        return rawLinkRole === 'owner' ? 'viewer' : (rawLinkRole as Exclude<DocRole, 'owner'>);
+      }
+    }
+    if (meta.isPublicDemo === true && process.env.WORKDESK_DEMO_SEED_PUBLIC?.trim().toLowerCase() === 'true') {
+      return 'editor';
+    }
+    return 'none';
   }
 
   createDoc(input: {
@@ -244,9 +347,13 @@ export class WorkspaceStore {
     linkRole?: Exclude<DocRole, 'owner'>;
     linkExpiresAt?: number | null;
     disableDownloadCopyPrint?: boolean;
+    securityRestrictions?: DocSecurityRestrictions;
   }): DocMeta {
     const id = input.id && isValidDocId(input.id) ? input.id : `${input.kind}-${crypto.randomBytes(5).toString('hex')}`;
     const now = Date.now();
+    const disableRestrictions = Boolean(
+      input.securityRestrictions?.disableViewerDownloadPrintCopy ?? input.disableDownloadCopyPrint,
+    );
     const meta: DocMeta = {
       id,
       kind: input.kind,
@@ -260,7 +367,8 @@ export class WorkspaceStore {
       linkAccess: input.linkAccess ?? 'restricted',
       linkRole: input.linkRole ?? 'viewer',
       linkExpiresAt: input.linkExpiresAt ?? null,
-      disableDownloadCopyPrint: Boolean(input.disableDownloadCopyPrint),
+      disableDownloadCopyPrint: disableRestrictions,
+      securityRestrictions: { disableViewerDownloadPrintCopy: disableRestrictions },
       createdAt: now,
       updatedAt: now,
       latestSnapshotId: null,
@@ -309,6 +417,7 @@ export class WorkspaceStore {
         | 'linkRole'
         | 'linkExpiresAt'
         | 'disableDownloadCopyPrint'
+        | 'securityRestrictions'
       >
     >,
   ): DocMeta | null {
@@ -324,8 +433,15 @@ export class WorkspaceStore {
     if (patch.linkAccess !== undefined) meta.linkAccess = patch.linkAccess;
     if (patch.linkRole !== undefined) meta.linkRole = patch.linkRole;
     if (patch.linkExpiresAt !== undefined) meta.linkExpiresAt = patch.linkExpiresAt;
-    if (patch.disableDownloadCopyPrint !== undefined) {
-      meta.disableDownloadCopyPrint = Boolean(patch.disableDownloadCopyPrint);
+    if (patch.securityRestrictions !== undefined || patch.disableDownloadCopyPrint !== undefined) {
+      const restricted = Boolean(
+        patch.securityRestrictions?.disableViewerDownloadPrintCopy ??
+          patch.disableDownloadCopyPrint ??
+          meta.securityRestrictions?.disableViewerDownloadPrintCopy ??
+          meta.disableDownloadCopyPrint,
+      );
+      meta.disableDownloadCopyPrint = restricted;
+      meta.securityRestrictions = { disableViewerDownloadPrintCopy: restricted };
     }
     meta.updatedAt = Date.now();
     this.schedulePersist();

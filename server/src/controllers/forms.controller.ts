@@ -314,7 +314,7 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       res.status(403).json({ error: 'Insufficient permissions for this form' });
       return null;
     }
-    return role;
+    return role as DocRole;
   }
 
   function resolveRespondentHash(req: Request, email?: string): string {

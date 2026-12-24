@@ -26,6 +26,7 @@ export function useDocSession(docId: string) {
 
   const [meta, setMeta] = useState<DocMeta | null>(null);
   const [role, setRole] = useState<DocRole>('viewer');
+  const [roleConfirmed, setRoleConfirmed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -70,18 +71,31 @@ export function useDocSession(docId: string) {
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setRoleConfirmed(false);
+    setRole('viewer');
+    setMeta(null);
     setError(null);
 
     const init = async () => {
       try {
         const res = await apiFetch(`/api/docs/${docId}?userEmail=${encodeURIComponent(user.email)}`);
         if (!res.ok) {
-          throw new Error(res.status === 404 ? 'Document not found' : 'Could not load document');
+          throw new Error(
+            res.status === 404
+              ? 'Document not found'
+              : res.status === 403
+                ? 'You do not have permission to access this document'
+                : 'Could not load document',
+          );
         }
-        const data = (await res.json()) as { doc: DocMeta; role: DocRole };
+        const data = (await res.json()) as { doc: DocMeta; role: DocRole | 'none' };
         if (!active) return;
+        if (data.role === 'none') {
+          throw new Error('You do not have permission to access this document');
+        }
         setMeta(data.doc);
         setRole(data.role);
+        setRoleConfirmed(true);
         await Promise.all([loadComments(), loadVersions()]);
       } catch (err) {
         if (!active) return;
@@ -98,7 +112,7 @@ export function useDocSession(docId: string) {
   }, [docId, user.email, token, loadComments, loadVersions]);
 
   useEffect(() => {
-    if (!meta) return;
+    if (!meta || !roleConfirmed) return;
     const ws = createWorkspaceSession({
       docId,
       user,
@@ -113,9 +127,9 @@ export function useDocSession(docId: string) {
       ws.destroy();
       setSession(null);
     };
-    // Re-open WS session when docId, role, identity or auth token changes
+    // Re-open WS session when docId, role, confirmation state, identity or auth token changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [docId, role, Boolean(meta), token, user.id, user.email, user.name]);
+  }, [docId, role, roleConfirmed, Boolean(meta), token, user.id, user.email, user.name]);
 
   const renameDoc = useCallback(
     async (title: string) => {
@@ -170,6 +184,7 @@ export function useDocSession(docId: string) {
       linkRole?: Exclude<DocRole, 'owner'>;
       linkExpiresAt?: number | null;
       disableDownloadCopyPrint?: boolean;
+      securityRestrictions?: { disableViewerDownloadPrintCopy: boolean };
     }) => {
       try {
         const res = await apiFetch(`/api/docs/${docId}/permissions`, {
@@ -182,7 +197,10 @@ export function useDocSession(docId: string) {
           setMeta(data.doc);
         } else {
           showSnackbar({
-            message: res.status === 403 ? 'Only the owner can change sharing settings.' : 'Could not update permissions.',
+            message:
+              res.status === 403
+                ? 'Insufficient permissions to change sharing settings.'
+                : 'Could not update permissions.',
             tone: 'error',
           });
         }
@@ -336,6 +354,7 @@ export function useDocSession(docId: string) {
     user,
     meta,
     role,
+    roleConfirmed,
     setRole,
     loading,
     error,
