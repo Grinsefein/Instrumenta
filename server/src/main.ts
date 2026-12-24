@@ -21,6 +21,7 @@ async function start() {
     users: instance.users,
   });
   instance.setRoomCloser((docId) => hub.closeRoom(docId));
+  instance.setPresentBroadcaster((docId, event) => hub.broadcastPresentEvent(docId, event));
 
   // Mount Vite in dev or static dist/ in production
   const isProd =

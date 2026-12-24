@@ -641,25 +641,38 @@
   }
 }
 
-/* Slide transition preview animations */
+/* Slide transition preview & runtime animations */
 @keyframes wd-fade-in {
   from { opacity: 0; }
   to { opacity: 1; }
 }
-@keyframes wd-slide-in {
-  from { opacity: 0.25; transform: translateX(48px); }
+@keyframes wd-slide-in-right {
+  from { opacity: 0.35; transform: translateX(100%); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes wd-slide-in-left {
+  from { opacity: 0.35; transform: translateX(-100%); }
   to { opacity: 1; transform: translateX(0); }
 }
 @keyframes wd-flip-in {
-  from { opacity: 0.2; transform: perspective(900px) rotateY(-55deg); }
-  to { opacity: 1; transform: perspective(900px) rotateY(0deg); }
+  from { opacity: 0.15; transform: perspective(1200px) rotateY(-80deg); }
+  to { opacity: 1; transform: perspective(1200px) rotateY(0deg); }
+}
+@keyframes wd-cube-in {
+  0% { opacity: 0.25; transform: perspective(1200px) translateX(42%) rotateY(75deg) scale(0.92); }
+  100% { opacity: 1; transform: perspective(1200px) translateX(0) rotateY(0deg) scale(1); }
+}
+@keyframes wd-gallery-in {
+  0% { opacity: 0; transform: perspective(1200px) translateX(35%) scale(0.76) rotateY(-14deg); }
+  55% { opacity: 1; transform: perspective(1200px) translateX(0) scale(0.84) rotateY(0deg); }
+  100% { opacity: 1; transform: perspective(1200px) translateX(0) scale(1) rotateY(0deg); }
 }
 @keyframes wd-zoom-in {
-  from { opacity: 0.2; transform: scale(0.84); }
+  from { opacity: 0.2; transform: scale(0.82); }
   to { opacity: 1; transform: scale(1); }
 }
 @keyframes wd-dissolve-in {
-  from { opacity: 0; filter: blur(6px); }
+  from { opacity: 0; filter: blur(8px); }
   to { opacity: 1; filter: blur(0); }
 }
 @keyframes fadeIn {
@@ -668,10 +681,63 @@
 }
 
 .wd-tr-fade { animation: wd-fade-in var(--wd-tr-dur, 450ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
-.wd-tr-slide { animation: wd-slide-in var(--wd-tr-dur, 450ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
-.wd-tr-flip { animation: wd-flip-in var(--wd-tr-dur, 550ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
+.wd-tr-slide,
+.wd-tr-slide-right { animation: wd-slide-in-right var(--wd-tr-dur, 450ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
+.wd-tr-slide-left { animation: wd-slide-in-left var(--wd-tr-dur, 450ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
+.wd-tr-flip { animation: wd-flip-in var(--wd-tr-dur, 600ms) cubic-bezier(0.16, 1, 0.3, 1) both; transform-origin: center center; }
+.wd-tr-cube { animation: wd-cube-in var(--wd-tr-dur, 650ms) cubic-bezier(0.2, 0.85, 0.25, 1) both; transform-origin: center center; }
+.wd-tr-gallery { animation: wd-gallery-in var(--wd-tr-dur, 750ms) cubic-bezier(0.22, 1, 0.36, 1) both; transform-origin: center center; }
 .wd-tr-zoom { animation: wd-zoom-in var(--wd-tr-dur, 450ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
-.wd-tr-dissolve { animation: wd-dissolve-in var(--wd-tr-dur, 500ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
+.wd-tr-dissolve { animation: wd-dissolve-in var(--wd-tr-dur, 520ms) cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+/* Slide object animations */
+@keyframes wd-obj-appear {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes wd-obj-disappear {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes wd-obj-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes wd-obj-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes wd-obj-fly-in {
+  from { opacity: 0; translate: 0 56px; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes wd-obj-fly-out {
+  from { opacity: 1; translate: 0 0; }
+  to { opacity: 0; translate: 0 56px; }
+}
+@keyframes wd-obj-zoom-in {
+  from { opacity: 0; scale: 0.4; }
+  to { opacity: 1; scale: 1; }
+}
+@keyframes wd-obj-zoom-out {
+  from { opacity: 1; scale: 1; }
+  to { opacity: 0; scale: 0.4; }
+}
+@keyframes wd-obj-spin {
+  from { rotate: 0deg; }
+  to { rotate: 360deg; }
+}
+
+.wd-anim-appear { animation: wd-obj-appear 1ms steps(1, end) var(--wd-anim-delay, 0ms) both; }
+.wd-anim-disappear { animation: wd-obj-disappear 1ms steps(1, end) var(--wd-anim-delay, 0ms) both; }
+.wd-anim-fade-in { animation: wd-obj-fade-in var(--wd-anim-dur, 500ms) ease-out var(--wd-anim-delay, 0ms) both; }
+.wd-anim-fade-out { animation: wd-obj-fade-out var(--wd-anim-dur, 500ms) ease-in var(--wd-anim-delay, 0ms) both; }
+.wd-anim-fly-in { animation: wd-obj-fly-in var(--wd-anim-dur, 550ms) cubic-bezier(0.16, 1, 0.3, 1) var(--wd-anim-delay, 0ms) both; }
+.wd-anim-fly-out { animation: wd-obj-fly-out var(--wd-anim-dur, 500ms) cubic-bezier(0.4, 0, 1, 1) var(--wd-anim-delay, 0ms) both; }
+.wd-anim-zoom-in { animation: wd-obj-zoom-in var(--wd-anim-dur, 500ms) cubic-bezier(0.16, 1, 0.3, 1) var(--wd-anim-delay, 0ms) both; }
+.wd-anim-zoom-out { animation: wd-obj-zoom-out var(--wd-anim-dur, 450ms) cubic-bezier(0.4, 0, 1, 1) var(--wd-anim-delay, 0ms) both; }
+.wd-anim-spin { animation: wd-obj-spin var(--wd-anim-dur, 700ms) cubic-bezier(0.25, 0.8, 0.25, 1) var(--wd-anim-delay, 0ms) both; }
+
 
 @keyframes m3-pop-in {
   from { opacity: 0; transform: scale(0.94) translateY(-4px); }

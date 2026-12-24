@@ -19,6 +19,7 @@ import { WorkspaceStore } from './store.ts';
 import { registerAndroidBundleRoutes } from './controllers/bundles.controller.ts';
 import { registerDocsRoutes } from './controllers/docs.controller.ts';
 import { registerFormsRoutes } from './controllers/forms.controller.ts';
+import { registerPresentRoutes, type PresentBroadcastEvent } from './controllers/present.controller.ts';
 
 export interface CreateAppOptions {
   config?: AppConfig;
@@ -41,6 +42,7 @@ export interface AppInstance {
   store: WorkspaceStore;
   config: AppConfig;
   setRoomCloser: (closer: (docId: string) => void) => void;
+  setPresentBroadcaster: (broadcaster: (docId: string, event: PresentBroadcastEvent) => void) => void;
 }
 
 const DEFAULT_CSP = [
@@ -175,12 +177,18 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   registerAndroidBundleRoutes(app);
 
   let roomCloser: (docId: string) => void = () => {};
+  let presentBroadcaster: (docId: string, event: PresentBroadcastEvent) => void = () => {};
   registerDocsRoutes(app, {
     store,
     users,
     closeRoom: (docId) => roomCloser(docId),
   });
   registerFormsRoutes(app, { store, users });
+  registerPresentRoutes(app, {
+    store,
+    users,
+    broadcastPresentEvent: (docId, event) => presentBroadcaster(docId, event),
+  });
 
   if (options.finalize !== false) {
     app.use(apiNotFoundHandler);
@@ -197,6 +205,9 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     config,
     setRoomCloser: (closer) => {
       roomCloser = closer;
+    },
+    setPresentBroadcaster: (broadcaster) => {
+      presentBroadcaster = broadcaster;
     },
   };
 }

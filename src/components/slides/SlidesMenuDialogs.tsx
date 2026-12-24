@@ -33,6 +33,7 @@ export interface SlidesViewSettings {
   focusMode: boolean;
   aspectRatio: SlidesAspectRatio;
   docLanguage: string;
+  livePointers?: boolean;
 }
 
 interface SlidesMenuDialogsProps {

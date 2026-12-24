@@ -33,6 +33,7 @@ import {
   Crop,
   RefreshCw,
   AlertCircle,
+  MousePointer2,
 } from 'lucide-react';
 import { useDocSession } from '../hooks/useDocSession';
 import { EditorShell, type EditorCoreActions } from '../components/EditorShell';
@@ -43,9 +44,7 @@ import { ShareDialog } from '../components/ShareDialog';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
 import { useI18n } from '../lib/i18n';
-import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
 import { ExpressiveColorPicker } from '../components/expressive/ExpressiveColorPicker';
-import { ExpressiveSlider } from '../components/expressive/ExpressiveSlider';
 import { useSnackbar } from '../components/expressive/SnackbarProvider';
 import { MobileFloatingToolbar } from '../components/expressive/MobileFloatingToolbar';
 import {
@@ -126,6 +125,14 @@ import { SmartDiagramModal } from '../components/slides/SmartDiagramModal';
 import { LinkedSheetModal } from '../components/slides/LinkedSheetModal';
 import { PrintHandoutModal } from '../components/slides/PrintHandoutModal';
 import { FormatOptionsSidebar } from '../components/slides/FormatOptionsSidebar';
+import { MotionSidebar } from '../components/slides/MotionSidebar';
+import {
+  buildAnimationSteps,
+  getElementRuntimeState,
+  getParagraphLines,
+  getTransitionCssClass,
+  type ElementRuntimeAnimState,
+} from '../lib/slides/animations';
 import { apiFetch } from '../lib/auth';
 import { buildSlidesActions, SLIDES_SUBMENUS } from '../lib/slides/slidesActions';
 import {
@@ -148,6 +155,7 @@ import type {
   SlideElement,
   SlideGuides,
   SlideLayoutKind,
+  SlideObjectAnimation,
   SlidePage,
   SlideThemeBundle,
   SlideTransitionKind,
@@ -172,6 +180,7 @@ const DEFAULT_SLIDES_PREFS: SlidesViewSettings = {
   focusMode: false,
   aspectRatio: '16:9',
   docLanguage: 'en',
+  livePointers: true,
 };
 
 const COMMON_SLIDE_TYPOS: Record<string, string> = {
@@ -564,6 +573,11 @@ export function SlideSurface({
   showGuides = false,
   slideNumber,
   showSlideNumber = false,
+  animationStep,
+  animateCurrentStep = false,
+  onCanvasPointerMove,
+  onCanvasPointerLeave,
+  livePointers,
 }: {
   slide: SlidePage;
   themeBackground: string;
@@ -591,6 +605,8 @@ export function SlideSurface({
   onRefreshLinked?: (id: string) => void;
   onContextMenuEl?: (e: React.MouseEvent, el: SlideElement) => void;
   onCanvasPointerDown?: (e: React.PointerEvent<HTMLDivElement>) => void;
+  onCanvasPointerMove?: (e: React.PointerEvent<HTMLDivElement>) => void;
+  onCanvasPointerLeave?: () => void;
   elNodeRefs?: React.MutableRefObject<Map<string, HTMLDivElement>>;
   snapOverlayRef?: React.RefObject<HTMLDivElement | null>;
   marqueeRef?: React.RefObject<HTMLDivElement | null>;
@@ -599,6 +615,11 @@ export function SlideSurface({
   showGuides?: boolean;
   slideNumber?: number;
   showSlideNumber?: boolean;
+  /** When defined, applies runtime animation queue visibility & CSS animations for this click step (0..N) */
+  animationStep?: number;
+  animateCurrentStep?: boolean;
+  /** Fading remote collaborator pointers to render in slide coordinates */
+  livePointers?: { id: string; name: string; color: string; x: number; y: number; opacity: number }[];
 }) {
   const cascade = themeBundle
     ? resolveSlideElements(slide, themeBundle, {
@@ -616,11 +637,20 @@ export function SlideSurface({
   const nonConnectors = sorted.filter((e) => e.type !== 'connector');
   const allForConnectors = cascade ? cascade.allElements : slide.elements;
 
+  const expandedAnims =
+    typeof animationStep === 'number' && slide.animations && slide.animations.length > 0
+      ? buildAnimationSteps(slide.animations, allForConnectors).steps
+      : null;
+
   const selSet = new Set(selectedIds ?? (selectedId ? [selectedId] : []));
   const primaryId = selectedId ?? (selectedIds && selectedIds.length > 0 ? selectedIds[selectedIds.length - 1] : null);
   const effectiveShowNum = showSlideNumber || Boolean(themeBundle?.master.showSlideNumber);
 
-  const renderElementVisual = (el: SlideElement, isInteractiveItem: boolean) => {
+  const renderElementVisual = (
+    el: SlideElement,
+    isInteractiveItem: boolean,
+    animState?: ElementRuntimeAnimState | null,
+  ) => {
     const isEditing = isInteractiveItem && editingId === el.id;
     const isCropping = isInteractiveItem && croppingElId === el.id && el.type === 'image';
     const isPrimarySel = isInteractiveItem && primaryId === el.id;
@@ -966,6 +996,8 @@ export function SlideSurface({
           />
         );
       }
+      const paraStates = animState?.paragraphStates;
+      const paraLines = paraStates ? getParagraphLines(el.text) : null;
       return (
         <div
           style={{
@@ -982,7 +1014,29 @@ export function SlideSurface({
           }}
           className="w-full h-full overflow-hidden"
         >
-          {el.text}
+          {paraLines && paraStates
+            ? paraLines.map((line, pIdx) => {
+                const ps = paraStates[pIdx];
+                const isVis = ps ? ps.visible || Boolean(ps.activeClass) : true;
+                return (
+                  <div
+                    key={`${el.id}-p-${pIdx}-${ps?.activeClass ? animationStep : 's'}`}
+                    className={ps?.activeClass || undefined}
+                    style={{
+                      visibility: isVis ? 'visible' : 'hidden',
+                      ...(ps?.activeClass
+                        ? {
+                            ['--wd-anim-dur' as string]: `${ps.activeDurationMs}ms`,
+                            ['--wd-anim-delay' as string]: `${ps.activeDelayMs}ms`,
+                          }
+                        : {}),
+                    }}
+                  >
+                    {line}
+                  </div>
+                );
+              })
+            : el.text}
         </div>
       );
     }
@@ -998,6 +1052,8 @@ export function SlideSurface({
         if (!interactive) return;
         onCanvasPointerDown?.(e);
       }}
+      onPointerMove={onCanvasPointerMove}
+      onPointerLeave={onCanvasPointerLeave}
     >
       {/* Layer 1: Master & Layout non-editable chrome elements */}
       {chromeEls.map((el) => (
@@ -1022,6 +1078,13 @@ export function SlideSurface({
 
       {/* Layer 2: Interactive Slide Elements (non-connectors) */}
       {nonConnectors.map((el) => {
+        const animState =
+          expandedAnims && typeof animationStep === 'number'
+            ? getElementRuntimeState(el.id, expandedAnims, animationStep, animateCurrentStep)
+            : null;
+        if (animState && !animState.visible && !animState.paragraphStates) {
+          return null;
+        }
         const isSel = interactive && selSet.has(el.id);
         const isPrimarySel = interactive && primaryId === el.id;
         const isEditing = interactive && editingId === el.id;
@@ -1047,13 +1110,19 @@ export function SlideSurface({
           zIndex: Math.max(1, el.z),
           cursor: interactive ? (isEditing ? 'text' : isCropping ? 'default' : 'move') : 'default',
           filter: filterStr,
+          ...(animState?.activeClass
+            ? {
+                ['--wd-anim-dur' as string]: `${animState.activeDurationMs}ms`,
+                ['--wd-anim-delay' as string]: `${animState.activeDelayMs}ms`,
+              }
+            : {}),
         };
         const paramHandle = isPrimarySel && !isEditing && !isCropping ? getShapeParamHandle(el) : null;
         const refl = el.style.reflection;
 
         return (
           <div
-            key={el.id}
+            key={animState?.activeKey ? `${el.id}-${animState.activeKey}` : el.id}
             data-el-id={el.id}
             ref={(node) => {
               if (!elNodeRefs) return;
@@ -1080,17 +1149,20 @@ export function SlideSurface({
               if (!selSet.has(el.id)) onSelect?.(el.id, false);
               onContextMenuEl?.(e, el);
             }}
-            className={
+            className={[
+              animState?.activeClass ?? '',
               isSel
                 ? isPrimarySel
                   ? 'ring-2 ring-[#C2591A] ring-offset-0'
                   : 'ring-2 ring-[#C2591A]/75 ring-offset-0'
                 : inEditingGroup
                   ? 'outline outline-1 outline-dashed outline-amber-500/70'
-                  : ''
-            }
+                  : '',
+            ]
+              .filter(Boolean)
+              .join(' ')}
           >
-            {renderElementVisual(el, interactive)}
+            {renderElementVisual(el, interactive, animState)}
 
             {/* Reflection effect */}
             {refl?.enabled && (
@@ -1365,6 +1437,39 @@ export function SlideSurface({
         className="hidden pointer-events-none absolute border border-[#C2591A] bg-[#C2591A]/12 z-50"
       />
 
+      {/* Collaborative fading live pointers overlay */}
+      {livePointers && livePointers.length > 0 && (
+        <div className="pointer-events-none absolute inset-0 z-[60] overflow-hidden">
+          {livePointers.map((lp) => (
+            <div
+              key={lp.id}
+              style={{
+                transform: `translate(${lp.x}px, ${lp.y}px)`,
+                opacity: lp.opacity,
+                transition: 'opacity 300ms ease-out',
+              }}
+              className="absolute top-0 left-0 flex flex-col items-start will-change-transform"
+            >
+              <svg width="20" height="20" viewBox="0 0 20 20" className="drop-shadow-sm -ml-0.5 -mt-0.5">
+                <path
+                  d="M2 2 L16 8 L9.5 10.5 L7 17 Z"
+                  fill={lp.color}
+                  stroke="#FFFFFF"
+                  strokeWidth="1.5"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span
+                style={{ backgroundColor: lp.color }}
+                className="ml-3 -mt-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold text-white shadow-sm whitespace-nowrap"
+              >
+                {lp.name}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Optional slide number badge */}
       {effectiveShowNum && typeof slideNumber === 'number' && (
         <div className="absolute bottom-3 right-4 text-[14px] font-mono tabular-nums text-[#5F6368]/80 pointer-events-none z-20">
@@ -1462,6 +1567,14 @@ function SlidesEditorInner({
   const [dragSlideIdx, setDragSlideIdx] = useState<number | null>(null);
   const [dropSlideIdx, setDropSlideIdx] = useState<number | null>(null);
   const [transitionPreviewKey, setTransitionPreviewKey] = useState(0);
+  const [motionPreviewActive, setMotionPreviewActive] = useState(false);
+  const [motionPreviewStep, setMotionPreviewStep] = useState(0);
+  const [motionPreviewTotal, setMotionPreviewTotal] = useState(0);
+  const motionPreviewTimersRef = useRef<number[]>([]);
+  const [remotePointers, setRemotePointers] = useState<
+    { id: string; name: string; color: string; x: number; y: number; ts: number }[]
+  >([]);
+  const [pointerTick, setPointerTick] = useState(0);
   const [canvasScale, setCanvasScale] = useState(0.8);
   const [rulerGuides, setRulerGuides] = useState<SlideGuides>({ x: [], y: [] });
   const [filmCtxMenu, setFilmCtxMenu] = useState<{ open: boolean; x: number; y: number; slideIdx: number }>({
@@ -1598,10 +1711,93 @@ function SlidesEditorInner({
         x: Math.round(x),
         y: Math.round(y),
         elId: activeElId,
+        ts: Date.now(),
       });
     },
     [session, activeSlide?.id],
   );
+
+  // Subscribe to remote collaborator cursor pointers for Live Pointers overlay
+  useEffect(() => {
+    const aw = session.provider.awareness;
+    const syncPointers = () => {
+      const now = Date.now();
+      const list: { id: string; name: string; color: string; x: number; y: number; ts: number }[] = [];
+      aw.getStates().forEach((st, clientId) => {
+        if (clientId === aw.clientID) return;
+        const cur = (st as { cursor?: { slideId?: string; x?: number; y?: number; ts?: number }; user?: { name?: string; color?: string } })?.cursor;
+        const usr = (st as { user?: { name?: string; color?: string } })?.user;
+        if (!cur || !activeSlide || cur.slideId !== activeSlide.id) return;
+        if (typeof cur.x !== 'number' || typeof cur.y !== 'number') return;
+        const ts = typeof cur.ts === 'number' ? cur.ts : now;
+        if (now - ts > 4200) return;
+        list.push({
+          id: String(clientId),
+          name: usr?.name || 'Collaborator',
+          color: usr?.color || '#0B57D0',
+          x: cur.x,
+          y: cur.y,
+          ts,
+        });
+      });
+      setRemotePointers(list);
+    };
+    aw.on('change', syncPointers);
+    syncPointers();
+    return () => {
+      aw.off('change', syncPointers);
+    };
+  }, [session, activeSlide?.id]);
+
+  // Smooth fade tick when live pointers are present
+  useEffect(() => {
+    if (remotePointers.length === 0 || viewSettings.livePointers === false) return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setRemotePointers((prev) => prev.filter((p) => now - p.ts < 4200));
+      setPointerTick((t) => t + 1);
+    }, 350);
+    return () => window.clearInterval(id);
+  }, [remotePointers.length, viewSettings.livePointers]);
+
+  const stopMotionPreview = useCallback(() => {
+    for (const tid of motionPreviewTimersRef.current) window.clearTimeout(tid);
+    motionPreviewTimersRef.current = [];
+    setMotionPreviewActive(false);
+    setMotionPreviewStep(0);
+    setMotionPreviewTotal(0);
+  }, []);
+
+  useEffect(() => stopMotionPreview, [activeSlide?.id, stopMotionPreview]);
+
+  const handleCanvasLivePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (viewSettings.livePointers === false) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const x = ((e.clientX - rect.left) / rect.width) * SLIDE_WIDTH;
+      const y = ((e.clientY - rect.top) / rect.height) * SLIDE_HEIGHT;
+      emitThrottledPointer(x, y);
+    },
+    [viewSettings.livePointers, emitThrottledPointer],
+  );
+
+  const handleCanvasLivePointerLeave = useCallback(() => {
+    session.provider.awareness.setLocalStateField('cursor', null);
+  }, [session]);
+
+  const visibleLivePointers = useMemo(() => {
+    if (viewSettings.livePointers === false || remotePointers.length === 0) return undefined;
+    const now = Date.now();
+    void pointerTick;
+    return remotePointers
+      .map((p) => {
+        const age = now - p.ts;
+        const opacity = age < 1800 ? 1 : Math.max(0, 1 - (age - 1800) / 2200);
+        return { id: p.id, name: p.name, color: p.color, x: p.x, y: p.y, opacity };
+      })
+      .filter((p) => p.opacity > 0.03);
+  }, [viewSettings.livePointers, remotePointers, pointerTick]);
 
   const handleAddRulerGuide = useCallback(
     (axis: 'x' | 'y', pos: number) => {
@@ -2297,6 +2493,81 @@ function SlidesEditorInner({
         arr.insert(i, [{ ...cur, transition: { kind, durationMs } }]);
       }
     });
+  };
+
+  const handleAddAnimation = (elementId: string) => {
+    if (!canEdit || !activeSlide) return;
+    const nextAnim: SlideObjectAnimation = {
+      id: uid('anim'),
+      elementId,
+      effect: 'fade-in',
+      trigger: (activeSlide.animations?.length ?? 0) === 0 ? 'on-click' : 'after-previous',
+      durationMs: 500,
+    };
+    updateSlideAt(activeSlideIdx, (s) => ({
+      ...s,
+      animations: [...(s.animations ?? []), nextAnim],
+    }));
+  };
+
+  const handleUpdateAnimation = (animId: string, patch: Partial<SlideObjectAnimation>) => {
+    if (!canEdit || !activeSlide) return;
+    updateSlideAt(activeSlideIdx, (s) => ({
+      ...s,
+      animations: (s.animations ?? []).map((a) => (a.id === animId ? { ...a, ...patch } : a)),
+    }));
+  };
+
+  const handleDeleteAnimation = (animId: string) => {
+    if (!canEdit || !activeSlide) return;
+    updateSlideAt(activeSlideIdx, (s) => ({
+      ...s,
+      animations: (s.animations ?? []).filter((a) => a.id !== animId),
+    }));
+  };
+
+  const handleReorderAnimation = (fromIdx: number, toIdx: number) => {
+    if (!canEdit || !activeSlide) return;
+    updateSlideAt(activeSlideIdx, (s) => {
+      const list = [...(s.animations ?? [])];
+      if (toIdx < 0 || toIdx >= list.length) return s;
+      const [moved] = list.splice(fromIdx, 1);
+      list.splice(toIdx, 0, moved);
+      return { ...s, animations: list };
+    });
+  };
+
+  const handlePlayMotionPreview = () => {
+    if (!activeSlide) return;
+    stopMotionPreview();
+    setTransitionPreviewKey((k) => k + 1);
+    const { steps, totalClickSteps } = buildAnimationSteps(activeSlide.animations, activeSlide.elements);
+    if (steps.length === 0) return;
+
+    setMotionPreviewActive(true);
+    setMotionPreviewStep(0);
+    setMotionPreviewTotal(totalClickSteps);
+
+    const trDelay = (activeSlide.transition?.kind ?? 'none') !== 'none'
+      ? Math.min(900, activeSlide.transition?.durationMs ?? 450)
+      : 120;
+    let cursorMs = trDelay;
+
+    for (let step = 1; step <= totalClickSteps; step++) {
+      const groupItems = steps.filter((s) => s.clickStep === step);
+      const groupEnd = groupItems.reduce((acc, s) => Math.max(acc, s.delayMs + s.durationMs), 350);
+      const fireAt = cursorMs;
+      const tid = window.setTimeout(() => {
+        setMotionPreviewStep(step);
+      }, fireAt);
+      motionPreviewTimersRef.current.push(tid);
+      cursorMs += groupEnd + 320;
+    }
+
+    const doneTid = window.setTimeout(() => {
+      setMotionPreviewActive(false);
+    }, cursorMs + 450);
+    motionPreviewTimersRef.current.push(doneTid);
   };
 
   const duplicateSelectedElement = () => {
@@ -3239,7 +3510,18 @@ function SlidesEditorInner({
         }`}
       >
         <Sparkles className="w-3.5 h-3.5" />
-        <span>{t('slidesTabTransition')}</span>
+        <span>Motion</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => updateViewSettings({ livePointers: viewSettings.livePointers === false })}
+        title={viewSettings.livePointers === false ? 'Show collaborator live pointers' : 'Hide collaborator live pointers'}
+        aria-label="Toggle live pointers"
+        className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-full whitespace-nowrap ${
+          viewSettings.livePointers !== false ? 'bg-[#E8F0FE] text-[#0B57D0]' : 'text-[#444746] hover:bg-[#EAE1D4]'
+        }`}
+      >
+        <MousePointer2 className="w-3.5 h-3.5" />
       </button>
       <button
         type="button"
@@ -3267,7 +3549,7 @@ function SlidesEditorInner({
   const activeTransition = activeSlide?.transition ?? { kind: 'none' as SlideTransitionKind, durationMs: 450 };
   const transitionClass =
     transitionPreviewKey > 0 && activeTransition.kind !== 'none'
-      ? `wd-tr-${activeTransition.kind}`
+      ? getTransitionCssClass(activeTransition.kind)
       : '';
 
   return (
@@ -3587,6 +3869,8 @@ function SlidesEditorInner({
                       onConnectorHandleStart={handleConnectorHandleStart}
                       onRefreshLinked={(id) => void handleRefreshLinked(id)}
                       onCanvasPointerDown={handleCanvasMarqueeStart}
+                      onCanvasPointerMove={handleCanvasLivePointerMove}
+                      onCanvasPointerLeave={handleCanvasLivePointerLeave}
                       onContextMenuEl={(e) => setElCtxMenu({ open: true, x: e.clientX, y: e.clientY })}
                       elNodeRefs={elNodeRefs}
                       snapOverlayRef={snapOverlayRef}
@@ -3595,6 +3879,9 @@ function SlidesEditorInner({
                       showGuides={viewSettings.showGuides}
                       slideNumber={activeSlideIdx + 1}
                       showSlideNumber={viewSettings.showSlideNumbers}
+                      animationStep={motionPreviewActive ? motionPreviewStep : undefined}
+                      animateCurrentStep={motionPreviewActive}
+                      livePointers={visibleLivePointers}
                     />
                   </div>
                 </div>
@@ -3754,64 +4041,29 @@ function SlidesEditorInner({
             )}
 
             {designTab === 'transition' && (
-              <div className="space-y-4 text-xs">
-                <div>
-                  <label className="block text-[#444746] font-medium mb-1.5">{t('slidesTabTransition')}</label>
-                  <ExpressiveSelect<SlideTransitionKind>
-                    testId="slide-transition-select"
-                    fullWidth
-                    label={t('slidesTabTransition')}
-                    ariaLabel={t('slidesTabTransition')}
-                    accent="#C2591A"
-                    accentTint="#FEEFC3"
-                    disabled={!canEdit}
-                    value={activeTransition.kind}
-                    onChange={(val) => setSlideTransition(val, activeTransition.durationMs)}
-                    options={[
-                      { value: 'none', label: t('slidesTransitionNone') },
-                      { value: 'fade', label: t('slidesTransitionFade') },
-                      { value: 'slide', label: t('slidesTransitionSlide') },
-                      { value: 'flip', label: t('slidesTransitionFlip') },
-                      { value: 'zoom', label: t('slidesTransitionZoom') },
-                      { value: 'dissolve', label: t('slidesTransitionDissolve') },
-                    ]}
-                  />
-                </div>
-
-                <ExpressiveSlider
-                  testId="slide-transition-speed"
-                  label={t('slidesSpeed')}
-                  min={200}
-                  max={1200}
-                  step={50}
-                  showStops
-                  disabled={!canEdit}
-                  value={activeTransition.durationMs}
-                  formatValue={(v) => `${(v / 1000).toFixed(1)}s`}
-                  accent="#C2591A"
-                  trackBg="#EFE4D7"
-                  onChange={(v) => setSlideTransition(activeTransition.kind, v)}
-                />
-
-                <button
-                  type="button"
-                  data-testid="slide-transition-play"
-                  onClick={() => setTransitionPreviewKey((k) => k + 1)}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-full bg-[#C2591A] hover:bg-[#A14611] text-white text-xs font-medium transition-colors"
-                >
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  <span>{t('slidesPlayPreview')}</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={!canEdit}
-                  onClick={() => applyTransitionToAll(activeTransition.kind, activeTransition.durationMs)}
-                  className="w-full px-4 py-2 rounded-full border border-[#D7DBE0] hover:bg-[#F6F2EC] text-[#1F1F1F] text-xs font-medium transition-colors disabled:opacity-40"
-                >
-                  {t('slidesApplyAll')}
-                </button>
-              </div>
+              <MotionSidebar
+                transitionKind={activeTransition.kind}
+                transitionDurationMs={activeTransition.durationMs}
+                animations={activeSlide.animations ?? []}
+                elements={activeSlide.elements}
+                selectedElementId={selectedElId}
+                canEdit={canEdit}
+                isPreviewPlaying={motionPreviewActive}
+                previewStep={motionPreviewStep}
+                totalPreviewSteps={motionPreviewTotal}
+                onSetTransition={setSlideTransition}
+                onApplyTransitionAll={applyTransitionToAll}
+                onAddAnimation={handleAddAnimation}
+                onUpdateAnimation={handleUpdateAnimation}
+                onDeleteAnimation={handleDeleteAnimation}
+                onReorderAnimation={handleReorderAnimation}
+                onPlayPreview={handlePlayMotionPreview}
+                onStopPreview={stopMotionPreview}
+                onSelectElement={(id) => {
+                  setSelectedElId(id);
+                  setSelectedElIds([id]);
+                }}
+              />
             )}
 
             {designTab === 'format' && (

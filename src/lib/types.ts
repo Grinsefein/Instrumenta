@@ -430,7 +430,53 @@ export type ShapeVariant = 'rect' | 'rounded' | 'ellipse' | 'triangle' | 'arrow'
 export type CropMaskShape = 'none' | 'rect' | 'rounded' | 'ellipse' | 'triangle' | 'diamond' | 'hexagon' | 'star' | 'arrow' | 'callout';
 export type SlideLayoutKind = 'title' | 'title-body' | 'two-col' | 'section' | 'title-only' | 'blank';
 export type LayoutPlaceholderKind = 'title' | 'subtitle' | 'body' | 'body-left' | 'body-right' | 'section-title' | 'media' | 'caption';
-export type SlideTransitionKind = 'none' | 'fade' | 'slide' | 'flip' | 'zoom' | 'dissolve';
+export type SlideTransitionKind =
+  | 'none'
+  | 'dissolve'
+  | 'fade'
+  | 'slide'
+  | 'slide-right'
+  | 'slide-left'
+  | 'flip'
+  | 'cube'
+  | 'gallery'
+  | 'zoom';
+
+export type SlideAnimationEffect =
+  | 'appear'
+  | 'disappear'
+  | 'fade-in'
+  | 'fade-out'
+  | 'fly-in'
+  | 'fly-out'
+  | 'zoom-in'
+  | 'zoom-out'
+  | 'spin';
+
+export type SlideAnimationTrigger = 'on-click' | 'with-previous' | 'after-previous';
+
+export interface SlideObjectAnimation {
+  id: string;
+  elementId: string;
+  effect: SlideAnimationEffect;
+  trigger: SlideAnimationTrigger;
+  durationMs: number;
+  byParagraph?: boolean;
+}
+
+export interface PresentQaQuestion {
+  id: string;
+  docId: string;
+  sessionId?: string;
+  author: string;
+  text: string;
+  votes: number;
+  voterIds?: string[];
+  answered: boolean;
+  pinned: boolean;
+  createdAt: number;
+}
+
 export type ConnectorRoute = 'straight' | 'elbow' | 'curved';
 export type ConnectorArrow = 'none' | 'arrow' | 'dot';
 export type PortSide = 'n' | 'e' | 's' | 'w';
@@ -618,6 +664,7 @@ export interface SlidePage {
   elements: SlideElement[];
   skipped?: boolean;
   transition?: SlideTransition;
+  animations?: SlideObjectAnimation[];
 }
 
 export interface SlideTheme {

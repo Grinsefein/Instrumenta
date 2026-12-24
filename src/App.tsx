@@ -8,6 +8,7 @@ const DocsEditor = lazy(() => import('./pages/DocsEditor'));
 const SheetsEditor = lazy(() => import('./pages/SheetsEditor'));
 const SlidesEditor = lazy(() => import('./pages/SlidesEditor'));
 const PresentMode = lazy(() => import('./pages/PresentMode'));
+const PresentQaView = lazy(() => import('./pages/PresentQaView'));
 const FormsEditor = lazy(() => import('./pages/FormsEditor'));
 const FormRespondentView = lazy(() => import('./pages/FormRespondentView'));
 
@@ -54,6 +55,15 @@ export default function App() {
 
   const renderRoute = () => {
     // Match routes cleanly
+    const presentQaMatch = /^\/present\/([^/]+)\/qa$/.exec(pathname);
+    if (presentQaMatch) {
+      return (
+        <Suspense fallback={<EditorFallback />}>
+          <PresentQaView docId={safeDecodeURIComponent(presentQaMatch[1])} onNavigate={navigate} />
+        </Suspense>
+      );
+    }
+
     const presentPresenterMatch = /^\/present\/([^/]+)\/presenter$/.exec(pathname);
     if (presentPresenterMatch) {
       return (

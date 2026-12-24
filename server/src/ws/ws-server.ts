@@ -19,6 +19,11 @@ import {
   captureProtectionSnapshots,
   enforceProtectedRangesAfterUpdate,
 } from './protectedRangesGuard.ts';
+import {
+  getPresentSnapshot,
+  updatePresentCastState,
+  type PresentBroadcastEvent,
+} from '../controllers/present.controller.ts';
 
 const MAX_UPDATE_BYTES = 2 * 1024 * 1024; // 2 MB update cap
 const MAX_MSGS_PER_SEC = 60;
@@ -58,6 +63,7 @@ export interface WsHubOptions {
 
 export interface WsHub {
   closeRoom: (docId: string) => void;
+  broadcastPresentEvent: (docId: string, event: PresentBroadcastEvent) => void;
   close: () => void;
 }
 
@@ -74,7 +80,20 @@ function sendBinary(ws: WebSocket, message: Uint8Array) {
 export function createWsHub(options: WsHubOptions): WsHub {
   const { server, store, authService, users } = options;
   const rooms = new Map<string, Room>();
+  const presentRooms = new Map<string, Set<WebSocket>>();
   const wss = new WebSocketServer({ noServer: true });
+  const presentWss = new WebSocketServer({ noServer: true });
+
+  function broadcastPresentEvent(docId: string, event: PresentBroadcastEvent): void {
+    const conns = presentRooms.get(docId);
+    if (!conns || conns.size === 0) return;
+    const payload = JSON.stringify(event);
+    for (const ws of conns) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(payload, () => {});
+      }
+    }
+  }
 
   function getOrCreateRoom(docId: string): Room {
     const existing = rooms.get(docId);
@@ -154,6 +173,22 @@ export function createWsHub(options: WsHubOptions): WsHub {
     let docId: string;
     try {
       url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+      if (url.pathname.startsWith('/ws/present/')) {
+        const pDocId = decodeURIComponent(url.pathname.slice('/ws/present/'.length)).split('/')[0];
+        if (!isValidDocId(pDocId)) {
+          socket.destroy();
+          return;
+        }
+        const meta = store.getDocMeta(pDocId);
+        if (!meta || meta.kind !== 'slide') {
+          socket.destroy();
+          return;
+        }
+        presentWss.handleUpgrade(request, socket, head, (ws) => {
+          presentWss.emit('connection', ws, pDocId, url.searchParams);
+        });
+        return;
+      }
       if (!url.pathname.startsWith('/ws/docs/')) {
         if (url.pathname.startsWith('/ws/')) {
           socket.destroy();
@@ -373,6 +408,111 @@ export function createWsHub(options: WsHubOptions): WsHub {
     }) as any,
   );
 
+  presentWss.on('connection', ((ws: WebSocket, docId: string, params: URLSearchParams) => {
+    let conns = presentRooms.get(docId);
+    if (!conns) {
+      conns = new Set();
+      presentRooms.set(docId, conns);
+    }
+    conns.add(ws);
+
+    const reqSession = params.get('session')?.trim() || undefined;
+    const snap = getPresentSnapshot(docId);
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: 'qa:updated',
+          docId,
+          qaOpen: snap.qaOpen,
+          focusedQuestionId: snap.focusedQuestionId,
+          questions: snap.questions,
+        }),
+      );
+      if (snap.focusedQuestion) {
+        ws.send(JSON.stringify({ type: 'qa:focus', docId, focusedQuestion: snap.focusedQuestion }));
+      }
+      ws.send(
+        JSON.stringify({
+          type: 'present:state',
+          docId,
+          sessionId: reqSession ?? snap.activeSessionId ?? undefined,
+          index: snap.lastState.index,
+          animStep: snap.lastState.animStep,
+          blackout: snap.lastState.blackout,
+        }),
+      );
+    }
+
+    let wStart = Date.now();
+    let wCount = 0;
+    ws.on('message', (raw: Buffer | ArrayBuffer | Buffer[]) => {
+      const now = Date.now();
+      if (now - wStart > 1000) {
+        wStart = now;
+        wCount = 0;
+      }
+      wCount += 1;
+      if (wCount > MAX_MSGS_PER_SEC) return;
+
+      const text =
+        raw instanceof Buffer
+          ? raw.toString('utf8')
+          : raw instanceof ArrayBuffer
+            ? Buffer.from(raw).toString('utf8')
+            : Array.isArray(raw)
+              ? Buffer.concat(raw).toString('utf8')
+              : String(raw);
+      if (text.length > 16_384) return;
+      try {
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg?.type === 'present:state') {
+          const index = typeof msg.index === 'number' && Number.isFinite(msg.index) ? msg.index : 0;
+          const animStep = typeof msg.animStep === 'number' && Number.isFinite(msg.animStep) ? msg.animStep : 0;
+          const blackout = msg.blackout === 'black' || msg.blackout === 'white' ? msg.blackout : 'none';
+          const sessionId = typeof msg.sessionId === 'string' && /^[a-zA-Z0-9_-]{1,48}$/.test(msg.sessionId)
+            ? msg.sessionId
+            : reqSession;
+          const rawLaser = msg.laser && typeof msg.laser === 'object' ? (msg.laser as Record<string, unknown>) : undefined;
+          const laser = rawLaser
+            ? {
+                active: Boolean(rawLaser.active),
+                ...(typeof rawLaser.x === 'number' && Number.isFinite(rawLaser.x) ? { x: rawLaser.x } : {}),
+                ...(typeof rawLaser.y === 'number' && Number.isFinite(rawLaser.y) ? { y: rawLaser.y } : {}),
+              }
+            : undefined;
+          updatePresentCastState(docId, { index, animStep, blackout, sessionId });
+          const payload = JSON.stringify({
+            type: 'present:state',
+            docId,
+            sessionId,
+            index: Math.max(0, Math.floor(index)),
+            animStep: Math.max(0, Math.floor(animStep)),
+            blackout,
+            ...(laser ? { laser } : {}),
+          });
+          const roomConns = presentRooms.get(docId);
+          if (roomConns) {
+            for (const peer of roomConns) {
+              if (peer !== ws && peer.readyState === WebSocket.OPEN) {
+                peer.send(payload, () => {});
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed JSON frames
+      }
+    });
+
+    ws.on('close', () => {
+      const roomConns = presentRooms.get(docId);
+      if (roomConns) {
+        roomConns.delete(ws);
+        if (roomConns.size === 0) presentRooms.delete(docId);
+      }
+    });
+  }) as any);
+
   return {
     closeRoom(docId: string) {
       const room = rooms.get(docId);
@@ -385,6 +525,7 @@ export function createWsHub(options: WsHubOptions): WsHub {
         rooms.delete(docId);
       }
     },
+    broadcastPresentEvent,
     close() {
       for (const room of rooms.values()) {
         if (room.evictTimer) clearTimeout(room.evictTimer);
@@ -394,7 +535,12 @@ export function createWsHub(options: WsHubOptions): WsHub {
         room.awareness.destroy();
       }
       rooms.clear();
+      for (const conns of presentRooms.values()) {
+        for (const ws of conns) ws.terminate();
+      }
+      presentRooms.clear();
       wss.close();
+      presentWss.close();
     },
   };
 }

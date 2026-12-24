@@ -278,6 +278,8 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
     { id: 'slides.view.guides.snap', menuPath: ['view', 'guides', 'snap'], label: 'Snap to center lines', order: 20, isChecked: () => settings.snapToGrid, run: () => ctx.onUpdateSettings({ snapToGrid: !settings.snapToGrid }) },
     { id: 'slides.view.notes', menuPath: ['view', 'notes'], label: 'Show speaker notes', order: 60, isChecked: () => settings.showNotes, run: () => ctx.onUpdateSettings({ showNotes: !settings.showNotes }) },
     { id: 'slides.view.filmstrip', menuPath: ['view', 'filmstrip'], label: 'Show filmstrip', order: 65, isChecked: () => settings.showFilmstrip, run: () => ctx.onUpdateSettings({ showFilmstrip: !settings.showFilmstrip }) },
+    { id: 'slides.view.livePointers', menuPath: ['view', 'livePointers'], label: 'Live pointers', order: 68, isChecked: () => settings.livePointers !== false, run: () => ctx.onUpdateSettings({ livePointers: settings.livePointers === false }) },
+    { id: 'slides.view.motion', menuPath: ['view', 'motion'], label: 'Motion', order: 70, run: () => ctx.onOpenDesignTab('transition') },
     { id: 'slides.view.zoom.fit', menuPath: ['view', 'zoom', 'fit'], label: 'Fit to window', order: 10, isChecked: () => settings.zoom === 'fit', run: () => ctx.onUpdateSettings({ zoom: 'fit' }) },
     ...[50, 75, 100, 125, 150].map((pct): ActionDefinition => ({
       id: `slides.view.zoom.${pct}`,
@@ -390,7 +392,7 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
     { id: 'slides.slide.moveEnd', menuPath: ['slide', 'move', 'end'], label: 'Move to end', order: 40, isEnabled: (c) => c.canEdit && activeSlideIdx < slides.length - 1, disabledReason: getEditDisabledReason, run: () => ctx.onReorderSlide(activeSlideIdx, slides.length - 1) },
     { id: 'slides.slide.bg', menuPath: ['slide', 'bg'], label: t('slidesTabBackground'), order: 50, dividerBefore: true, run: () => ctx.onOpenDesignTab('background') },
     ...layoutEntries,
-    ...(([['none', 'None'], ['fade', 'Fade'], ['slide', 'Slide'], ['flip', 'Flip'], ['zoom', 'Zoom'], ['dissolve', 'Dissolve']] as [SlideTransitionKind, string][]).map(([kind, label], i): ActionDefinition => ({
+    ...(([['none', 'None'], ['dissolve', 'Dissolve'], ['fade', 'Fade'], ['slide-right', 'Slide from right'], ['slide-left', 'Slide from left'], ['flip', 'Flip'], ['cube', 'Cube'], ['gallery', 'Gallery']] as [SlideTransitionKind, string][]).map(([kind, label], i): ActionDefinition => ({
       id: `slides.slide.trans.${kind}`,
       menuPath: ['slide', 'transition', kind],
       label,

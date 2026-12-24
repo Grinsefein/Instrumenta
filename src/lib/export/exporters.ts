@@ -1,6 +1,6 @@
 import type { SheetChart, SheetMeta, SlidePage, SlideTheme, SlideThemeBundle } from '../types';
 import { FormulaEngine, formatCellValue, parseRange } from '../sheets/formulaEngine';
-import { serializeCsv } from '../sheets/csv';
+import { parseCsv, serializeCsv } from '../sheets/csv';
 import { escapeHtml, sanitizeHtml } from '../security/sanitize';
 import { SLIDE_HEIGHT, SLIDE_WIDTH } from '../slides/themes';
 import { buildThemeBundle, resolveSlideElements } from '../slides/themeCascade';
@@ -729,7 +729,6 @@ export async function importSheetFile(file: File): Promise<{ name: string; rows:
       return { name: ws.name, rows };
     });
   }
-  const { parseCsv } = await import('../sheets/csv');
   const text = await file.text();
   return [{ name: file.name.replace(/\.[^.]+$/, '') || 'Sheet1', rows: parseCsv(text) }];
 }
