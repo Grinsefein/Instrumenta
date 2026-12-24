@@ -67,6 +67,8 @@ import {
   ReactiveChartsSidebar,
   SlicersSidebar,
 } from '../components/sheets/SheetsSidebars';
+import { AppsScriptModal, type AutomationTab } from '../components/sheets/AppsScriptModal';
+import type { RecordedMacroAction, SavedMacro } from '../lib/sheets/macroRecorder';
 import { buildSheetsActions, SHEETS_SUBMENUS, type PasteSpecialMode } from '../lib/sheets/sheetsActions';
 import {
   addressFromRowCol,
@@ -348,6 +350,11 @@ function SheetsEditorInner({
   const [newChartLabels, setNewChartLabels] = useState('A2:A7');
   const [newChartValues, setNewChartValues] = useState('C2:C7');
   const [activeDialog, setActiveDialog] = useState<SheetsDialogKind>(null);
+  const [automationOpen, setAutomationOpen] = useState(false);
+  const [automationTab, setAutomationTab] = useState<AutomationTab>('script');
+  const [isRecordingMacro, setIsRecordingMacro] = useState(false);
+  const [recordedActions, setRecordedActions] = useState<RecordedMacroAction[]>([]);
+  const [savedMacros, setSavedMacros] = useState<SavedMacro[]>([]);
   const [copiedStyle, setCopiedStyle] = useState<CellStyle | null>(null);
   const copiedRangeRef = useRef<{
     r1: number;
@@ -709,6 +716,12 @@ function SheetsEditorInner({
         });
       }
     });
+    if (isRecordingMacro && sheetId === activeSheet.id) {
+      setRecordedActions((prev) => [
+        ...prev.slice(-99),
+        { kind: 'setCell', addr: addressFromRowCol(row, col), value, ts: Date.now() },
+      ]);
+    }
   };
 
   const setCellNote = (row: number, col: number, note: string) => {
@@ -2569,6 +2582,9 @@ function SheetsEditorInner({
     } else {
       trimWhitespaceInSheet();
     }
+    if (isRecordingMacro) {
+      setRecordedActions((prev) => [...prev.slice(-99), { kind: 'runMacro', name: macro, ts: Date.now() }]);
+    }
   };
 
   const handleCreateNewSheetFile = useCallback(async () => {
@@ -2720,6 +2736,10 @@ function SheetsEditorInner({
         onTrimWhitespace: trimWhitespaceInSheet,
         onToggleAlternatingColors: toggleAlternatingColors,
         onRunMacro: handleRunMacro,
+        onOpenAutomation: (tab) => {
+          setAutomationTab(tab);
+          setAutomationOpen(true);
+        },
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [t, meta, sheets, activeSheet, rawBySheetName, canEdit, selected.row, selected.col, viewSettings, user.name]
@@ -3620,6 +3640,53 @@ function SheetsEditorInner({
         canEdit={canEdit}
         spellIssues={spellIssues}
         onApplySpellFix={handleApplySpellFix}
+      />
+
+      <AppsScriptModal
+        open={automationOpen}
+        initialTab={automationTab}
+        onClose={() => setAutomationOpen(false)}
+        docId={meta.id}
+        sheetName={activeSheet.name}
+        canEdit={canEdit}
+        recording={isRecordingMacro}
+        onToggleRecording={() => {
+          setIsRecordingMacro((prev) => {
+            const next = !prev;
+            showSnackbar({ message: next ? 'Recording macro actions…' : 'Macro recording stopped.', tone: 'info' });
+            return next;
+          });
+        }}
+        recordedActions={recordedActions}
+        onClearRecorded={() => setRecordedActions([])}
+        savedMacros={savedMacros}
+        onSaveMacro={(name, code) =>
+          setSavedMacros((prev) => [...prev, { id: `macro-${Date.now()}`, name, code, createdAt: Date.now() }])
+        }
+        onDeleteMacro={(id) => setSavedMacros((prev) => prev.filter((m) => m.id !== id))}
+        onGetCell={(addr) => {
+          const parsed = parseCellAddress(addr);
+          if (!parsed) return '';
+          return getActiveEvalValue(parsed.row, parsed.col) as string;
+        }}
+        onSetCell={(addr, val) => {
+          const parsed = parseCellAddress(addr);
+          if (!parsed) return;
+          setCellValue(parsed.row, parsed.col, val);
+        }}
+        onAppendRow={(values) => {
+          let nextRow = 0;
+          for (const [k, cell] of Object.entries(activeSheetCells)) {
+            if (!cell?.value) continue;
+            const r = Number(k.split(':')[0]);
+            if (Number.isFinite(r) && r + 1 > nextRow) nextRow = r + 1;
+          }
+          values.forEach((v, c) => setCellValue(nextRow, c, v));
+          if (isRecordingMacro) {
+            setRecordedActions((prev) => [...prev.slice(-99), { kind: 'appendRow', values, ts: Date.now() }]);
+          }
+        }}
+        onNotify={(message, tone) => showSnackbar({ message, tone })}
       />
 
       <MobileFloatingToolbar

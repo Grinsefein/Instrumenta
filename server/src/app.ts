@@ -20,6 +20,8 @@ import { registerAndroidBundleRoutes } from './controllers/bundles.controller.ts
 import { registerDocsRoutes } from './controllers/docs.controller.ts';
 import { registerFormsRoutes } from './controllers/forms.controller.ts';
 import { registerPresentRoutes, type PresentBroadcastEvent } from './controllers/present.controller.ts';
+import { registerExportRoutes } from './controllers/export.controller.ts';
+import { registerScriptsRoutes } from './controllers/scripts.controller.ts';
 
 export interface CreateAppOptions {
   config?: AppConfig;
@@ -189,6 +191,8 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     users,
     broadcastPresentEvent: (docId, event) => presentBroadcaster(docId, event),
   });
+  registerExportRoutes(app, { store, users });
+  registerScriptsRoutes(app, { store, users });
 
   if (options.finalize !== false) {
     app.use(apiNotFoundHandler);

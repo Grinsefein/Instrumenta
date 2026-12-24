@@ -11,6 +11,7 @@ const PresentMode = lazy(() => import('./pages/PresentMode'));
 const PresentQaView = lazy(() => import('./pages/PresentQaView'));
 const FormsEditor = lazy(() => import('./pages/FormsEditor'));
 const FormRespondentView = lazy(() => import('./pages/FormRespondentView'));
+const PrintView = lazy(() => import('./pages/PrintView'));
 
 function EditorFallback() {
   return (
@@ -55,6 +56,15 @@ export default function App() {
 
   const renderRoute = () => {
     // Match routes cleanly
+    const printMatch = /^\/print\/([^/]+)$/.exec(pathname);
+    if (printMatch) {
+      return (
+        <Suspense fallback={<div className="min-h-screen bg-white" />}>
+          <PrintView docId={safeDecodeURIComponent(printMatch[1])} />
+        </Suspense>
+      );
+    }
+
     const presentQaMatch = /^\/present\/([^/]+)\/qa$/.exec(pathname);
     if (presentQaMatch) {
       return (

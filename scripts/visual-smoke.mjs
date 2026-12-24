@@ -73,10 +73,13 @@ async function waitForHealth(baseUrl, child, getLog) {
   throw new Error(`Test server did not become healthy.\n${getLog()}`);
 }
 
-async function createDoc(baseUrl, kind, title, templateId) {
+async function createDoc(baseUrl, kind, title, templateId, token) {
   const res = await fetch(`${baseUrl}/api/docs`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
     body: JSON.stringify({ kind, title, templateId }),
   });
   assert.equal(res.status, 201, `Failed creating ${kind} (${templateId}): ${res.status}`);
@@ -310,17 +313,30 @@ async function main() {
       });
     };
 
+    // Register smoke user so private-by-default docs load across desktop, tablet & mobile contexts
+    const regRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'smokeuser', email: 'smoke@example.com', name: 'Smoke User', password: 'Password123!' }),
+    });
+    assert.equal(regRes.status, 201, 'Failed registering visual smoke user');
+    const smokeAuth = await regRes.json();
+    const smokeToken = smokeAuth.token;
+
     // Create sample workspace documents for all 4 apps
-    const sheetDoc = await createDoc(baseUrl, 'sheet', 'Visual Smoke Sheet', 'sheet-budget');
-    const slideDoc = await createDoc(baseUrl, 'slide', 'Visual Smoke Deck', 'slide-pitch');
-    const formDoc = await createDoc(baseUrl, 'form', 'Visual Smoke Form', 'form-feedback');
-    const stressDoc = await createDoc(baseUrl, 'doc', 'Pagination Stress Doc', 'doc-blank');
+    const sheetDoc = await createDoc(baseUrl, 'sheet', 'Visual Smoke Sheet', 'sheet-budget', smokeToken);
+    const slideDoc = await createDoc(baseUrl, 'slide', 'Visual Smoke Deck', 'slide-pitch', smokeToken);
+    const formDoc = await createDoc(baseUrl, 'form', 'Visual Smoke Form', 'form-feedback', smokeToken);
+    const stressDoc = await createDoc(baseUrl, 'doc', 'Pagination Stress Doc', 'doc-blank', smokeToken);
 
     // =========================================================================
     // SUITE 4: Home Hub & All 4 App Template Previews (1440x900)
     // =========================================================================
     console.log('==> [Suite 4/4] Home Hub & Template Gallery Previews...');
     const ctxDesktop = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await ctxDesktop.addInitScript((tok) => {
+      localStorage.setItem('workdesk_auth_token_v1', tok);
+    }, smokeToken);
     const page = await ctxDesktop.newPage();
     trackErrors(page, 'desktop');
 
@@ -470,7 +486,7 @@ async function main() {
       { name: 'Docs', url: `/docs/${stressDoc.id}`, selector: '[data-testid="docs-paper"]', screenshot: 'editor-docs-desktop.png' },
       { name: 'Sheets', url: `/sheets/${sheetDoc.id}`, selector: '[data-testid="sheets-grid"]', screenshot: 'editor-sheets-desktop.png' },
       { name: 'Slides', url: `/slides/${slideDoc.id}`, selector: '[data-testid="slides-canvas"]', screenshot: 'editor-slides-desktop.png' },
-      { name: 'Forms', url: `/forms/${formDoc.id}`, selector: '[data-testid="form-title-input"]', screenshot: 'editor-forms-desktop.png' },
+      { name: 'Forms', url: `/forms/${formDoc.id}`, selector: '[data-testid="form-publish-pill"]', screenshot: 'editor-forms-desktop.png' },
     ];
 
     for (const ed of editors) {
@@ -488,6 +504,17 @@ async function main() {
       await page.screenshot({ path: path.join(OUT_DIR, ed.screenshot) });
 
       if (ed.name === 'Docs') {
+        const desktopLatencyMs = await page.evaluate(async () => {
+          const pm = document.querySelector('[data-testid="docs-paper"] .ProseMirror');
+          if (!pm) return 0;
+          pm.focus();
+          const start = performance.now();
+          pm.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: 'a', inputType: 'insertText' }));
+          await new Promise((res) => requestAnimationFrame(() => res()));
+          return Math.round(performance.now() - start);
+        });
+        assert.ok(desktopLatencyMs < 100, `Desktop Docs input latency exceeded 100ms budget: ${desktopLatencyMs}ms`);
+        console.log(`    ✓ Desktop Docs input latency: ${desktopLatencyMs}ms (< 100ms)`);
         const expectedMenus = ['file', 'edit', 'view', 'insert', 'format', 'tools', 'extensions', 'help'];
         for (const m of expectedMenus) {
           const count = await page.locator(`[data-testid="menubar-${m}"]`).count();
@@ -579,12 +606,15 @@ async function main() {
       { name: 'docs', url: `/docs/${stressDoc.id}`, selector: '[data-testid="docs-paper"]' },
       { name: 'sheets', url: `/sheets/${sheetDoc.id}`, selector: '[data-testid="sheets-grid"]' },
       { name: 'slides', url: `/slides/${slideDoc.id}`, selector: '[data-testid="slides-canvas"]' },
-      { name: 'forms', url: `/forms/${formDoc.id}`, selector: '[data-testid="form-title-input"]' },
+      { name: 'forms', url: `/forms/${formDoc.id}`, selector: '[data-testid="form-publish-pill"]' },
     ];
 
     const overflowIssues = [];
     for (const vp of viewports) {
       const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+      await ctx.addInitScript((tok) => {
+        localStorage.setItem('workdesk_auth_token_v1', tok);
+      }, smokeToken);
       const vpPage = await ctx.newPage();
       trackErrors(vpPage, vp.name);
 
@@ -600,6 +630,20 @@ async function main() {
         const maxW = Math.max(metrics.scrollW, metrics.bodyScrollW);
         if (maxW > metrics.innerW + 2) {
           overflowIssues.push(`${vp.name}/${r.name}: scrollW=${maxW} > innerW=${metrics.innerW}`);
+        }
+        // Assert sub-100ms input latency budget on Docs editor across desktop & mobile
+        if (r.name === 'docs') {
+          const latencyMs = await vpPage.evaluate(async () => {
+            const pm = document.querySelector('[data-testid="docs-paper"] .ProseMirror');
+            if (!pm) return 0;
+            pm.focus();
+            const start = performance.now();
+            pm.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: 'a', inputType: 'insertText' }));
+            await new Promise((res) => requestAnimationFrame(() => res()));
+            return Math.round(performance.now() - start);
+          });
+          assert.ok(latencyMs < 100, `${vp.name} Docs input latency exceeded 100ms budget: ${latencyMs}ms`);
+          console.log(`    ✓ ${vp.name} Docs input latency: ${latencyMs}ms (< 100ms)`);
         }
         if (r.name === 'home' || r.name === 'docs' || r.name === 'forms' || (vp.name === 'tablet' && (r.name === 'sheets' || r.name === 'slides'))) {
           await vpPage.screenshot({ path: path.join(OUT_DIR, `${vp.name}-${r.name}.png`) });
@@ -619,7 +663,12 @@ async function main() {
   } finally {
     if (browser) await browser.close().catch(() => {});
     server.kill('SIGTERM');
-    fs.rmSync(tempDataDir, { recursive: true, force: true });
+    await new Promise((r) => setTimeout(r, 250));
+    try {
+      fs.rmSync(tempDataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch {
+      // ignore busy temp dir on teardown
+    }
   }
 }
 

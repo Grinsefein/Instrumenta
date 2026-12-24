@@ -10,6 +10,7 @@ import {
   exportDocRtf,
   exportDocTxt,
 } from '../export/exporters';
+import { requestServerExport } from '../export/serverExport';
 import { PAGE_FORMATS } from './pagination';
 import {
   CODE_BLOCK_LANGUAGES,
@@ -124,6 +125,15 @@ export function buildDocsActions(ctx: BuildDocsActionsInput): ActionDefinition[]
           });
         }
       },
+    },
+    {
+      id: 'docs.file.dl.serverPdf',
+      menuPath: ['file', 'download', 'server-pdf'],
+      label: 'PDF Document (.pdf — Server)',
+      order: 20,
+      isEnabled: (c) => !c.blockExport,
+      disabledReason: getExportDisabledReason,
+      run: () => { void requestServerExport(meta.id, 'pdf'); },
     },
     {
       id: 'docs.file.dl.rtf',

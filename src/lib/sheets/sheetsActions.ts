@@ -3,6 +3,7 @@ import { getEditDisabledReason, getExportDisabledReason } from '../actions/actio
 import type { CellAlign, CellStyle, DocMeta, NumberFormatKind, SheetMeta } from '../types';
 import type { TranslationKey } from '../i18n';
 import { exportSheetCsv, exportSheetHtml, exportSheetTsv, exportSheetXlsx } from '../export/exporters';
+import { requestServerExport } from '../export/serverExport';
 import type { SheetsDialogKind, SheetsViewSettings } from '../../components/sheets/SheetsMenuDialogs';
 
 export type PasteSpecialMode =
@@ -56,6 +57,7 @@ export interface BuildSheetsActionsInput {
   onTrimWhitespace: () => void;
   onToggleAlternatingColors: () => void;
   onRunMacro: (macro: 'header' | 'sample' | 'cleanup') => void;
+  onOpenAutomation?: (tab: 'script' | 'recorder' | 'addon') => void;
 }
 
 const QUICK_FUNCTIONS = [
@@ -119,6 +121,15 @@ export function buildSheetsActions(ctx: BuildSheetsActionsInput): ActionDefiniti
       isEnabled: (c) => !c.blockExport,
       disabledReason: getExportDisabledReason,
       run: () => { void exportSheetXlsx(meta.title, sheets, rawBySheetName); },
+    },
+    {
+      id: 'sheets.file.dl.serverPdf',
+      menuPath: ['file', 'download', 'server-pdf'],
+      label: 'PDF Document (.pdf — Server)',
+      order: 20,
+      isEnabled: (c) => !c.blockExport,
+      disabledReason: getExportDisabledReason,
+      run: () => { void requestServerExport(meta.id, 'pdf'); },
     },
     {
       id: 'sheets.file.dl.html',
@@ -280,6 +291,9 @@ export function buildSheetsActions(ctx: BuildSheetsActionsInput): ActionDefiniti
 
     // Extensions
     { id: 'sheets.ext.addons', menuPath: ['extensions', 'addons'], label: 'Add-ons', order: 10, run: () => ctx.onOpenDialog('addons') },
+    { id: 'sheets.ext.appsScript', menuPath: ['extensions', 'appsScript'], label: 'Apps Script (QuickJS Sandbox)…', order: 15, run: () => ctx.onOpenAutomation?.('script') },
+    { id: 'sheets.ext.sandboxedAddon', menuPath: ['extensions', 'sandboxedAddon'], label: 'Sandboxed Add-on Panel…', order: 16, run: () => ctx.onOpenAutomation?.('addon') },
+    { id: 'sheets.ext.macro.record', menuPath: ['extensions', 'macros', 'record'], label: 'Record macro…', order: 5, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onOpenAutomation?.('recorder') },
     { id: 'sheets.ext.macro.header', menuPath: ['extensions', 'macros', 'header'], label: 'Format header row', order: 10, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onRunMacro('header') },
     { id: 'sheets.ext.macro.sample', menuPath: ['extensions', 'macros', 'sample'], label: 'Fill sample sales data', order: 20, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onRunMacro('sample') },
     { id: 'sheets.ext.macro.cleanup', menuPath: ['extensions', 'macros', 'cleanup'], label: 'Trim & normalize sheet', order: 30, isEnabled: (c) => c.canEdit, disabledReason: getEditDisabledReason, run: () => ctx.onRunMacro('cleanup') },

@@ -1,4 +1,4 @@
-import { escapeCsvCell } from '../security/sanitize';
+import { escapeCsvCell } from '../security/sanitize.ts';
 
 export function parseCsv(input: string): string[][] {
   const rows: string[][] = [];

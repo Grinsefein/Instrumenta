@@ -13,6 +13,7 @@ import type {
 } from '../types';
 import type { TranslationKey } from '../i18n';
 import { exportSlidesJson, exportSlidesPptx, exportSlideSvg, exportSlidesTxt } from '../export/exporters';
+import { requestServerExport } from '../export/serverExport';
 import { SLIDE_THEMES } from './themes';
 import type { AlignMode, AlignTarget } from './arrange';
 import type { SlidesDialogKind, SlidesViewSettings } from '../../components/slides/SlidesMenuDialogs';
@@ -160,6 +161,15 @@ export function buildSlidesActions(ctx: BuildSlidesActionsInput): ActionDefiniti
       isEnabled: (c) => !c.blockExport,
       disabledReason: getExportDisabledReason,
       run: () => { void exportSlidesPptx(meta.title, slides, theme, themeBundle); },
+    },
+    {
+      id: 'slides.file.dl.serverPdf',
+      menuPath: ['file', 'download', 'server-pdf'],
+      label: 'PDF Document (.pdf — Server)',
+      order: 20,
+      isEnabled: (c) => !c.blockExport,
+      disabledReason: getExportDisabledReason,
+      run: () => { void requestServerExport(meta.id, 'pdf'); },
     },
     {
       id: 'slides.file.dl.txt',
