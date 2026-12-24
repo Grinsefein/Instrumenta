@@ -23,12 +23,14 @@ function startTestServer() {
   return new Promise<{
     baseUrl: string;
     close: () => Promise<void>;
+    store: WorkspaceStore;
   }>((resolve) => {
     const server: http.Server = instance.app.listen(0, '127.0.0.1', () => {
       const addr = server.address();
       const port = typeof addr === 'object' && addr ? addr.port : 0;
       resolve({
         baseUrl: `http://127.0.0.1:${port}`,
+        store,
         close: async () => {
           await new Promise<void>((r) => server.close(() => r()));
           instance.db.close();
@@ -291,6 +293,298 @@ test('Forms enterprise parity: dual-plane snapshot isolation, short slug, close 
     const impBody = await impRes.json();
     assert.ok(impBody.forms.some((item: { id: string }) => item.id === f2.id));
     assert.ok(!impBody.forms.some((item: { id: string }) => item.id === f1.id));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Forms hardening: zero-leak public schema, manual release notification, and edit-after-submit upsert', async () => {
+  const srv = await startTestServer();
+  try {
+    const ownerEmail = 'hardening-owner@demo.local';
+    const ownerQs = `?userEmail=${encodeURIComponent(ownerEmail)}`;
+    const createRes = await fetch(`${srv.baseUrl}/api/docs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'form', title: 'Hardened Quiz', templateId: 'form-quiz', ownerEmail }),
+    });
+    const { doc } = await createRes.json();
+
+    const { form: full } = await (await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`)).json();
+    const putRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...full,
+        settings: {
+          ...full.settings,
+          releaseMode: 'manual',
+          collectEmail: true,
+          limitOneResponse: true,
+          allowResponseEdit: true,
+          disableAutosave: true,
+        },
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    const savedSettings = (await putRes.json()).form.settings;
+    assert.equal(savedSettings.disableAutosave, true);
+
+    // Public payload must contain no points, quiz keys, or feedback text.
+    const pubRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/public`);
+    const pubText = await pubRes.text();
+    const pubForm = JSON.parse(pubText).form;
+    assert.equal(pubForm.settings.disableAutosave, true);
+    for (const q of pubForm.questions) {
+      assert.equal('quiz' in q, false);
+      assert.equal(q.points, undefined);
+    }
+    assert.ok(!pubText.includes('feedbackCorrect'));
+    assert.ok(!pubText.includes('feedbackIncorrect'));
+    assert.ok(!pubText.includes('"correctAnswers"'));
+    for (const q of full.questions) {
+      if (q.quiz?.feedbackCorrect) assert.ok(!pubText.includes(q.quiz.feedbackCorrect));
+      if (q.quiz?.feedbackIncorrect) assert.ok(!pubText.includes(q.quiz.feedbackIncorrect));
+    }
+
+    const answers = {
+      q_quiz_1: 'AVERAGE',
+      q_quiz_2: ['GET', 'PATCH'],
+      q_quiz_3: 'CSV',
+      q_quiz_drop: "Leading apostrophe (')",
+      q_quiz_5: 'To merge concurrent and offline edits deterministically without a central transform lock',
+      q_quiz_6: 'Ctrl+Enter',
+      q_quiz_4: '=1+1 formula text',
+    };
+    const submit = (ans: Record<string, unknown>) =>
+      fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Form-Respondent-Token': 'hardened_tok_1' },
+        body: JSON.stringify({ respondentEmail: 'student@demo.local', answers: ans }),
+      });
+
+    // Manual release mode: no grading breakdown returned to the respondent.
+    const first = await submit(answers);
+    assert.equal(first.status, 201);
+    const firstBody = await first.json();
+    assert.equal(firstBody.grading, null);
+
+    // Edit-after-submit: repeat POST updates the same response in place.
+    const second = await submit({ ...answers, q_quiz_3: 'JSON' });
+    assert.equal(second.status, 200);
+    const secondBody = await second.json();
+    assert.equal(secondBody.edited, true);
+    assert.equal(secondBody.responseId, firstBody.responseId);
+
+    const list1 = await (await fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses${ownerQs}`)).json();
+    assert.equal(list1.responses.length, 1);
+    assert.equal(srv.store.listNotifications('student@demo.local').notifications.length, 0);
+
+    // Individual grade release notifies the respondent exactly once.
+    const releaseRes = await fetch(
+      `${srv.baseUrl}/api/forms/${doc.id}/responses/${firstBody.responseId}/release${ownerQs}`,
+      { method: 'POST' },
+    );
+    assert.equal(releaseRes.status, 200);
+    assert.equal((await releaseRes.json()).notified, true);
+    const notifs = srv.store.listNotifications('student@demo.local').notifications;
+    assert.equal(notifs.length, 1);
+    assert.equal(notifs[0].type, 'grade_released');
+    const releaseAgain = await fetch(
+      `${srv.baseUrl}/api/forms/${doc.id}/responses/${firstBody.responseId}/release${ownerQs}`,
+      { method: 'POST' },
+    );
+    assert.equal((await releaseAgain.json()).notified, false);
+    assert.equal(srv.store.listNotifications('student@demo.local').notifications.length, 1);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Forms hardening: maxResponses is enforced atomically under concurrent submits', async () => {
+  const srv = await startTestServer();
+  try {
+    const ownerEmail = 'capped-owner@demo.local';
+    const ownerQs = `?userEmail=${encodeURIComponent(ownerEmail)}`;
+    const createRes = await fetch(`${srv.baseUrl}/api/docs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'form', title: 'Capped', templateId: 'form-blank', ownerEmail }),
+    });
+    const { doc } = await createRes.json();
+    const { form: full } = await (await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`)).json();
+    await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...full,
+        settings: { ...full.settings, acceptingResponses: true, maxResponses: 3 },
+      }),
+    });
+
+    const attempts = await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Form-Respondent-Token': `cap_tok_${i}` },
+          body: JSON.stringify({ answers: { q_initial: 'Option 1' } }),
+        }).then(async (r) => r.status),
+      ),
+    );
+    assert.equal(attempts.filter((s) => s === 201).length, 3);
+    assert.equal(attempts.filter((s) => s === 403).length, 7);
+    const list = await (await fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses${ownerQs}`)).json();
+    assert.equal(list.responses.length, 3);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Forms hardening: private uploads sniff magic bytes, bind to submissions, and download as attachment', async () => {
+  const srv = await startTestServer();
+  try {
+    const ownerEmail = 'upload-owner@demo.local';
+    const ownerQs = `?userEmail=${encodeURIComponent(ownerEmail)}`;
+    const createRes = await fetch(`${srv.baseUrl}/api/docs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'form', title: 'Upload Form', templateId: 'form-blank', ownerEmail }),
+    });
+    const { doc } = await createRes.json();
+    const { form: full } = await (await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`)).json();
+    full.questions.push({
+      id: 'q_file', sectionId: full.sections[0].id, type: 'file_upload', title: 'Attach a file',
+      description: '', required: true, shuffleOptions: false,
+      fileUpload: { allowedTypes: ['pdf', 'image'], maxFiles: 1, maxSizeMb: 1 },
+    });
+    const putRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(full),
+    });
+    assert.equal(putRes.status, 200);
+
+    const upload = (token: string, name: string, bytes: Buffer, type = 'application/octet-stream') =>
+      fetch(`${srv.baseUrl}/api/forms/${doc.id}/questions/q_file/files?name=${encodeURIComponent(name)}`, {
+        method: 'PUT',
+        headers: { 'X-Form-Respondent-Token': token, 'Content-Type': type },
+        body: new Uint8Array(bytes),
+      });
+
+    // Executable payload disguised as a PDF is rejected by magic-byte sniffing.
+    const exe = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]);
+    const exeRes = await upload('upl_tok_1', 'photo.pdf', exe, 'application/pdf');
+    assert.equal(exeRes.status, 415);
+
+    // Real PNG bytes declared as PDF: accepted as image/* from the bytes.
+    const png = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('fake-png-payload'),
+    ]);
+    const pngRes = await upload('upl_tok_1', 'scan.png', png, 'application/pdf');
+    assert.equal(pngRes.status, 201);
+    const pngBody = await pngRes.json();
+    assert.equal(pngBody.file.mime, 'image/png');
+
+    // Oversize upload (over the 1 MB question limit) is rejected.
+    const big = Buffer.alloc(1024 * 1024 + 16, 0x41);
+    Buffer.from('%PDF-1.7').copy(big, 0);
+    const bigRes = await upload('upl_tok_1', 'huge.pdf', big, 'application/pdf');
+    assert.equal(bigRes.status, 413);
+
+    // A submission claiming a file that was never uploaded is rejected...
+    const fakeSubmit = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Form-Respondent-Token': 'upl_tok_2' },
+      body: JSON.stringify({ answers: { q_initial: 'Option 1', q_file: 'scan.png (1 KB)' } }),
+    });
+    assert.equal(fakeSubmit.status, 400);
+
+    // ...while the real uploader's submission binds the private file.
+    const realSubmit = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Form-Respondent-Token': 'upl_tok_1' },
+      body: JSON.stringify({ answers: { q_initial: 'Option 1', q_file: 'scan.png (1 KB)' } }),
+    });
+    assert.equal(realSubmit.status, 201);
+    const list = await (await fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses${ownerQs}`)).json();
+    assert.equal(list.responses[0].uploads.q_file.length, 1);
+    const fileId = list.responses[0].uploads.q_file[0];
+
+    // Anonymous download is forbidden; the editor gets an attachment.
+    const anonDl = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/files/${fileId}`);
+    assert.equal(anonDl.status, 403);
+    const ownerDl = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/files/${fileId}${ownerQs}`);
+    assert.equal(ownerDl.status, 200);
+    assert.match(ownerDl.headers.get('content-disposition') ?? '', /attachment/);
+    assert.equal(ownerDl.headers.get('x-content-type-options'), 'nosniff');
+    const downloaded = Buffer.from(await ownerDl.arrayBuffer());
+    assert.deepEqual([...downloaded.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Forms hardening: linked Sheet columns stay stable across question reorder and rename', async () => {
+  const srv = await startTestServer();
+  try {
+    const ownerEmail = 'sheet-owner@demo.local';
+    const ownerQs = `?userEmail=${encodeURIComponent(ownerEmail)}`;
+    const createRes = await fetch(`${srv.baseUrl}/api/docs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'form', title: 'SheetForm', templateId: 'form-blank', ownerEmail }),
+    });
+    const { doc } = await createRes.json();
+    const { form: full } = await (await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`)).json();
+    full.questions.push({
+      id: 'q_second', sectionId: full.sections[0].id, type: 'short_text', title: 'Second Q',
+      description: '', required: false, shuffleOptions: false,
+    });
+    await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(full),
+    });
+
+    const linkRes = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/link-sheet${ownerQs}`, { method: 'POST' });
+    assert.equal(linkRes.status, 201);
+    const { sheetId } = await linkRes.json();
+
+    const submit = (answers: Record<string, string>, token: string) =>
+      fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Form-Respondent-Token': token },
+        body: JSON.stringify({ answers }),
+      });
+    assert.equal((await submit({ q_initial: 'Option 1', q_second: 'first-run' }, 'sheet_tok_1')).status, 201);
+
+    // Reorder questions and rename q_initial; its column must not move.
+    const { form: current } = await (await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`)).json();
+    const second = current.questions.find((q: { id: string }) => q.id === 'q_second');
+    const initial = current.questions.find((q: { id: string }) => q.id === 'q_initial');
+    initial.title = 'Renamed Initial';
+    current.questions = [second, initial];
+    await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(current),
+    });
+    assert.equal((await submit({ q_initial: 'Option 1', q_second: 'second-run' }, 'sheet_tok_2')).status, 201);
+
+    const sheetDoc = srv.store.getYDoc(sheetId);
+    const sheets = sheetDoc.getArray<{ id: string; name: string }>('sheets').toArray();
+    const tab = sheets.find((s) => s.name === 'Form Responses') ?? sheets[0];
+    const cellsRoot = sheetDoc.getMap('cells') as unknown as Map<string, { get(key: string): { value?: unknown } | undefined }>;
+    const cells = cellsRoot.get(tab.id);
+    assert.ok(cells);
+    const cellValue = (key: string) =>
+      (cells!.get(key) as { value?: unknown } | undefined)?.value;
+    // Prefix is [Timestamp]; q_initial was linked at column 1, q_second at 2.
+    assert.equal(cellValue('0:1'), 'Renamed Initial');
+    assert.equal(cellValue('0:2'), 'Second Q');
+    assert.equal(cellValue('1:1'), 'Option 1');
+    assert.equal(cellValue('2:2'), 'second-run');
   } finally {
     await srv.close();
   }

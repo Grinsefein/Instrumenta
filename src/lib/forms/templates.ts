@@ -23,6 +23,7 @@ export function buildSeedFormDefinition(docId: string, templateId = 'form-blank'
     collectEmail: false,
     limitOneResponse: false,
     allowResponseEdit: false,
+    disableAutosave: false,
   };
 
   if (templateId === 'form-contact') {

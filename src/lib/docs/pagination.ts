@@ -1,4 +1,5 @@
-export type PageSizeKey = 'letter' | 'a4';
+export type PageSizeKey = 'letter' | 'a4' | 'legal' | 'a3' | 'a5';
+export type PageOrientation = 'portrait' | 'landscape';
 
 export interface PageFormat {
   key: PageSizeKey;
@@ -23,7 +24,45 @@ export const PAGE_FORMATS: Record<PageSizeKey, PageFormat> = {
     widthPx: 794,
     heightPx: 1123,
   },
+  legal: {
+    key: 'legal',
+    label: 'Legal',
+    sublabel: '8.5 × 14 in',
+    widthPx: 816,
+    heightPx: 1344,
+  },
+  a3: {
+    key: 'a3',
+    label: 'A3',
+    sublabel: '297 × 420 mm',
+    widthPx: 1123,
+    heightPx: 1587,
+  },
+  a5: {
+    key: 'a5',
+    label: 'A5',
+    sublabel: '148 × 210 mm',
+    widthPx: 559,
+    heightPx: 794,
+  },
 };
+
+export function getOrientedPageFormat(key: PageSizeKey, orientation: PageOrientation): PageFormat {
+  const base = PAGE_FORMATS[key];
+  if (orientation === 'landscape') {
+    return { ...base, widthPx: base.heightPx, heightPx: base.widthPx };
+  }
+  return base;
+}
+
+/** CSS px at 96dpi -> mm, for generating matching `@page` rules. */
+export function pxToMm(px: number): number {
+  return Math.round(((px * 25.4) / 96) * 10) / 10;
+}
+
+export function pageFormatToMm(format: PageFormat): { widthMm: number; heightMm: number } {
+  return { widthMm: pxToMm(format.widthPx), heightMm: pxToMm(format.heightPx) };
+}
 
 export const PAGE_GAP_PX = 28;
 export const PAGE_MARGIN_TOP_PX = 64;
@@ -59,6 +98,11 @@ export interface PaginationResult {
    * 0-based page index where each top-level block begins.
    */
   blockPages: number[];
+  /**
+   * Solver state after each block (index-aligned with the input). Enables
+   * incremental re-pagination that resumes at the first dirty block.
+   */
+  checkpoints: PaginationCheckpoint[];
 }
 
 export interface SubBlockMeasure {
@@ -224,12 +268,22 @@ export function computeSubBlockBreaks(
  * Given sorted client line rects (relative to paper top) for a block taller than one page,
  * returns the first safe inter-line split pushing the crossing line to the next page top.
  */
+export interface WidowOrphanGuard {
+  /** Minimum lines left at the bottom of a page (orphan prevention). */
+  minLinesBeforeBreak?: number;
+  /** Minimum lines carried to the next page (widow prevention). */
+  minLinesAfterBreak?: number;
+}
+
 export function findSafeLineSplit(
   lineRects: LineBoxRect[],
   options: PaginationOptions,
-  tolerancePx = 1
+  tolerancePx = 1,
+  guard?: WidowOrphanGuard
 ): LineSplitCandidate | null {
   if (lineRects.length < 2) return null;
+  const minBefore = Math.max(1, Math.floor(guard?.minLinesBeforeBreak ?? 2));
+  const minAfter = Math.max(1, Math.floor(guard?.minLinesAfterBreak ?? 2));
 
   // Group fragments that share the same visual line row
   const lines: LineBoxRect[] = [];
@@ -246,30 +300,96 @@ export function findSafeLineSplit(
 
   if (lines.length < 2) return null;
 
-  const firstPage = getPageIndexForY(lines[0].top, options);
-  const bounds = getPageBounds(firstPage, options);
+  const makeSplit = (lineIndex: number, page: number): LineSplitCandidate => {
+    const nextBounds = getPageBounds(page + 1, options);
+    const breakTopY = lines[lineIndex].top;
+    return {
+      lineIndex,
+      breakTopY,
+      spacerHeightPx: Math.max(0, Math.ceil(nextBounds.contentTop - breakTopY)),
+    };
+  };
+
+  let segmentStart = 0;
+  let activePage = getPageIndexForY(lines[0].top, options);
 
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i];
+    const bounds = getPageBounds(activePage, options);
     if (line.bottom > bounds.contentBottom + tolerancePx) {
-      const nextBounds = getPageBounds(firstPage + 1, options);
-      const breakTopY = line.top;
-      const spacerHeightPx = Math.max(0, Math.ceil(nextBounds.contentTop - breakTopY));
-      return {
-        lineIndex: i,
-        breakTopY,
-        spacerHeightPx,
-      };
+      const linesBefore = i - segmentStart;
+      const linesAfter = lines.length - i;
+
+      // Widow prevention: never strand fewer than `minAfter` lines on the
+      // next page — break earlier so exactly `minAfter` lines carry over.
+      if (linesAfter < minAfter) {
+        const adjusted = lines.length - minAfter;
+        if (adjusted - segmentStart >= minBefore && adjusted > segmentStart) {
+          return makeSplit(adjusted, activePage);
+        }
+        return null;
+      }
+
+      // Orphan prevention: breaking here would leave fewer than `minBefore`
+      // lines at the page bottom. No safe inter-line split exists on this
+      // page; the caller should move the whole block instead.
+      if (linesBefore < minBefore) {
+        return null;
+      }
+
+      return makeSplit(i, activePage);
+    }
+
+    // Line starts beyond this page entirely (tall gap): roll to its page.
+    const linePage = getPageIndexForY(line.top, options);
+    if (linePage > activePage) {
+      activePage = linePage;
+      segmentStart = i;
     }
   }
 
   return null;
 }
 
-export function computePagination(
+export interface PaginationCheckpoint {
+  page: number;
+  endY: number;
+  atTopOfPage: boolean;
+  forceNextPage: boolean;
+}
+
+interface PaginationSolverState {
+  currentPage: number;
+  prevEndY: number;
+  atTopOfPage: boolean;
+  forceNextPage: boolean;
+}
+
+function measuresEqual(a: PageBlockMeasure, b: PageBlockMeasure): boolean {
+  return (
+    a.height === b.height &&
+    a.marginTop === b.marginTop &&
+    a.marginBottom === b.marginBottom &&
+    a.isPageBreak === b.isPageBreak &&
+    Boolean(a.isHeading) === Boolean(b.isHeading) &&
+    Boolean(a.keepWithNext) === Boolean(b.keepWithNext) &&
+    (a.minKeepNextHeight ?? null) === (b.minKeepNextHeight ?? null)
+  );
+}
+
+function solvePagination(
   blocks: PageBlockMeasure[],
-  options: PaginationOptions
-): PaginationResult {
+  options: PaginationOptions,
+  startIndex: number,
+  init: PaginationSolverState,
+  earlyStop?: (index: number, checkpoint: PaginationCheckpoint) => boolean,
+): {
+  marginTopOverrides: (number | null)[];
+  blockPages: number[];
+  checkpoints: PaginationCheckpoint[];
+  endState: PaginationSolverState;
+  stoppedEarlyAt: number | null;
+} {
   const pageHeightPx = Math.max(120, options.pageHeightPx);
   const marginTopPx = Math.max(0, options.marginTopPx ?? PAGE_MARGIN_TOP_PX);
   const marginBottomPx = Math.max(0, options.marginBottomPx ?? PAGE_MARGIN_BOTTOM_PX);
@@ -279,13 +399,22 @@ export function computePagination(
 
   const marginTopOverrides: (number | null)[] = [];
   const blockPages: number[] = [];
+  const checkpoints: PaginationCheckpoint[] = [];
 
-  let currentPage = 0;
-  let prevEndY = marginTopPx;
-  let atTopOfPage = true;
-  let forceNextPage = false;
+  let { currentPage, prevEndY, atTopOfPage, forceNextPage } = init;
+  let stoppedEarlyAt: number | null = null;
 
-  for (let i = 0; i < blocks.length; i++) {
+  const finishBlock = (i: number): boolean => {
+    const cp: PaginationCheckpoint = { page: currentPage, endY: prevEndY, atTopOfPage, forceNextPage };
+    checkpoints.push(cp);
+    if (earlyStop && earlyStop(i, cp)) {
+      stoppedEarlyAt = i;
+      return true;
+    }
+    return false;
+  };
+
+  for (let i = startIndex; i < blocks.length; i++) {
     const block = blocks[i];
     const natTop = Math.max(0, block.marginTop);
     const natBottom = Math.max(0, block.marginBottom);
@@ -298,6 +427,7 @@ export function computePagination(
       currentPage += 1;
       atTopOfPage = true;
       forceNextPage = true;
+      if (finishBlock(i)) break;
       continue;
     }
 
@@ -324,6 +454,7 @@ export function computePagination(
           currentPage = endPage;
         }
       }
+      if (finishBlock(i)) break;
       continue;
     }
 
@@ -371,6 +502,7 @@ export function computePagination(
           currentPage = endPage;
         }
       }
+      if (finishBlock(i)) break;
       continue;
     }
 
@@ -398,17 +530,148 @@ export function computePagination(
         currentPage = endPage;
       }
     }
+    if (finishBlock(i)) break;
   }
 
-  const highestUsedPage = blockPages.length > 0 ? Math.max(...blockPages) : 0;
-  const pageCount = Math.max(1, forceNextPage ? currentPage + 1 : Math.max(currentPage, highestUsedPage) + 1);
+  return {
+    marginTopOverrides,
+    blockPages,
+    checkpoints,
+    endState: { currentPage, prevEndY, atTopOfPage, forceNextPage },
+    stoppedEarlyAt,
+  };
+}
+
+export function computePagination(
+  blocks: PageBlockMeasure[],
+  options: PaginationOptions
+): PaginationResult {
+  const pageHeightPx = Math.max(120, options.pageHeightPx);
+  const marginTopPx = Math.max(0, options.marginTopPx ?? PAGE_MARGIN_TOP_PX);
+  const gapPx = Math.max(0, options.gapPx ?? PAGE_GAP_PX);
+
+  const solved = solvePagination(blocks, options, 0, {
+    currentPage: 0,
+    prevEndY: marginTopPx,
+    atTopOfPage: true,
+    forceNextPage: false,
+  });
+
+  const highestUsedPage = solved.blockPages.length > 0 ? Math.max(...solved.blockPages) : 0;
+  const pageCount = Math.max(
+    1,
+    solved.endState.forceNextPage
+      ? solved.endState.currentPage + 1
+      : Math.max(solved.endState.currentPage, highestUsedPage) + 1,
+  );
   const totalHeightPx = pageCount * pageHeightPx + (pageCount - 1) * gapPx;
 
   return {
     pageCount,
     totalHeightPx,
+    marginTopOverrides: solved.marginTopOverrides,
+    blockPages: solved.blockPages,
+    checkpoints: solved.checkpoints,
+  };
+}
+
+/**
+ * Incremental re-pagination: resume from `dirtyFromIndex` and stop as soon
+ * as the recomputed checkpoint matches the previous pass at the same index
+ * and every remaining block measure is unchanged — the rest of the previous
+ * result is reused verbatim.
+ */
+export function computeIncrementalPagination(
+  blocks: PageBlockMeasure[],
+  options: PaginationOptions,
+  previous: { blocks: PageBlockMeasure[]; result: PaginationResult } | null,
+  dirtyFromIndex: number,
+): PaginationResult {
+  if (!previous || dirtyFromIndex <= 0 || previous.result.checkpoints.length === 0) {
+    return computePagination(blocks, options);
+  }
+  const dirty = Math.min(Math.max(1, Math.floor(dirtyFromIndex)), blocks.length);
+  const resumeCp = previous.result.checkpoints[dirty - 1];
+  if (!resumeCp) return computePagination(blocks, options);
+
+  const pageHeightPx = Math.max(120, options.pageHeightPx);
+  const gapPx = Math.max(0, options.gapPx ?? PAGE_GAP_PX);
+
+  const suffixUnchangedFrom = (afterIndex: number): boolean => {
+    if (previous.blocks.length !== blocks.length) return false;
+    for (let j = afterIndex + 1; j < blocks.length; j++) {
+      if (!measuresEqual(blocks[j], previous.blocks[j])) return false;
+    }
+    return true;
+  };
+
+  const solved = solvePagination(
+    blocks,
+    options,
+    dirty,
+    {
+      currentPage: resumeCp.page,
+      prevEndY: resumeCp.endY,
+      atTopOfPage: resumeCp.atTopOfPage,
+      forceNextPage: resumeCp.forceNextPage,
+    },
+    (index, cp) => {
+      const prevCp = previous.result.checkpoints[index];
+      if (!prevCp) return false;
+      if (cp.page !== prevCp.page || cp.endY !== prevCp.endY || cp.forceNextPage !== prevCp.forceNextPage) {
+        return false;
+      }
+      return suffixUnchangedFrom(index);
+    },
+  );
+
+  const marginTopOverrides = [
+    ...previous.result.marginTopOverrides.slice(0, dirty),
+    ...solved.marginTopOverrides,
+  ];
+  const blockPages = [...previous.result.blockPages.slice(0, dirty), ...solved.blockPages];
+  const checkpoints = [...previous.result.checkpoints.slice(0, dirty), ...solved.checkpoints];
+
+  if (solved.stoppedEarlyAt !== null) {
+    const stop = solved.stoppedEarlyAt;
+    return {
+      pageCount: Math.max(previous.result.pageCount, stop >= 1 ? previous.result.checkpoints[stop].page + 1 : 1),
+      totalHeightPx: previous.result.totalHeightPx,
+      marginTopOverrides: [...marginTopOverrides, ...previous.result.marginTopOverrides.slice(stop + 1)],
+      blockPages: [...blockPages, ...previous.result.blockPages.slice(stop + 1)],
+      checkpoints: [...checkpoints, ...previous.result.checkpoints.slice(stop + 1)],
+    };
+  }
+
+  const highestUsedPage = blockPages.length > 0 ? Math.max(...blockPages) : 0;
+  const pageCount = Math.max(
+    1,
+    solved.endState.forceNextPage
+      ? solved.endState.currentPage + 1
+      : Math.max(solved.endState.currentPage, highestUsedPage) + 1,
+  );
+  return {
+    pageCount,
+    totalHeightPx: pageCount * pageHeightPx + (pageCount - 1) * gapPx,
     marginTopOverrides,
     blockPages,
+    checkpoints,
+  };
+}
+
+/** Pageless mode: one continuous flow, no page breaks or spacer overrides. */
+export function computePagelessLayout(blocks: PageBlockMeasure[]): PaginationResult {
+  let y = 0;
+  const checkpoints: PaginationCheckpoint[] = blocks.map((b) => {
+    y += Math.max(0, b.height) + Math.max(0, b.marginBottom);
+    return { page: 0, endY: y, atTopOfPage: false, forceNextPage: false };
+  });
+  return {
+    pageCount: 1,
+    totalHeightPx: y,
+    marginTopOverrides: blocks.map(() => null),
+    blockPages: blocks.map(() => 0),
+    checkpoints,
   };
 }
 

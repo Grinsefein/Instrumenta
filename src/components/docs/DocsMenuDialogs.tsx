@@ -7,17 +7,19 @@ import {
 } from 'lucide-react';
 import type { Editor } from '@tiptap/core';
 import type { DocMeta } from '../../lib/types';
-import { PAGE_FORMATS } from '../../lib/docs/pagination';
+import { PAGE_FORMATS, type PageSizeKey } from '../../lib/docs/pagination';
 import {
   BUILDING_BLOCKS,
   MARGIN_PRESETS,
   runSpellAndGrammarScan,
   SYMBOL_CATEGORIES,
   type DocColumns,
+  type DocCustomMargins,
   type DocLineSpacing,
   type DocMarginPreset,
   type DocOrientation,
   type DocPageNumberPos,
+  type DocPagelessWidth,
 } from '../../lib/docs/docMenuHelpers';
 import { ModalFrame } from '../shared/ModalFrame';
 
@@ -34,9 +36,17 @@ export type DocsDialogKind =
 
 export interface DocsLayoutSettings {
   pagedMode: boolean;
-  pageSize: 'letter' | 'a4';
+  pageSize: PageSizeKey;
   orientation: DocOrientation;
   marginPreset: DocMarginPreset;
+  customMargins: DocCustomMargins | null;
+  marginTopPx: number;
+  marginBottomPx: number;
+  marginLeftPx: number;
+  marginRightPx: number;
+  pageColor: string;
+  pagelessWidth: DocPagelessWidth;
+  pagelessBackground: string;
   pageNumberPos: DocPageNumberPos;
   headerText: string;
   footerText: string;
@@ -61,6 +71,7 @@ interface DocsMenuDialogsProps {
   meta: DocMeta;
   settings: DocsLayoutSettings;
   onUpdateSettings: (patch: Partial<DocsLayoutSettings>) => void;
+  onSavePageDefaults?: () => void;
   canEdit: boolean;
 }
 
@@ -127,8 +138,10 @@ export function DocsMenuDialogs({
   editor,
   settings,
   onUpdateSettings,
+  onSavePageDefaults,
   canEdit,
 }: DocsMenuDialogsProps) {
+  const [pageSetupTab, setPageSetupTab] = useState<'pages' | 'pageless'>('pages');
   const [symbolTab, setSymbolTab] = useState(0);
   const [tableHover, setTableHover] = useState<{ r: number; c: number }>({ r: 3, c: 3 });
   const [tableHeaderRow, setTableHeaderRow] = useState(true);
@@ -163,88 +176,217 @@ export function DocsMenuDialogs({
   if (!active) return null;
 
   if (active === 'pageSetup') {
+    const pxToCm = (px: number) => Math.round((px * 2.54) / 96 * 10) / 10;
+    const cmToPx = (cm: number) => Math.round((cm * 96) / 2.54);
+    const marginInput = (
+      label: string,
+      valuePx: number,
+      apply: (px: number) => void,
+    ) => (
+      <label className="block">
+        <span className="text-xs font-semibold text-[#444746] block mb-1.5">{label}</span>
+        <input
+          type="number"
+          min={0}
+          step={0.1}
+          value={pxToCm(valuePx)}
+          disabled={!canEdit}
+          onChange={(e) => apply(cmToPx(Number(e.target.value) || 0))}
+          className="w-full px-2.5 py-1.5 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0] tabular-nums"
+          aria-label={`${label} margin in cm`}
+        />
+      </label>
+    );
+    const applyCustomMargins = (patch: Partial<DocCustomMargins>) => {
+      const current: DocCustomMargins = settings.customMargins ?? {
+        topPx: settings.marginTopPx,
+        bottomPx: settings.marginBottomPx,
+        leftPx: settings.marginLeftPx,
+        rightPx: settings.marginRightPx,
+      };
+      onUpdateSettings({ customMargins: { ...current, ...patch } });
+    };
+    const colorRow = (
+      label: string,
+      value: string,
+      apply: (color: string) => void,
+    ) => (
+      <label className="block">
+        <span className="text-xs font-semibold text-[#444746] block mb-1.5">{label}</span>
+        <div className="flex items-center gap-2">
+          <input
+            type="color"
+            value={value}
+            disabled={!canEdit}
+            onChange={(e) => apply(e.target.value)}
+            className="w-10 h-9 rounded-lg border border-[#DADCE0] bg-white cursor-pointer"
+            aria-label={label}
+          />
+          <input
+            type="text"
+            value={value}
+            disabled={!canEdit}
+            onChange={(e) => apply(e.target.value)}
+            className="flex-1 px-3 py-2 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0] font-mono"
+          />
+        </div>
+      </label>
+    );
+
     return (
       <ModalFrame title="Page setup" subtitle="Configure page dimensions, orientation, margins, headers, footers & watermark" onClose={onClose} onRestoreFocus={onRestoreFocus} maxWidth="max-w-xl">
         <div className="space-y-5">
-          <div>
-            <div className="text-xs font-semibold text-[#444746] mb-2">Layout mode</div>
-            <div className="flex flex-wrap gap-2">
-              <SegButton active={settings.pagedMode} onClick={() => onUpdateSettings({ pagedMode: true })}>Paged</SegButton>
-              <SegButton active={!settings.pagedMode} onClick={() => onUpdateSettings({ pagedMode: false })}>Pageless</SegButton>
-            </div>
+          <div className="flex gap-2 border-b border-[#E8EAED]" role="tablist" aria-label="Page setup mode">
+            {([
+              ['pages', 'Pages'],
+              ['pageless', 'Pageless'],
+            ] as const).map(([tab, label]) => (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                aria-selected={pageSetupTab === tab}
+                data-testid={`page-setup-tab-${tab}`}
+                onClick={() => {
+                  setPageSetupTab(tab);
+                  onUpdateSettings({ pagedMode: tab === 'pages' });
+                }}
+                className={`px-4 py-2 text-sm font-medium border-b-2 -mb-px cursor-pointer ${
+                  pageSetupTab === tab
+                    ? 'text-[#0B57D0] border-[#0B57D0]'
+                    : 'text-[#5F6368] border-transparent hover:text-[#202124]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <div className="text-xs font-semibold text-[#444746] mb-2">Paper size</div>
-              <div className="flex flex-wrap gap-2">
-                <SegButton active={settings.pageSize === 'letter'} onClick={() => onUpdateSettings({ pagedMode: true, pageSize: 'letter' })}>
-                  {PAGE_FORMATS.letter.label}
-                </SegButton>
-                <SegButton active={settings.pageSize === 'a4'} onClick={() => onUpdateSettings({ pagedMode: true, pageSize: 'a4' })}>
-                  {PAGE_FORMATS.a4.label}
-                </SegButton>
+          {pageSetupTab === 'pages' ? (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <div className="text-xs font-semibold text-[#444746] mb-2">Paper size</div>
+                  <div className="flex flex-wrap gap-2">
+                    {(Object.keys(PAGE_FORMATS) as PageSizeKey[]).map((key) => (
+                      <SegButton
+                        key={key}
+                        active={settings.pageSize === key}
+                        onClick={() => onUpdateSettings({ pagedMode: true, pageSize: key })}
+                      >
+                        {PAGE_FORMATS[key].label}
+                      </SegButton>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-[#80868B] mt-1.5">{PAGE_FORMATS[settings.pageSize].sublabel}</p>
+                </div>
+                <div>
+                  <div className="text-xs font-semibold text-[#444746] mb-2">Orientation</div>
+                  <div className="flex flex-wrap gap-2">
+                    <SegButton active={settings.orientation === 'portrait'} onClick={() => onUpdateSettings({ pagedMode: true, orientation: 'portrait' })}>Portrait</SegButton>
+                    <SegButton active={settings.orientation === 'landscape'} onClick={() => onUpdateSettings({ pagedMode: true, orientation: 'landscape' })}>Landscape</SegButton>
+                  </div>
+                </div>
               </div>
-            </div>
-            <div>
-              <div className="text-xs font-semibold text-[#444746] mb-2">Orientation</div>
-              <div className="flex flex-wrap gap-2">
-                <SegButton active={settings.orientation === 'portrait'} onClick={() => onUpdateSettings({ pagedMode: true, orientation: 'portrait' })}>Portrait</SegButton>
-                <SegButton active={settings.orientation === 'landscape'} onClick={() => onUpdateSettings({ pagedMode: true, orientation: 'landscape' })}>Landscape</SegButton>
-              </div>
-            </div>
-          </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <div className="text-xs font-semibold text-[#444746] mb-2">Margins</div>
-              <div className="flex flex-wrap gap-2">
-                {(Object.keys(MARGIN_PRESETS) as DocMarginPreset[]).map((k) => (
-                  <SegButton key={k} active={settings.marginPreset === k} onClick={() => onUpdateSettings({ marginPreset: k })}>
-                    {MARGIN_PRESETS[k].label}
-                  </SegButton>
-                ))}
+              <div className="space-y-3">
+                <div className="text-xs font-semibold text-[#444746]">Margins</div>
+                <div className="flex flex-wrap gap-2">
+                  {(Object.keys(MARGIN_PRESETS) as DocMarginPreset[]).map((k) => (
+                    <SegButton key={k} active={settings.marginPreset === k && !settings.customMargins} onClick={() => onUpdateSettings({ marginPreset: k, customMargins: null })}>
+                      {MARGIN_PRESETS[k].label}
+                    </SegButton>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  {marginInput('Top', settings.marginTopPx, (px) => applyCustomMargins({ topPx: px }))}
+                  {marginInput('Bottom', settings.marginBottomPx, (px) => applyCustomMargins({ bottomPx: px }))}
+                  {marginInput('Left', settings.marginLeftPx, (px) => applyCustomMargins({ leftPx: px }))}
+                  {marginInput('Right', settings.marginRightPx, (px) => applyCustomMargins({ rightPx: px }))}
+                </div>
+                <p className="text-[11px] text-[#80868B]">Custom values (cm) override the preset above.</p>
               </div>
-            </div>
-            <div>
-              <div className="text-xs font-semibold text-[#444746] mb-2">Page numbers</div>
-              <div className="flex flex-wrap gap-2">
-                {(
-                  [
-                    ['off', 'Off'],
-                    ['bottom-right', 'Bottom right'],
-                    ['bottom-center', 'Bottom center'],
-                    ['top-right', 'Top right'],
-                  ] as [DocPageNumberPos, string][]
-                ).map(([pos, label]) => (
-                  <SegButton key={pos} active={settings.pageNumberPos === pos} onClick={() => onUpdateSettings({ pageNumberPos: pos })}>
-                    {label}
-                  </SegButton>
-                ))}
-              </div>
-            </div>
-          </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-[#E8EAED]">
-            <label className="block">
-              <span className="text-xs font-semibold text-[#444746] block mb-1.5">Header text</span>
-              <input
-                value={settings.headerText}
-                onChange={(e) => onUpdateSettings({ headerText: e.target.value })}
-                placeholder="Optional running header..."
-                className="w-full px-3 py-2 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0]"
-              />
-            </label>
-            <label className="block">
-              <span className="text-xs font-semibold text-[#444746] block mb-1.5">Footer text</span>
-              <input
-                value={settings.footerText}
-                onChange={(e) => onUpdateSettings({ footerText: e.target.value })}
-                placeholder="Optional running footer..."
-                className="w-full px-3 py-2 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0]"
-              />
-            </label>
-          </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {colorRow('Page color', settings.pageColor, (color) => onUpdateSettings({ pageColor: color }))}
+                <div>
+                  <div className="text-xs font-semibold text-[#444746] mb-2">Page numbers</div>
+                  <div className="flex flex-wrap gap-2">
+                    {(
+                      [
+                        ['off', 'Off'],
+                        ['bottom-right', 'Bottom right'],
+                        ['bottom-center', 'Bottom center'],
+                        ['top-right', 'Top right'],
+                      ] as [DocPageNumberPos, string][]
+                    ).map(([pos, label]) => (
+                      <SegButton key={pos} active={settings.pageNumberPos === pos} onClick={() => onUpdateSettings({ pageNumberPos: pos })}>
+                        {label}
+                      </SegButton>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-3 pt-2 border-t border-[#E8EAED]">
+                <label className="block">
+                  <span className="text-xs font-semibold text-[#444746] block mb-1.5">Header text</span>
+                  <input
+                    value={settings.headerText}
+                    onChange={(e) => onUpdateSettings({ headerText: e.target.value })}
+                    placeholder="Optional running header..."
+                    className="w-full px-3 py-2 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0]"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-xs font-semibold text-[#444746] block mb-1.5">Footer text</span>
+                  <input
+                    value={settings.footerText}
+                    onChange={(e) => onUpdateSettings({ footerText: e.target.value })}
+                    placeholder="Optional running footer..."
+                    className="w-full px-3 py-2 text-sm border border-[#DADCE0] rounded-lg outline-none focus:border-[#0B57D0]"
+                  />
+                </label>
+              </div>
+
+              {onSavePageDefaults && (
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <p className="text-[11.5px] text-[#80868B]">New documents will open with this size, orientation, margins and page color.</p>
+                  <button
+                    type="button"
+                    onClick={onSavePageDefaults}
+                    data-testid="page-setup-set-default"
+                    className="px-3.5 py-1.5 rounded-full border border-[#DADCE0] text-[#0B57D0] text-xs font-medium hover:bg-[#F0F4F9] cursor-pointer shrink-0"
+                  >
+                    Set as default
+                  </button>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs font-semibold text-[#444746] mb-2">Text width</div>
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      ['narrow', 'Narrow'],
+                      ['medium', 'Medium'],
+                      ['wide', 'Wide'],
+                    ] as [DocPagelessWidth, string][]
+                  ).map(([width, label]) => (
+                    <SegButton key={width} active={settings.pagelessWidth === width} onClick={() => onUpdateSettings({ pagedMode: false, pagelessWidth: width })}>
+                      {label}
+                    </SegButton>
+                  ))}
+                </div>
+              </div>
+              {colorRow('Background color', settings.pagelessBackground, (color) => onUpdateSettings({ pagelessBackground: color }))}
+              <p className="text-[11.5px] text-[#80868B]">
+                Pageless shows one continuous flow. Wide tables scroll horizontally instead of squeezing the text column.
+              </p>
+            </div>
+          )}
 
           <label className="block">
             <span className="text-xs font-semibold text-[#444746] block mb-1.5">Page watermark</span>

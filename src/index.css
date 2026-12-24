@@ -207,6 +207,12 @@
   height: 18px;
 }
 
+/* Pageless: wide tables scroll horizontally inside the text column. */
+.workdesk-doc-pageless .ProseMirror .tableWrapper {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
 .workdesk-doc-pageless .ProseMirror .workdesk-page-break::before {
   content: "";
   position: absolute;

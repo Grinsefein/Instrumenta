@@ -182,6 +182,21 @@ export function FormSettingsPanel({
               accent={primaryColor}
             />
           </div>
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-[14px] text-[#202124]">Disable autosave for all respondents</div>
+              <div className="text-[12px] text-[#5F6368]">
+                Kiosk/exam mode: no drafts are saved on this device, so the next respondent starts with a clean form.
+              </div>
+            </div>
+            <FormSwitch
+              testId="setting-disable-autosave"
+              checked={Boolean(settings.disableAutosave)}
+              onChange={(v) => update('disableAutosave', v)}
+              label="Disable autosave for all respondents"
+              accent={primaryColor}
+            />
+          </div>
         </div>
 
         {/* Presentation settings */}

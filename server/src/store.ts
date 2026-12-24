@@ -36,10 +36,11 @@ import {
   shouldSeedDemoWorkspace,
 } from './seeds/demo-workspace.seed.ts';
 import {
-  buildSheetHeaders,
-  buildSheetRowFromResponse,
+  buildSheetHeadersByColumn,
+  buildSheetRowByColumn,
+  ensureSheetColumnMap,
 } from '../../src/lib/forms/engine.ts';
-import type { FormDefinition, FormResponse, PublishedFormSnapshot } from '../../src/lib/forms/types.ts';
+import type { FormDefinition, FormResponse, FormUploadRecord, PublishedFormSnapshot } from '../../src/lib/forms/types.ts';
 
 export interface WorkspaceStoreOptions {
   dataDir?: string;
@@ -74,6 +75,7 @@ interface PersistedDatabase {
   form_definition: Record<string, FormDefinition>;
   form_response: Record<string, FormResponse[]>;
   form_versions: Record<string, PublishedFormSnapshot[]>;
+  form_upload: Record<string, FormUploadRecord>;
   folders: Record<string, FolderMeta>;
   activity_log: Record<string, DocActivityEntry[]>;
   pending_invites: Record<string, PendingInvite>;
@@ -92,6 +94,7 @@ const DEFAULT_DB: PersistedDatabase = {
   form_definition: {},
   form_response: {},
   form_versions: {},
+  form_upload: {},
   folders: {},
   activity_log: {},
   pending_invites: {},
@@ -137,7 +140,7 @@ function validateAndNormalizeDatabase(raw: unknown): PersistedDatabase {
   if (raw.doc_snapshot !== undefined && !Array.isArray(raw.doc_snapshot)) {
     throw new Error('Invalid "doc_snapshot": expected an array.');
   }
-  for (const key of ['comment_thread', 'form_definition', 'form_response', 'form_versions', 'folders', 'activity_log', 'pending_invites'] as const) {
+  for (const key of ['comment_thread', 'form_definition', 'form_response', 'form_versions', 'form_upload', 'folders', 'activity_log', 'pending_invites'] as const) {
     if (raw[key] !== undefined && !isPlainObject(raw[key])) {
       throw new Error(`Invalid "${key}": expected an object.`);
     }
@@ -175,6 +178,7 @@ function validateAndNormalizeDatabase(raw: unknown): PersistedDatabase {
     form_definition: parsed.form_definition ?? {},
     form_response: parsed.form_response ?? {},
     form_versions: parsed.form_versions ?? {},
+    form_upload: parsed.form_upload ?? {},
     folders: parsed.folders ?? {},
     activity_log: parsed.activity_log ?? {},
     pending_invites: parsed.pending_invites ?? {},
@@ -987,6 +991,9 @@ export class WorkspaceStore {
     delete this.db.form_definition[id];
     delete this.db.form_response[id];
     delete this.db.form_versions[id];
+    for (const rec of Object.values(this.db.form_upload ?? {})) {
+      if (rec.formId === id) this.deleteFormUpload(rec.id);
+    }
     delete this.db.activity_log[id];
     for (const [invId, inv] of Object.entries(this.db.pending_invites)) {
       if (inv.docId === id) delete this.db.pending_invites[invId];
@@ -1051,6 +1058,7 @@ export class WorkspaceStore {
           ...structuredClone(srcDef),
           docId: newId,
           linkedSheetId: null,
+          questionSheetColumns: undefined,
           updatedAt: now,
         };
         this.db.form_response[newId] = [];
@@ -1449,7 +1457,7 @@ export class WorkspaceStore {
   // --- Notifications & workspace directory ---
   createNotification(input: {
     userEmail: string;
-    type: 'mention' | 'reply' | 'share';
+    type: 'mention' | 'reply' | 'share' | 'grade_released';
     docId: string;
     docTitle: string;
     docKind: DocKind;
@@ -1558,6 +1566,11 @@ export class WorkspaceStore {
       docId,
       schemaVersion: (prev?.schemaVersion ?? 0) + 1,
       linkedSheetId: prev?.linkedSheetId ?? def.linkedSheetId ?? null,
+      // Server-owned stable column assignments always win over client copies.
+      questionSheetColumns: {
+        ...(def.questionSheetColumns ?? {}),
+        ...(prev?.questionSheetColumns ?? {}),
+      },
       updatedAt: Date.now(),
     };
     this.db.form_definition[docId] = next;
@@ -1743,6 +1756,118 @@ export class WorkspaceStore {
     return response;
   }
 
+  /**
+   * Atomic response intake — the in-process equivalent of
+   * `UNIQUE(form_id, user_id)` plus `UPDATE ... WHERE response_count < max`.
+   * The whole check-and-insert runs synchronously (no awaits), so concurrent
+   * submissions cannot interleave between the limit check and the insert.
+   * When `allowEditExisting` is set, a duplicate respondent updates their
+   * existing row in place instead of creating a second response.
+   */
+  tryAddFormResponse(
+    docId: string,
+    response: FormResponse,
+    opts: { limitOneResponse: boolean; maxResponses: number | null; allowEditExisting: boolean },
+  ): { ok: true; response: FormResponse; edited: boolean } | { ok: false; reason: 'duplicate' | 'max_responses' | 'not_found' } {
+    const meta = this.getDocMeta(docId);
+    if (!meta || meta.kind !== 'form') return { ok: false, reason: 'not_found' };
+    if (!this.db.form_response[docId]) this.db.form_response[docId] = [];
+    const list = this.db.form_response[docId];
+    const hash = response.respondentTokenHash ?? '';
+    const existing = opts.limitOneResponse && hash
+      ? list.find((r) => r.respondentTokenHash === hash)
+      : undefined;
+    if (existing) {
+      if (!opts.allowEditExisting) return { ok: false, reason: 'duplicate' };
+      existing.answers = response.answers;
+      existing.grading = response.grading;
+      existing.uploads = response.uploads;
+      existing.schemaSnapshot = response.schemaSnapshot;
+      existing.editedAt = Date.now();
+      this.attachPendingUploads(docId, existing);
+      this.schedulePersist();
+      const def = this.db.form_definition[docId];
+      if (def?.linkedSheetId) this.rebuildLinkedSheet(def);
+      return { ok: true, response: existing, edited: true };
+    }
+    if (typeof opts.maxResponses === 'number' && opts.maxResponses > 0 && list.length >= opts.maxResponses) {
+      return { ok: false, reason: 'max_responses' };
+    }
+    list.push(response);
+    this.attachPendingUploads(docId, response);
+    meta.responseCount = list.length;
+    meta.updatedAt = Date.now();
+    this.schedulePersist();
+    const def = this.db.form_definition[docId];
+    if (def?.linkedSheetId) {
+      this.appendResponseToLinkedSheet(def, response);
+    }
+    return { ok: true, response, edited: false };
+  }
+
+  // --- Private form uploads ---
+  getFormUploadsDir(): string {
+    const dir = path.join(this.dataDir, 'form-uploads');
+    ensureDir(dir);
+    return dir;
+  }
+
+  getFormUploadPath(record: FormUploadRecord): string {
+    return path.join(this.getFormUploadsDir(), record.storedPath);
+  }
+
+  addFormUpload(record: FormUploadRecord): FormUploadRecord {
+    if (!this.db.form_upload) this.db.form_upload = {};
+    this.db.form_upload[record.id] = record;
+    this.schedulePersist();
+    return record;
+  }
+
+  getFormUpload(fileId: string): FormUploadRecord | null {
+    return this.db.form_upload?.[fileId] ?? null;
+  }
+
+  listFormUploads(formId: string): FormUploadRecord[] {
+    return Object.values(this.db.form_upload ?? {}).filter((r) => r.formId === formId);
+  }
+
+  /** Pending (not yet bound to a response) uploads by this respondent. */
+  listPendingUploads(formId: string, respondentTokenHash: string): FormUploadRecord[] {
+    return this.listFormUploads(formId).filter(
+      (r) => r.status === 'pending' && r.respondentTokenHash === respondentTokenHash,
+    );
+  }
+
+  attachPendingUploads(docId: string, response: FormResponse): void {
+    const wanted = new Set(Object.values(response.uploads ?? {}).flat());
+    for (const rec of Object.values(this.db.form_upload ?? {})) {
+      if (rec.formId === docId && wanted.has(rec.id)) {
+        rec.status = 'attached';
+        rec.responseId = response.id;
+      }
+    }
+    this.schedulePersist();
+  }
+
+  deleteFormUpload(fileId: string): boolean {
+    const rec = this.db.form_upload?.[fileId];
+    if (!rec) return false;
+    delete this.db.form_upload[fileId];
+    try {
+      fs.rmSync(path.join(this.getFormUploadsDir(), rec.storedPath), { force: true });
+    } catch {
+      // best-effort blob cleanup
+    }
+    this.schedulePersist();
+    return true;
+  }
+
+  deleteUploadsForResponse(responseId: string): void {
+    for (const rec of Object.values(this.db.form_upload ?? {})) {
+      if (rec.responseId === responseId) this.deleteFormUpload(rec.id);
+    }
+  }
+
   updateFormResponse(docId: string, response: FormResponse): FormResponse | null {
     const list = this.db.form_response[docId];
     if (!list) return null;
@@ -1763,6 +1888,7 @@ export class WorkspaceStore {
     const idx = list.findIndex((r) => r.id === responseId);
     if (idx < 0) return false;
     list.splice(idx, 1);
+    this.deleteUploadsForResponse(responseId);
     const meta = this.getDocMeta(docId);
     if (meta) {
       meta.responseCount = list.length;
@@ -1777,16 +1903,36 @@ export class WorkspaceStore {
   }
 
   releaseFormGrades(docId: string): number {
+    return this.releaseFormGradesWithResponses(docId).length;
+  }
+
+  releaseFormGradesWithResponses(docId: string): FormResponse[] {
     const list = this.db.form_response[docId] ?? [];
-    let count = 0;
+    const released: FormResponse[] = [];
     for (const r of list) {
       if (r.grading && !r.grading.released) {
         r.grading.released = true;
-        count++;
+        released.push(r);
       }
     }
-    if (count > 0) this.schedulePersist();
-    return count;
+    if (released.length > 0) this.schedulePersist();
+    return released;
+  }
+
+  releaseSingleFormGrade(docId: string, responseId: string): FormResponse | null {
+    const list = this.db.form_response[docId] ?? [];
+    const target = list.find((r) => r.id === responseId);
+    if (!target?.grading) return null;
+    if (!target.grading.released) {
+      target.grading.released = true;
+      this.schedulePersist();
+    }
+    return target;
+  }
+
+  findRespondentResponse(docId: string, respondentTokenHash: string): FormResponse | null {
+    if (!respondentTokenHash) return null;
+    return (this.db.form_response[docId] ?? []).find((r) => r.respondentTokenHash === respondentTokenHash) ?? null;
   }
 
   hasRespondentSubmitted(docId: string, identifierHash: string): boolean {
@@ -1819,6 +1965,7 @@ export class WorkspaceStore {
 
     def.linkedSheetId = sheetMeta.id;
     meta.linkedSheetId = sheetMeta.id;
+    def.questionSheetColumns = ensureSheetColumnMap(def);
     this.rebuildLinkedSheet(def);
     this.schedulePersist();
     return { sheetId: sheetMeta.id, created: true };
@@ -1859,12 +2006,40 @@ export class WorkspaceStore {
     return tab.id;
   }
 
+  /**
+   * Return the persisted stable column map, appending columns for questions
+   * that have never been linked. The map lives on the live definition so it
+   * survives question reordering/renaming and republishing.
+   */
+  private ensurePersistedSheetColumns(def: FormDefinition): Record<string, number> {
+    const stored = this.db.form_definition[def.docId] ?? def;
+    const merged = ensureSheetColumnMap({ ...stored, questions: def.questions });
+    const before = JSON.stringify(stored.questionSheetColumns ?? {});
+    const liveDef = this.db.form_definition[def.docId];
+    if (liveDef && JSON.stringify(merged) !== before) {
+      liveDef.questionSheetColumns = merged;
+      this.schedulePersist();
+    }
+    return merged;
+  }
+
+  private archivedSheetTitles(def: FormDefinition): Record<string, string> {
+    const titles: Record<string, string> = {};
+    for (const resp of this.db.form_response[def.docId] ?? []) {
+      for (const item of resp.schemaSnapshot ?? []) {
+        if (!titles[item.id]) titles[item.id] = item.title;
+      }
+    }
+    return titles;
+  }
+
   private appendResponseToLinkedSheet(def: FormDefinition, response: FormResponse): void {
     const sheetId = def.linkedSheetId;
     if (!sheetId || !this.getDocMeta(sheetId)) return;
     const sheetDoc = this.getYDoc(sheetId);
-    const headers = buildSheetHeaders(def);
-    const rowValues = buildSheetRowFromResponse(def, response);
+    const columnMap = this.ensurePersistedSheetColumns(def);
+    const headers = buildSheetHeadersByColumn(def, columnMap, this.archivedSheetTitles(def));
+    const rowValues = buildSheetRowByColumn(def, response, columnMap);
 
     sheetDoc.transact(() => {
       const tabId = this.ensureResponsesSheetTab(sheetDoc);
@@ -1875,8 +2050,9 @@ export class WorkspaceStore {
         cellsRoot.set(tabId, tabCells);
       }
 
-      // Refresh headers on row 0
+      // Refresh headers on row 0 at their stable columns (rename-safe).
       headers.forEach((h, c) => {
+        if (!h) return;
         const safeHeader = /^[=+\-@\t\r]/.test(h) ? `'${h}` : h;
         tabCells!.set(`0:${c}`, { value: safeHeader, style: { bold: true, bg: '#F0EBF8', color: '#4A2591' } });
       });
@@ -1889,6 +2065,7 @@ export class WorkspaceStore {
       });
       const targetRow = maxRow + 1;
       rowValues.forEach((val, c) => {
+        if (!val) return;
         const safeVal = /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
         tabCells!.set(`${targetRow}:${c}`, { value: safeVal });
       });
@@ -1901,7 +2078,8 @@ export class WorkspaceStore {
     const sheetId = def.linkedSheetId;
     if (!sheetId || !this.getDocMeta(sheetId)) return;
     const sheetDoc = this.getYDoc(sheetId);
-    const headers = buildSheetHeaders(def);
+    const columnMap = this.ensurePersistedSheetColumns(def);
+    const headers = buildSheetHeadersByColumn(def, columnMap, this.archivedSheetTitles(def));
     const responses = (this.db.form_response[def.docId] ?? []).slice().sort((a, b) => a.submittedAt - b.submittedAt);
 
     sheetDoc.transact(() => {
@@ -1909,12 +2087,14 @@ export class WorkspaceStore {
       const cellsRoot = sheetDoc.getMap<Y.Map<unknown>>('cells');
       const tabCells = new Y.Map<unknown>();
       headers.forEach((h, c) => {
+        if (!h) return;
         const safeHeader = /^[=+\-@\t\r]/.test(h) ? `'${h}` : h;
         tabCells.set(`0:${c}`, { value: safeHeader, style: { bold: true, bg: '#F0EBF8', color: '#4A2591' } });
       });
       responses.forEach((resp, rIdx) => {
-        const rowVals = buildSheetRowFromResponse(def, resp);
+        const rowVals = buildSheetRowByColumn(def, resp, columnMap);
         rowVals.forEach((val, c) => {
+          if (!val) return;
           const safeVal = /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
           tabCells.set(`${rIdx + 1}:${c}`, { value: safeVal });
         });

@@ -18,11 +18,12 @@ import {
   Download,
   ExternalLink,
   FileSpreadsheet,
+  Printer,
   Send,
   Trash2,
 } from 'lucide-react';
 import type { FormDefinition, FormResponse, FormSummary } from '../../lib/forms/types';
-import { formatAnswerValue } from '../../lib/forms/engine';
+import { formatAnswerValue, rankFrequentlyMissedQuestions } from '../../lib/forms/engine';
 import { FormSwitch } from './FormBanner';
 
 interface FormResponsesPanelProps {
@@ -36,8 +37,9 @@ interface FormResponsesPanelProps {
   onOpenSheet: (sheetId: string) => void;
   onExportCsv: () => void;
   onDeleteResponse: (responseId: string) => void;
-  onUpdateGrade: (responseId: string, questionId: string, earnedPoints: number) => void;
+  onUpdateGrade: (responseId: string, questionId: string, earnedPoints: number, feedback?: string) => void;
   onReleaseGrades: () => void;
+  onReleaseResponse: (responseId: string) => void;
 }
 
 const CHART_COLORS = [
@@ -66,10 +68,15 @@ export function FormResponsesPanel({
   onDeleteResponse,
   onUpdateGrade,
   onReleaseGrades,
+  onReleaseResponse,
 }: FormResponsesPanelProps) {
   const [subTab, setSubTab] = useState<SubTab>('summary');
   const [questionIdx, setQuestionIdx] = useState(0);
   const [individualIdx, setIndividualIdx] = useState(0);
+  // Local grade drafts (points + feedback) keyed by `${responseId}:${questionId}`;
+  // nothing is sent to the server until the row's Save button is clicked.
+  const [gradeDrafts, setGradeDrafts] = useState<Record<string, { points: string; feedback: string }>>({});
+  const frequentlyMissed = summary ? rankFrequentlyMissedQuestions(summary) : [];
 
   const count = summary?.responseCount ?? responses.length;
   const hasUnreleased = responses.some((r) => r.grading && !r.grading.released);
@@ -79,6 +86,66 @@ export function FormResponsesPanel({
   const safeRIdx = Math.min(individualIdx, Math.max(0, responses.length - 1));
   const activeQuestion = form.questions[safeQIdx];
   const activeResponse = responses[safeRIdx];
+
+  const gradeDraftKey = (responseId: string, questionId: string) => `${responseId}:${questionId}`;
+
+  const saveGradeDraft = (responseId: string, questionId: string) => {
+    const draft = gradeDrafts[gradeDraftKey(responseId, questionId)];
+    if (!draft) return;
+    onUpdateGrade(responseId, questionId, Number(draft.points) || 0, draft.feedback);
+    setGradeDrafts((prev) => {
+      const next = { ...prev };
+      delete next[gradeDraftKey(responseId, questionId)];
+      return next;
+    });
+  };
+
+  const renderGradeEditor = (responseId: string, questionId: string, earnedPoints: number, maxPoints: number, feedback?: string) => {
+    const key = gradeDraftKey(responseId, questionId);
+    const draft = gradeDrafts[key];
+    return (
+      <div className="flex flex-wrap items-center gap-2 shrink-0" data-testid={`grade-editor-${questionId}`}>
+        <input
+          type="number"
+          min={0}
+          max={maxPoints}
+          value={draft ? draft.points : earnedPoints}
+          onChange={(e) =>
+            setGradeDrafts((prev) => ({
+              ...prev,
+              [key]: { points: e.target.value, feedback: draft?.feedback ?? feedback ?? '' },
+            }))
+          }
+          aria-label={`Score for ${questionId}`}
+          className="w-16 h-8 px-2 rounded-md border border-[#DADCE0] text-right text-[13px] tabular-nums outline-none"
+        />
+        <span className="text-[12.5px] text-[#5F6368] tabular-nums">/ {maxPoints}</span>
+        <input
+          type="text"
+          value={draft ? draft.feedback : feedback ?? ''}
+          onChange={(e) =>
+            setGradeDrafts((prev) => ({
+              ...prev,
+              [key]: { points: draft?.points ?? String(earnedPoints), feedback: e.target.value },
+            }))
+          }
+          placeholder="Feedback (optional)"
+          aria-label={`Feedback for ${questionId}`}
+          className="w-44 h-8 px-2 rounded-md border border-[#DADCE0] text-[12.5px] outline-none"
+        />
+        <button
+          type="button"
+          disabled={!draft}
+          onClick={() => saveGradeDraft(responseId, questionId)}
+          data-testid={`grade-save-${questionId}`}
+          className="h-8 px-3 rounded-full text-white text-[12px] font-medium disabled:opacity-40 cursor-pointer"
+          style={{ backgroundColor: primaryColor }}
+        >
+          Save
+        </button>
+      </div>
+    );
+  };
 
   return (
     <div className="max-w-[780px] mx-auto px-3 sm:px-4 py-6 space-y-4">
@@ -212,6 +279,31 @@ export function FormResponsesPanel({
                     <Bar dataKey="count" fill={primaryColor} radius={[4, 4, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
+              </div>
+            </div>
+          )}
+
+          {/* Frequently missed quiz questions */}
+          {form.settings.isQuiz && frequentlyMissed.length > 0 && (
+            <div className="bg-white rounded-[8px] border border-[#DADCE0] p-5 sm:p-6 space-y-3" data-testid="frequently-missed-card">
+              <h3 className="text-[16px] font-medium text-[#202124]">Frequently missed questions</h3>
+              <div className="space-y-2.5">
+                {frequentlyMissed.slice(0, 5).map((q) => (
+                  <div key={q.questionId} className="space-y-1">
+                    <div className="flex items-center justify-between gap-3 text-[13px]">
+                      <span className="text-[#202124] truncate">{q.title}</span>
+                      <span className="text-[#5F6368] tabular-nums shrink-0">
+                        {q.percentCorrect}% correct · avg {q.averageEarned} / {q.maxPoints} pts
+                      </span>
+                    </div>
+                    <div className="h-2 rounded-full bg-[#E8EAED] overflow-hidden">
+                      <div
+                        className="h-full rounded-full"
+                        style={{ width: `${Math.max(2, q.missRate)}%`, backgroundColor: '#D93025' }}
+                      />
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           )}
@@ -385,22 +477,7 @@ export function FormResponsesPanel({
                         {resp.respondentEmail ? ` · ${resp.respondentEmail}` : ''}
                       </div>
                     </div>
-                    {form.settings.isQuiz && grade && (
-                      <div className="flex items-center gap-2 shrink-0">
-                        <input
-                          type="number"
-                          min={0}
-                          max={grade.maxPoints}
-                          value={grade.earnedPoints}
-                          onChange={(e) =>
-                            onUpdateGrade(resp.id, activeQuestion.id, Number(e.target.value) || 0)
-                          }
-                          aria-label={`Score for ${resp.id}`}
-                          className="w-16 h-8 px-2 rounded-md border border-[#DADCE0] text-right text-[13px] tabular-nums outline-none"
-                        />
-                        <span className="text-[12.5px] text-[#5F6368] tabular-nums">/ {grade.maxPoints}</span>
-                      </div>
-                    )}
+                    {form.settings.isQuiz && grade && renderGradeEditor(resp.id, activeQuestion.id, grade.earnedPoints, grade.maxPoints, grade.feedback)}
                   </div>
                 );
               })}
@@ -442,6 +519,28 @@ export function FormResponsesPanel({
                     {activeResponse.grading.totalEarned} / {activeResponse.grading.totalPossible} pts
                   </span>
                 )}
+                {activeResponse.grading && !activeResponse.grading.released && (
+                  <button
+                    type="button"
+                    onClick={() => onReleaseResponse(activeResponse.id)}
+                    data-testid="release-single-grade-btn"
+                    className="h-8 px-3 rounded-full text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    style={{ backgroundColor: primaryColor }}
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Release grade</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  title="Print response"
+                  aria-label="Print response"
+                  data-testid="print-response-btn"
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-[#5F6368] hover:bg-[#F1F3F4] cursor-pointer"
+                >
+                  <Printer className="w-4 h-4" />
+                </button>
                 <button
                   type="button"
                   onClick={() => onDeleteResponse(activeResponse.id)}
@@ -466,21 +565,7 @@ export function FormResponsesPanel({
                 <div key={item.id} className="bg-white rounded-[8px] border border-[#DADCE0] p-5 space-y-2">
                   <div className="flex items-start justify-between gap-3">
                     <div className="text-[14.5px] font-medium text-[#202124]">{item.title}</div>
-                    {form.settings.isQuiz && grade && (
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <input
-                          type="number"
-                          min={0}
-                          max={grade.maxPoints}
-                          value={grade.earnedPoints}
-                          onChange={(e) =>
-                            onUpdateGrade(activeResponse.id, item.id, Number(e.target.value) || 0)
-                          }
-                          className="w-16 h-8 px-2 rounded-md border border-[#DADCE0] text-right text-[13px] tabular-nums outline-none"
-                        />
-                        <span className="text-[12px] text-[#5F6368] tabular-nums">/ {grade.maxPoints}</span>
-                      </div>
-                    )}
+                    {form.settings.isQuiz && grade && renderGradeEditor(activeResponse.id, item.id, grade.earnedPoints, grade.maxPoints, grade.feedback)}
                   </div>
                   <div className="px-3.5 py-2.5 rounded-lg bg-[#F8F9FA] text-[14px] text-[#202124] break-words">
                     {val}

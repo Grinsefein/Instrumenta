@@ -791,16 +791,29 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
     }
   };
 
-  const handleUpdateGrade = async (responseId: string, questionId: string, earnedPoints: number) => {
+  const handleUpdateGrade = async (responseId: string, questionId: string, earnedPoints: number, feedback?: string) => {
     const res = await apiFetch(
       `/api/forms/${encodeURIComponent(docId)}/responses/${encodeURIComponent(responseId)}/grade`,
       {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ questionId, earnedPoints }),
+        body: JSON.stringify({ questionId, earnedPoints, feedback }),
       },
     );
     if (res.ok) await loadResponses();
+  };
+
+  const handleReleaseResponse = async (responseId: string) => {
+    const res = await apiFetch(
+      `/api/forms/${encodeURIComponent(docId)}/responses/${encodeURIComponent(responseId)}/release`,
+      { method: 'POST' },
+    );
+    if (res.ok) {
+      showSnackbar({ message: 'Grade released to respondent.', tone: 'success' });
+      await loadResponses();
+    } else {
+      showSnackbar({ message: 'Could not release grade.', tone: 'error' });
+    }
   };
 
   const handleReleaseGrades = async () => {
@@ -1442,6 +1455,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
               onDeleteResponse={handleDeleteResponse}
               onUpdateGrade={handleUpdateGrade}
               onReleaseGrades={handleReleaseGrades}
+              onReleaseResponse={handleReleaseResponse}
             />
           )}
 

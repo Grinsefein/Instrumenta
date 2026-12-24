@@ -81,19 +81,25 @@ import {
 import { PageBreakExtension } from '../components/docs/PageBreakExtension';
 import { PageLineSpacerExtension } from '../components/docs/PageLineSpacerExtension';
 import { computeDocStats, WORDS_PER_MINUTE, type DocStats } from '../lib/docs/docStats';
-import { applyDomPagination, clearDomPagination } from '../lib/docs/applyDomPagination';
+import { applyDomPagination, clearDomPagination, createDomPaginationCache, type DomPaginationCache } from '../lib/docs/applyDomPagination';
+import '../lib/docs/print.css';
 import { buildDocsActions, DOCS_SUBMENUS } from '../lib/docs/docsActions';
 import {
   MARGIN_PRESETS,
+  PAGELESS_WIDTHS,
   type DocColumns,
+  type DocCustomMargins,
   type DocLineSpacing,
   type DocMarginPreset,
   type DocOrientation,
   type DocPageNumberPos,
+  type DocPagelessWidth,
 } from '../lib/docs/docMenuHelpers';
 import {
+  getOrientedPageFormat,
   getPageNumberForOffset,
   PAGE_FORMATS,
+  pageFormatToMm,
   PAGE_GAP_PX,
   type PageSizeKey,
 } from '../lib/docs/pagination';
@@ -109,6 +115,55 @@ import {
 import type { AwarenessUser, CommentAnchor, CommentThread, DocMeta, DocRole, SyncStatus, UserProfile } from '../lib/types';
 
 const DOCS_PREFS_STORAGE_KEY = 'workdesk_docs_prefs_v1';
+const DOCS_PAGE_DEFAULTS_KEY = 'workdesk_docs_page_defaults_v1';
+
+interface StoredPageDefaults {
+  pageSize?: PageSizeKey;
+  orientation?: DocOrientation;
+  marginPreset?: DocMarginPreset;
+  customMargins?: DocCustomMargins | null;
+  pageColor?: string;
+  pagelessWidth?: DocPagelessWidth;
+  pagelessBackground?: string;
+}
+
+function readStoredPageDefaults(): StoredPageDefaults {
+  try {
+    const raw = localStorage.getItem(DOCS_PAGE_DEFAULTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as StoredPageDefaults;
+    const out: StoredPageDefaults = {};
+    if (parsed.pageSize && parsed.pageSize in PAGE_FORMATS) out.pageSize = parsed.pageSize;
+    if (parsed.orientation === 'portrait' || parsed.orientation === 'landscape') out.orientation = parsed.orientation;
+    if (parsed.marginPreset === 'normal' || parsed.marginPreset === 'narrow' || parsed.marginPreset === 'wide') {
+      out.marginPreset = parsed.marginPreset;
+    }
+    if (parsed.customMargins && typeof parsed.customMargins === 'object') out.customMargins = parsed.customMargins;
+    if (typeof parsed.pageColor === 'string') out.pageColor = parsed.pageColor;
+    if (parsed.pagelessWidth === 'narrow' || parsed.pagelessWidth === 'medium' || parsed.pagelessWidth === 'wide') {
+      out.pagelessWidth = parsed.pagelessWidth;
+    }
+    if (typeof parsed.pagelessBackground === 'string') out.pagelessBackground = parsed.pagelessBackground;
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function asCustomMargins(value: unknown): DocCustomMargins | null {
+  if (!value || typeof value !== 'object') return null;
+  const v = value as Record<string, unknown>;
+  const num = (key: string, fallback: number) => {
+    const n = Number(v[key]);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  return {
+    topPx: num('topPx', 64),
+    bottomPx: num('bottomPx', 64),
+    leftPx: num('leftPx', 64),
+    rightPx: num('rightPx', 64),
+  };
+}
 
 interface StoredDocsPrefs {
   columns?: DocColumns;
@@ -256,10 +311,16 @@ function DocsEditorInner({
     typeof window === 'undefined' ? true : window.innerWidth >= 1024
   );
   const [showRuler, setShowRuler] = useState(true);
+  const [pageDefaults] = useState<StoredPageDefaults>(() => readStoredPageDefaults());
   const [pagedMode, setPagedMode] = useState(true);
-  const [pageSize, setPageSize] = useState<PageSizeKey>('letter');
-  const [orientation, setOrientation] = useState<DocOrientation>('portrait');
-  const [marginPreset, setMarginPreset] = useState<DocMarginPreset>('normal');
+  const [pageSize, setPageSize] = useState<PageSizeKey>(() => pageDefaults.pageSize ?? 'letter');
+  const [orientation, setOrientation] = useState<DocOrientation>(() => pageDefaults.orientation ?? 'portrait');
+  const [marginPreset, setMarginPreset] = useState<DocMarginPreset>(() => pageDefaults.marginPreset ?? 'normal');
+  const [customMargins, setCustomMargins] = useState<DocCustomMargins | null>(() => pageDefaults.customMargins ?? null);
+  const [pageColor, setPageColor] = useState(() => pageDefaults.pageColor ?? '#ffffff');
+  const [pagelessWidth, setPagelessWidth] = useState<DocPagelessWidth>(() => pageDefaults.pagelessWidth ?? 'medium');
+  const [pagelessBackground, setPagelessBackground] = useState(() => pageDefaults.pagelessBackground ?? '#ffffff');
+  const paginationCacheRef = useRef<DomPaginationCache>(createDomPaginationCache());
   const [pageNumberPos, setPageNumberPos] = useState<DocPageNumberPos>('bottom-right');
   const [headerText, setHeaderText] = useState('');
   const [footerText, setFooterText] = useState('');
@@ -328,16 +389,28 @@ function DocsEditorInner({
   const seededRef = useRef(false);
 
   const canEdit = (role === 'owner' || role === 'editor') && !meta.trashed;
-  const baseFormat = PAGE_FORMATS[pageSize];
-  const pageFormat =
-    orientation === 'landscape'
-      ? { ...baseFormat, widthPx: baseFormat.heightPx, heightPx: baseFormat.widthPx }
-      : baseFormat;
+  const pageFormat = getOrientedPageFormat(pageSize, orientation);
   const marginDef = MARGIN_PRESETS[marginPreset];
-  const pageMarginTopPx = marginDef.topPx;
-  const pageMarginBottomPx = marginDef.bottomPx;
-  const pageWidthPx = pagedMode ? pageFormat.widthPx : 900;
+  const pageMarginTopPx = customMargins?.topPx ?? marginDef.topPx;
+  const pageMarginBottomPx = customMargins?.bottomPx ?? marginDef.bottomPx;
+  const pageWidthPx = pagedMode ? pageFormat.widthPx : PAGELESS_WIDTHS[pagelessWidth];
   const pageHeightPx = pageFormat.heightPx;
+
+  // Printed/PDF pages share the exact on-screen geometry via a matching
+  // @page rule (size in mm derived from the selected paper format).
+  useEffect(() => {
+    const { widthMm, heightMm } = pageFormatToMm(pageFormat);
+    let styleEl = document.getElementById('wd-doc-page-size') as HTMLStyleElement | null;
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = 'wd-doc-page-size';
+      document.head.appendChild(styleEl);
+    }
+    styleEl.textContent = `@page { size: ${widthMm}mm ${heightMm}mm; margin: 0; }`;
+    return () => {
+      styleEl?.remove();
+    };
+  }, [pageFormat.widthPx, pageFormat.heightPx]);
   const totalPaperHeightPx = pageCount * pageHeightPx + Math.max(0, pageCount - 1) * PAGE_GAP_PX;
 
   onEditChartRef.current = (attrs, update) => {
@@ -363,11 +436,17 @@ function DocsEditorInner({
       setRulerState({ leftIndentPx: left, rightIndentPx: right, firstLineIndentPx: first, tabStopsPx: tabs });
 
       const size = metaMap.get('pageSize');
-      if (size === 'letter' || size === 'a4') setPageSize(size);
+      if (typeof size === 'string' && size in PAGE_FORMATS) setPageSize(size as PageSizeKey);
       const orient = metaMap.get('orientation');
       if (orient === 'portrait' || orient === 'landscape') setOrientation(orient);
       const margin = metaMap.get('marginPreset');
       if (margin === 'normal' || margin === 'narrow' || margin === 'wide') setMarginPreset(margin);
+      const custom = asCustomMargins(metaMap.get('customMargins'));
+      if (metaMap.has('customMargins')) setCustomMargins(custom);
+      if (typeof metaMap.get('pageColor') === 'string') setPageColor(metaMap.get('pageColor') as string);
+      const plWidth = metaMap.get('pagelessWidth');
+      if (plWidth === 'narrow' || plWidth === 'medium' || plWidth === 'wide') setPagelessWidth(plWidth);
+      if (typeof metaMap.get('pagelessBackground') === 'string') setPagelessBackground(metaMap.get('pagelessBackground') as string);
       const pPos = metaMap.get('pageNumberPos');
       if (pPos === 'off' || pPos === 'bottom-right' || pPos === 'bottom-center' || pPos === 'top-right') {
         setPageNumberPos(pPos);
@@ -406,6 +485,14 @@ function DocsEditorInner({
       pageSize,
       orientation,
       marginPreset,
+      customMargins,
+      marginTopPx: pageMarginTopPx,
+      marginBottomPx: pageMarginBottomPx,
+      marginLeftPx: rulerState.leftIndentPx,
+      marginRightPx: rulerState.rightIndentPx,
+      pageColor,
+      pagelessWidth,
+      pagelessBackground,
       pageNumberPos,
       headerText,
       footerText,
@@ -426,6 +513,14 @@ function DocsEditorInner({
       pageSize,
       orientation,
       marginPreset,
+      customMargins,
+      pageMarginTopPx,
+      pageMarginBottomPx,
+      rulerState.leftIndentPx,
+      rulerState.rightIndentPx,
+      pageColor,
+      pagelessWidth,
+      pagelessBackground,
       pageNumberPos,
       headerText,
       footerText,
@@ -462,6 +557,35 @@ function DocsEditorInner({
         setRulerState((prev) => ({ ...prev, leftIndentPx: side, rightIndentPx: side }));
         metaMap.set('leftIndentPx', side);
         metaMap.set('rightIndentPx', side);
+        if (patch.customMargins === undefined) {
+          setCustomMargins(null);
+          metaMap.set('customMargins', null);
+        }
+      }
+      if (patch.customMargins !== undefined) {
+        setCustomMargins(patch.customMargins);
+        metaMap.set('customMargins', patch.customMargins ? { ...patch.customMargins } : null);
+        if (patch.customMargins) {
+          setRulerState((prev) => ({
+            ...prev,
+            leftIndentPx: patch.customMargins!.leftPx,
+            rightIndentPx: patch.customMargins!.rightPx,
+          }));
+          metaMap.set('leftIndentPx', patch.customMargins.leftPx);
+          metaMap.set('rightIndentPx', patch.customMargins.rightPx);
+        }
+      }
+      if (patch.pageColor !== undefined) {
+        setPageColor(patch.pageColor);
+        metaMap.set('pageColor', patch.pageColor);
+      }
+      if (patch.pagelessWidth !== undefined) {
+        setPagelessWidth(patch.pagelessWidth);
+        metaMap.set('pagelessWidth', patch.pagelessWidth);
+      }
+      if (patch.pagelessBackground !== undefined) {
+        setPagelessBackground(patch.pagelessBackground);
+        metaMap.set('pagelessBackground', patch.pagelessBackground);
       }
       if (patch.pageNumberPos !== undefined) {
         setPageNumberPos(patch.pageNumberPos);
@@ -514,6 +638,24 @@ function DocsEditorInner({
     mq.addEventListener('change', handleChange);
     return () => mq.removeEventListener('change', handleChange);
   }, []);
+
+  const handleSavePageDefaults = useCallback(() => {
+    const defaults: StoredPageDefaults = {
+      pageSize,
+      orientation,
+      marginPreset,
+      customMargins,
+      pageColor,
+      pagelessWidth,
+      pagelessBackground,
+    };
+    try {
+      localStorage.setItem(DOCS_PAGE_DEFAULTS_KEY, JSON.stringify(defaults));
+    } catch {
+      // storage may be unavailable; defaults simply won't persist
+    }
+    showSnackbar({ message: 'Page setup saved as default for new documents.', tone: 'success' });
+  }, [pageSize, orientation, marginPreset, customMargins, pageColor, pagelessWidth, pagelessBackground, showSnackbar]);
 
   const commitRuler = (next: DocsRulerState) => {
     setRulerState(next);
@@ -740,6 +882,7 @@ function DocsEditorInner({
       marginTopPx: pageMarginTopPx,
       marginBottomPx: pageMarginBottomPx,
       gapPx: PAGE_GAP_PX,
+      cache: paginationCacheRef.current,
     });
     if (!result) return;
 
@@ -1536,6 +1679,7 @@ function DocsEditorInner({
                   paddingRight: `${rulerState.rightIndentPx}px`,
                   textIndent: `${rulerState.firstLineIndentPx}px`,
                   '--wd-line-height': lineSpacing,
+                  backgroundColor: pagedMode ? pageColor : pagelessBackground,
                 } as React.CSSProperties
               }
               className={`relative print-only-page workdesk-doc ${
@@ -1556,8 +1700,9 @@ function DocsEditorInner({
                     style={{
                       top: `${idx * (pageHeightPx + PAGE_GAP_PX)}px`,
                       height: `${pageHeightPx}px`,
+                      backgroundColor: pageColor,
                     }}
-                    className="no-print pointer-events-none absolute inset-x-0 z-0 bg-white border border-[#DADCE0] shadow-[0_1px_3px_rgba(60,64,67,0.12),0_2px_6px_rgba(60,64,67,0.06)] rounded-[2px]"
+                    className="no-print pointer-events-none absolute inset-x-0 z-0 border border-[#DADCE0] shadow-[0_1px_3px_rgba(60,64,67,0.12),0_2px_6px_rgba(60,64,67,0.06)] rounded-[2px]"
                   >
                     {watermarkText.trim() && (
                       <div className="workdesk-watermark">
@@ -1604,8 +1749,9 @@ function DocsEditorInner({
                         style={{
                           top: `${bottomSheetEdge - pageMarginBottomPx + 4}px`,
                           height: `${Math.max(0, pageMarginBottomPx - 5)}px`,
+                          backgroundColor: pageColor,
                         }}
-                        className="absolute inset-x-[1px] z-[12] bg-white"
+                        className="absolute inset-x-[1px] z-[12]"
                       >
                         {footerText.trim() && (
                           <span className="absolute bottom-[19px] left-[31px] max-w-[60%] text-[11px] font-medium text-[#80868B] truncate select-none">
@@ -1639,8 +1785,9 @@ function DocsEditorInner({
                         style={{
                           top: `${nextSheetTop + 1}px`,
                           height: `${Math.max(0, pageMarginTopPx - 5)}px`,
+                          backgroundColor: pageColor,
                         }}
-                        className="absolute inset-x-[1px] z-[12] bg-white"
+                        className="absolute inset-x-[1px] z-[12]"
                       >
                         {headerText.trim() && (
                           <span className="absolute top-[19px] left-[31px] max-w-[60%] text-[11px] font-medium text-[#80868B] truncate select-none">
@@ -1933,6 +2080,7 @@ function DocsEditorInner({
         meta={meta}
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
+        onSavePageDefaults={handleSavePageDefaults}
         canEdit={canEdit}
       />
 

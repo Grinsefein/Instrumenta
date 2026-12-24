@@ -71,6 +71,8 @@ export interface FormSettings {
   closedMessage?: string;
   closeAt?: number | null;
   maxResponses?: number | null;
+  // Kiosk/exam mode: when true respondents get no local/server draft autosave.
+  disableAutosave?: boolean;
 }
 
 export interface FormOption {
@@ -199,7 +201,25 @@ export interface FormDefinition {
   sections: FormSection[];
   questions: FormQuestion[];
   linkedSheetId?: string | null;
+  // Stable Form -> Sheet column assignment: questionId -> absolute sheet column
+  // index. Assigned once (appended at the end for new questions) and never
+  // renumbered, so reordering/renaming questions never moves existing data.
+  questionSheetColumns?: Record<string, number>;
   updatedAt: number;
+}
+
+export interface FormUploadRecord {
+  id: string;
+  formId: string;
+  questionId: string;
+  respondentTokenHash?: string;
+  originalName: string;
+  mime: string; // magic-byte-detected MIME, never the declared type
+  sizeBytes: number;
+  storedPath: string; // server-side path relative to the uploads dir
+  status: 'pending' | 'attached';
+  responseId?: string;
+  createdAt: number;
 }
 
 export interface PublishedFormSnapshot {
@@ -304,6 +324,8 @@ export interface FormResponse {
   schemaSnapshot: FormSchemaSnapshotItem[];
   answers: Record<string, FormAnswerValue>;
   grading?: FormGradingResult;
+  // questionId -> private upload file ids bound to this response
+  uploads?: Record<string, string[]>;
 }
 
 export interface FormQuestionSummary {

@@ -3,6 +3,20 @@ export type DocMarginPreset = 'normal' | 'narrow' | 'wide';
 export type DocPageNumberPos = 'off' | 'bottom-right' | 'bottom-center' | 'top-right';
 export type DocLineSpacing = '1' | '1.15' | '1.5' | '2';
 export type DocColumns = 1 | 2 | 3;
+export type DocPagelessWidth = 'narrow' | 'medium' | 'wide';
+
+export const PAGELESS_WIDTHS: Record<DocPagelessWidth, number> = {
+  narrow: 640,
+  medium: 900,
+  wide: 1200,
+};
+
+export interface DocCustomMargins {
+  topPx: number;
+  bottomPx: number;
+  leftPx: number;
+  rightPx: number;
+}
 
 export const MARGIN_PRESETS: Record<DocMarginPreset, { label: string; topPx: number; bottomPx: number; sidePx: number }> = {
   normal: { label: 'Normal', topPx: 64, bottomPx: 64, sidePx: 64 },

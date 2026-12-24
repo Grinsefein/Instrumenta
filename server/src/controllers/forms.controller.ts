@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Express, Request, Response } from 'express';
 import { isRoleAtLeast, isValidDocId, sanitizeUrl } from '../../../src/lib/security/sanitize.ts';
 import type { DocRole } from '../../../src/lib/types.ts';
@@ -15,6 +17,7 @@ import type {
   FormResponse,
   FormSection,
   FormTypographyStyle,
+  FormUploadRecord,
 } from '../../../src/lib/forms/types.ts';
 import {
   buildFormCsv,
@@ -90,6 +93,83 @@ const VALID_BRANCH_OPS = new Set<string>([
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_SUBMISSIONS = 25;
+
+interface SniffedFileType {
+  mime: string;
+  categories: string[];
+}
+
+function hasBytes(buf: Buffer, offset: number, bytes: number[]): boolean {
+  if (buf.length < offset + bytes.length) return false;
+  return bytes.every((b, i) => buf[offset + i] === b);
+}
+
+function hasAscii(buf: Buffer, offset: number, text: string): boolean {
+  if (buf.length < offset + text.length) return false;
+  return buf.subarray(offset, offset + text.length).toString('ascii') === text;
+}
+
+/**
+ * Magic-byte inspection: the detected type comes from the file bytes, never
+ * from the client-declared Content-Type. Returns null for unrecognized or
+ * executable payloads so they can be rejected outright.
+ */
+export function sniffFileType(buf: Buffer): SniffedFileType | null {
+  if (buf.length === 0) return null;
+  if (hasAscii(buf, 0, '%PDF-')) return { mime: 'application/pdf', categories: ['pdf'] };
+  if (hasBytes(buf, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return { mime: 'image/png', categories: ['image'] };
+  if (hasBytes(buf, 0, [0xff, 0xd8, 0xff])) return { mime: 'image/jpeg', categories: ['image'] };
+  if (hasAscii(buf, 0, 'GIF87a') || hasAscii(buf, 0, 'GIF89a')) return { mime: 'image/gif', categories: ['image'] };
+  if (hasAscii(buf, 0, 'RIFF') && hasAscii(buf, 8, 'WEBP')) return { mime: 'image/webp', categories: ['image'] };
+  if (hasAscii(buf, 0, 'RIFF')) return { mime: 'audio/wav', categories: ['audio'] };
+  if (hasAscii(buf, 0, 'BM')) return { mime: 'image/bmp', categories: ['image'] };
+  // ZIP family: OOXML docs carry their part names near the front of the file.
+  if (hasBytes(buf, 0, [0x50, 0x4b, 0x03, 0x04])) {
+    const probe = buf.toString('latin1');
+    if (probe.includes('word/')) return { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', categories: ['doc'] };
+    if (probe.includes('xl/')) return { mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', categories: ['sheet'] };
+    if (probe.includes('ppt/')) return { mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', categories: ['slide'] };
+    return { mime: 'application/zip', categories: ['archive'] };
+  }
+  // Legacy OLE compound files cover .doc/.xls/.ppt — any office category fits.
+  if (hasBytes(buf, 0, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])) {
+    return { mime: 'application/msword', categories: ['doc', 'sheet', 'slide'] };
+  }
+  if (buf.length >= 12 && hasAscii(buf, 4, 'ftyp')) return { mime: 'video/mp4', categories: ['video'] };
+  if (hasAscii(buf, 0, 'OggS')) return { mime: 'application/ogg', categories: ['audio', 'video'] };
+  if (hasAscii(buf, 0, 'ID3') || hasBytes(buf, 0, [0xff, 0xfb]) || hasBytes(buf, 0, [0xff, 0xf3])) {
+    return { mime: 'audio/mpeg', categories: ['audio'] };
+  }
+  if (hasBytes(buf, 0, [0x1a, 0x45, 0xdf, 0xa3])) return { mime: 'video/x-matroska', categories: ['video'] };
+  if (hasBytes(buf, 0, [0x52, 0x61, 0x72, 0x21])) return { mime: 'application/vnd.rar', categories: ['archive'] };
+  if (hasAscii(buf, 0, '7z')) return { mime: 'application/x-7z-compressed', categories: ['archive'] };
+  if (hasBytes(buf, 0, [0x1f, 0x8b])) return { mime: 'application/gzip', categories: ['archive'] };
+  // SVG is XML text; only accept a narrow, inert-looking prefix.
+  const textProbe = buf.subarray(0, 512).toString('utf8');
+  if (/<svg[\s>]/i.test(textProbe)) return { mime: 'image/svg+xml', categories: ['image'] };
+  // Plain text (txt/csv/md/json): valid UTF-8 without control bytes.
+  const sample = buf.subarray(0, 4096);
+  let isText = true;
+  for (const b of sample) {
+    if (b === 0) { isText = false; break; }
+    if (b < 9 || (b > 13 && b < 32)) { isText = false; break; }
+  }
+  if (isText) {
+    try {
+      new TextDecoder('utf-8', { fatal: true }).decode(buf);
+      return { mime: 'text/plain', categories: ['doc'] };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function sanitizeUploadFilename(raw: string): string {
+  const base = path.basename(String(raw ?? '').replace(/[\u0000-\u001f]/g, ' ')).trim();
+  const clean = base.replace(/[^a-zA-Z0-9._\- ]+/g, '_').slice(0, 200);
+  return clean || 'upload.bin';
+}
 
 function hashIdentifier(raw: string): string {
   return crypto.createHash('sha256').update(raw.trim().toLowerCase()).digest('hex').slice(0, 32);
@@ -188,6 +268,9 @@ function sanitizeIncomingDefinition(existing: FormDefinition, body: Record<strin
       : existing.settings.closedMessage,
     closeAt,
     maxResponses,
+    disableAutosave: typeof rawSettings.disableAutosave === 'boolean'
+      ? rawSettings.disableAutosave
+      : Boolean(existing.settings.disableAutosave),
   };
 
   // Preserve server-managed publish flags; allow updating responder access & closing preferences
@@ -435,6 +518,9 @@ function sanitizeIncomingDefinition(existing: FormDefinition, body: Record<strin
       sections,
       questions,
       linkedSheetId: existing.linkedSheetId ?? null,
+      // Server-owned stable Sheet columns: existing assignments always win so
+      // a client can never renumber columns after responses were recorded.
+      questionSheetColumns: { ...(existing.questionSheetColumns ?? {}) },
       updatedAt: Date.now(),
     },
   };
@@ -495,6 +581,83 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       return hashIdentifier(`email:${email}`);
     }
     return '';
+  }
+
+  function notifyGradeReleased(formId: string, response: FormResponse, actorName: string, actorEmail: string): void {
+    if (!response.respondentEmail || !response.grading) return;
+    const meta = store.getDocMeta(formId);
+    store.createNotification({
+      userEmail: response.respondentEmail,
+      type: 'grade_released',
+      docId: formId,
+      docTitle: meta?.title ?? 'Form',
+      docKind: 'form',
+      actorName,
+      actorEmail,
+      actorColor: '#673AB7',
+      message: `Your grade for "${meta?.title ?? 'your form'}" was released: ${response.grading.totalEarned} / ${response.grading.totalPossible} pts.`,
+    });
+  }
+
+  /**
+   * Bind private uploads to a submission. Every file answer must correspond
+   * to a real upload made by this respondent for this question (pending, or
+   * already attached when editing that same response) with a matching name.
+   */
+  function bindUploadsForAnswers(
+    formId: string,
+    def: FormDefinition,
+    answers: Record<string, import('../../../src/lib/forms/types.ts').FormAnswerValue>,
+    respondentHash: string,
+    attachedResponseId?: string,
+  ): { ok: true; uploads: Record<string, string[]> } | { ok: false; error: string; fieldErrors: Record<string, string> } {
+    const uploads: Record<string, string[]> = {};
+    const fieldErrors: Record<string, string> = {};
+    for (const q of def.questions) {
+      if (q.type !== 'file_upload') continue;
+      const raw = answers[q.id];
+      if (raw === null || raw === undefined) continue;
+      const displayList = (Array.isArray(raw) ? raw : [raw]).map((x) => String(x ?? '').trim()).filter(Boolean);
+      if (displayList.length === 0) continue;
+      const pool = store.listFormUploads(formId).filter(
+        (r) =>
+          r.questionId === q.id &&
+          ((r.status === 'pending' && r.respondentTokenHash === respondentHash) ||
+            (attachedResponseId !== undefined && r.status === 'attached' && r.responseId === attachedResponseId)),
+      );
+      const used = new Set<string>();
+      const bound: string[] = [];
+      let failed = false;
+      for (const display of displayList) {
+        const claimedName = display.split(' (')[0].trim();
+        const hit = pool.find(
+          (r) => !used.has(r.id) && (r.originalName === claimedName || display === r.originalName),
+        );
+        if (!hit) {
+          failed = true;
+          break;
+        }
+        used.add(hit.id);
+        bound.push(hit.id);
+      }
+      if (failed || bound.length !== displayList.length) {
+        fieldErrors[q.id] = 'One or more uploaded files could not be verified. Please re-upload them.';
+      } else {
+        uploads[q.id] = bound;
+      }
+    }
+    if (Object.keys(fieldErrors).length > 0) {
+      return { ok: false, error: 'Please check the highlighted questions.', fieldErrors };
+    }
+    return { ok: true, uploads };
+  }
+
+  function cleanupDetachedUploads(previous: FormResponse | undefined, nextUploads: Record<string, string[]> | undefined): void {
+    if (!previous?.uploads) return;
+    const keep = new Set(Object.values(nextUploads ?? {}).flat());
+    for (const fileId of Object.values(previous.uploads).flat()) {
+      if (!keep.has(fileId)) store.deleteFormUpload(fileId);
+    }
   }
 
   /** Resolve which definition respondents see: immutable PublishedFormSnapshot once published, or live draft before first publish. */
@@ -655,10 +818,19 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
     }
 
     const respondentTokenHash = resolveRespondentHash(req, effectiveEmail || undefined);
-    if (def.settings.limitOneResponse && respondentTokenHash && store.hasRespondentSubmitted(id, respondentTokenHash)) {
-      res.status(409).json({ error: 'You have already responded to this form.' });
-      return;
-    }
+    // Live toggles win over the published snapshot (same pattern as
+    // acceptingResponses / closeAt in resolveServingForm).
+    const limitOneResponse = liveDef.settings.limitOneResponse;
+    const allowResponseEdit = liveDef.settings.allowResponseEdit;
+    const effectiveMaxResponses =
+      liveDef.settings.maxResponses ?? def.settings.maxResponses ?? liveDef.publish?.maxResponses ?? def.publish?.maxResponses ?? null;
+    // When edit-after-submit is enabled, a repeat submission from the same
+    // respondent updates their existing response in place (handled by the
+    // atomic intake below) instead of creating a second row.
+    const existingByHash =
+      limitOneResponse && respondentTokenHash
+        ? store.findRespondentResponse(id, respondentTokenHash)
+        : null;
 
     const rawAnswers = body.answers && typeof body.answers === 'object' && !Array.isArray(body.answers)
       ? (body.answers as Record<string, unknown>)
@@ -672,7 +844,20 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       return;
     }
 
+    const boundUploads = bindUploadsForAnswers(
+      id,
+      def,
+      validation.answers,
+      respondentTokenHash,
+      existingByHash && allowResponseEdit ? existingByHash.id : undefined,
+    );
+    if (!boundUploads.ok) {
+      res.status(400).json({ error: boundUploads.error, fieldErrors: boundUploads.fieldErrors });
+      return;
+    }
+
     const grading = def.settings.isQuiz ? gradeFormSubmission(def, validation.answers) : undefined;
+    const previousAttached = existingByHash ? structuredClone(existingByHash) : undefined;
     const response: FormResponse = {
       id: `resp_${crypto.randomBytes(6).toString('hex')}`,
       formId: id,
@@ -683,17 +868,42 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       schemaSnapshot: createSchemaSnapshot(def),
       answers: validation.answers,
       grading,
+      uploads: Object.keys(boundUploads.uploads).length > 0 ? boundUploads.uploads : undefined,
     };
 
-    store.addFormResponse(id, response);
-    res.status(201).json({
+    // Atomic intake: UNIQUE(form_id, respondent) + count < max enforced
+    // synchronously inside the store, so concurrent submits cannot race.
+    const intake = store.tryAddFormResponse(id, response, {
+      limitOneResponse,
+      maxResponses: effectiveMaxResponses,
+      allowEditExisting: allowResponseEdit,
+    });
+    if (!intake.ok) {
+      if (intake.reason === 'duplicate') {
+        res.status(409).json({ error: 'You have already responded to this form.' });
+        return;
+      }
+      if (intake.reason === 'max_responses') {
+        res.status(403).json({ error: resolved.closedMessage, closedReason: 'max_responses' });
+        return;
+      }
+      res.status(404).json({ error: 'Form not found' });
+      return;
+    }
+    if (intake.edited) {
+      cleanupDetachedUploads(previousAttached, intake.response.uploads);
+    }
+    const saved = intake.response;
+    const savedGrading = saved.grading;
+    res.status(intake.edited ? 200 : 201).json({
       ok: true,
-      responseId: response.id,
-      submittedAt: response.submittedAt,
+      edited: intake.edited,
+      responseId: saved.id,
+      submittedAt: saved.submittedAt,
       confirmationMessage: def.settings.confirmationMessage || 'Your response has been recorded.',
       allowResponseEdit: def.settings.allowResponseEdit,
       limitOneResponse: def.settings.limitOneResponse,
-      grading: grading ? stripPrivateGradingForRespondent(def, grading) : null,
+      grading: savedGrading ? stripPrivateGradingForRespondent(def, savedGrading) : null,
     });
   });
 
@@ -733,14 +943,23 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       res.status(400).json({ error: 'Please check the highlighted questions.', fieldErrors: validation.errors });
       return;
     }
+    const boundUploads = bindUploadsForAnswers(id, def, validation.answers, callerHash, existing.id);
+    if (!boundUploads.ok) {
+      res.status(400).json({ error: boundUploads.error, fieldErrors: boundUploads.fieldErrors });
+      return;
+    }
+    const previousAttached = structuredClone(existing);
     const grading = def.settings.isQuiz ? gradeFormSubmission(def, validation.answers) : undefined;
     const updated: FormResponse = {
       ...existing,
       editedAt: Date.now(),
       answers: validation.answers,
       grading,
+      uploads: Object.keys(boundUploads.uploads).length > 0 ? boundUploads.uploads : undefined,
     };
     store.updateFormResponse(id, updated);
+    store.attachPendingUploads(id, updated);
+    cleanupDetachedUploads(previousAttached, updated.uploads);
     res.json({
       ok: true,
       responseId: updated.id,
@@ -750,6 +969,153 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       limitOneResponse: def.settings.limitOneResponse,
       grading: grading ? stripPrivateGradingForRespondent(def, grading) : null,
     });
+  });
+
+  // --- PRIVATE FILE UPLOADS ---
+  // Raw streamed PUT (no multipart buffering in memory): bytes stream to disk
+  // with a hard size cap enforced mid-stream, then magic-byte sniffed.
+  app.put('/api/forms/:id/questions/:questionId/files', (req, res) => {
+    const { id, questionId } = req.params;
+    if (!isValidDocId(id)) {
+      res.status(400).json({ error: 'Invalid form id' });
+      return;
+    }
+    const resolved = resolveServingForm(id);
+    if (!resolved) {
+      res.status(404).json({ error: 'Form not found' });
+      return;
+    }
+    if (!canRespond(req, id, resolved.liveDef)) {
+      res.status(403).json({ error: 'You do not have permission to respond to this form.' });
+      return;
+    }
+    if (resolved.closedReason) {
+      res.status(403).json({ error: resolved.closedMessage, closedReason: resolved.closedReason });
+      return;
+    }
+    const question = resolved.servingDef.questions.find((q) => q.id === questionId);
+    if (!question || question.type !== 'file_upload') {
+      res.status(404).json({ error: 'File upload question not found.' });
+      return;
+    }
+    const respondentHash = resolveRespondentHash(req);
+    if (!respondentHash) {
+      res.status(401).json({ error: 'A respondent session token is required to upload files.' });
+      return;
+    }
+    const maxBytes = Math.max(1, Math.round((question.fileUpload?.maxSizeMb ?? 10) * 1024 * 1024));
+    const declaredLength = Number(req.headers['content-length'] ?? NaN);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      res.status(413).json({ error: `File exceeds the ${question.fileUpload?.maxSizeMb ?? 10} MB limit.` });
+      return;
+    }
+    const rawName =
+      (typeof req.query.name === 'string' && req.query.name) ||
+      (typeof req.headers['x-file-name'] === 'string' && req.headers['x-file-name']) ||
+      'upload.bin';
+    const originalName = sanitizeUploadFilename(rawName);
+    const fileId = `upl_${crypto.randomBytes(8).toString('hex')}`;
+    const storedPath = `${id}/${fileId}.blob`;
+    const destPath = path.join(store.getFormUploadsDir(), storedPath);
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+
+    const out = fs.createWriteStream(destPath);
+    let received = 0;
+    let prefix = Buffer.alloc(0);
+    let settled = false;
+    const fail = (status: number, error: string) => {
+      if (settled) return;
+      settled = true;
+      try { req.destroy(); } catch { /* noop */ }
+      try { out.destroy(); } catch { /* noop */ }
+      fs.rmSync(destPath, { force: true });
+      if (!res.headersSent) res.status(status).json({ error });
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      received += chunk.length;
+      if (prefix.length < 65_536) {
+        prefix = Buffer.concat([prefix, chunk.subarray(0, 65_536 - prefix.length)]);
+      }
+      if (received > maxBytes) {
+        fail(413, `File exceeds the ${question.fileUpload?.maxSizeMb ?? 10} MB limit.`);
+      }
+    });
+    req.on('error', () => fail(400, 'Upload failed.'));
+    out.on('error', () => fail(500, 'Could not store the uploaded file.'));
+    req.pipe(out);
+    out.on('finish', () => {
+      if (settled) return;
+      const sniffed = sniffFileType(prefix);
+      const allowedTypes = question.fileUpload?.allowedTypes ?? ['any'];
+      const allowed = allowedTypes.includes('any') || (sniffed !== null && sniffed.categories.some((c) => allowedTypes.includes(c)));
+      if (!sniffed || !allowed) {
+        fail(415, 'This file type is not allowed for this question.');
+        return;
+      }
+      settled = true;
+      const record: FormUploadRecord = {
+        id: fileId,
+        formId: id,
+        questionId,
+        respondentTokenHash: respondentHash,
+        originalName,
+        mime: sniffed.mime,
+        sizeBytes: received,
+        storedPath,
+        status: 'pending',
+        createdAt: Date.now(),
+      };
+      store.addFormUpload(record);
+      res.status(201).json({
+        file: {
+          id: record.id,
+          name: record.originalName,
+          size: record.sizeBytes,
+          mime: record.mime,
+        },
+      });
+    });
+  });
+
+  // Private download: form editors, or the respondent who uploaded the file.
+  // Always attachment + nosniff so stored content can never execute inline.
+  app.get('/api/forms/:id/files/:fileId', (req, res) => {
+    const { id, fileId } = req.params;
+    if (!isValidDocId(id) || !/^upl_[a-f0-9]{8,32}$/.test(fileId)) {
+      res.status(400).json({ error: 'Invalid file reference.' });
+      return;
+    }
+    const record = store.getFormUpload(fileId);
+    if (!record || record.formId !== id) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    const identity = resolveIdentity(req, users);
+    const role = resolveDocRole(store, users, id, identity);
+    const respondentHash = resolveRespondentHash(req);
+    const isOwnerRespondent = Boolean(record.respondentTokenHash && respondentHash && record.respondentTokenHash === respondentHash);
+    if (!isRoleAtLeast(role, 'editor') && !isOwnerRespondent) {
+      res.status(403).json({ error: 'You do not have permission to download this file.' });
+      return;
+    }
+    const filePath = path.join(store.getFormUploadsDir(), record.storedPath);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    const safeName = record.originalName.replace(/["\r\n]/g, '_');
+    res.setHeader('Content-Type', record.mime);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Length', String(record.sizeBytes));
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).json({ error: 'Could not read the uploaded file.' });
+      else res.destroy();
+    });
+    stream.pipe(res);
   });
 
   // --- EDITOR ROUTES ---
@@ -939,11 +1305,12 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       return;
     }
     const item = existing.grading.items[questionId];
-    const clamped = Math.max(0, Math.min(item.maxPoints, Number(earnedPoints ?? 0)));
-    if (!Number.isFinite(clamped)) {
+    const rawEarned = Number(earnedPoints ?? 0);
+    if (!Number.isFinite(rawEarned)) {
       res.status(400).json({ error: 'Earned points must be a valid number.' });
       return;
     }
+    const clamped = Math.max(0, Math.min(item.maxPoints, rawEarned));
     item.earnedPoints = Math.round(clamped * 100) / 100;
     item.isCorrect = item.maxPoints > 0 ? item.earnedPoints >= item.maxPoints : null;
     if (typeof feedback === 'string') {
@@ -959,8 +1326,35 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
   app.post('/api/forms/:id/responses/release', (req, res) => {
     const { id } = req.params;
     if (!requireEditorRole(req, res, id)) return;
-    const releasedCount = store.releaseFormGrades(id);
-    res.json({ ok: true, releasedCount });
+    const identity = resolveIdentity(req, users);
+    const released = store.releaseFormGradesWithResponses(id);
+    for (const resp of released) {
+      notifyGradeReleased(id, resp, identity.name || 'Anonymous', identity.email || '');
+    }
+    res.json({ ok: true, releasedCount: released.length, notifiedCount: released.filter((r) => r.respondentEmail).length });
+  });
+
+  app.post('/api/forms/:id/responses/:responseId/release', (req, res) => {
+    const { id, responseId } = req.params;
+    if (!requireEditorRole(req, res, id)) return;
+    const existing = store.getFormResponse(id, responseId);
+    if (!existing?.grading) {
+      res.status(404).json({ error: 'Graded response not found.' });
+      return;
+    }
+    const wasReleased = existing.grading.released;
+    const released = store.releaseSingleFormGrade(id, responseId);
+    if (!released) {
+      res.status(404).json({ error: 'Graded response not found.' });
+      return;
+    }
+    let notified = false;
+    if (!wasReleased) {
+      const identity = resolveIdentity(req, users);
+      notifyGradeReleased(id, released, identity.name || 'Anonymous', identity.email || '');
+      notified = Boolean(released.respondentEmail);
+    }
+    res.json({ ok: true, response: released, notified });
   });
 
   app.delete('/api/forms/:id/responses/:responseId', (req, res) => {

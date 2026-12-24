@@ -4,13 +4,19 @@ import {
   SUBMIT_SENTINEL,
   buildFormCsv,
   buildPrefillUrl,
+  buildSheetHeadersByColumn,
+  buildSheetRowByColumn,
   computeFormSummary,
   createSchemaSnapshot,
   detectBranchingIssues,
+  ensureSheetColumnMap,
   evaluateBranchRule,
+  getActiveSectionPath,
   gradeFormSubmission,
   isSafeRegexPattern,
   parsePrefillParams,
+  pruneStaleAnswers,
+  rankFrequentlyMissedQuestions,
   resolveNextSectionId,
   sanitizePublicForm,
   stripPrivateGradingForRespondent,
@@ -18,7 +24,7 @@ import {
   validateFormSubmission,
 } from './engine.ts';
 import { buildSeedFormDefinition } from './templates.ts';
-import type { FormQuestion, FormResponse } from './types.ts';
+import type { FormAnswerValue, FormQuestion, FormResponse } from './types.ts';
 
 test('isSafeRegexPattern allows safe patterns and rejects ReDoS risks', () => {
   assert.equal(isSafeRegexPattern('^[A-Z]{2}-\\d{4}$').safe, true);
@@ -90,13 +96,20 @@ test('branching resolution skips unvisited required sections cleanly', () => {
   assert.equal(endAfterDecline, SUBMIT_SENTINEL);
 });
 
-test('public form strips private quiz answer keys and feedback', () => {
+test('public form strips private quiz answer keys, points, and feedback completely', () => {
   const quiz = buildSeedFormDefinition('quiz-1', 'form-quiz');
   const pub = sanitizePublicForm(quiz, 'Pop Quiz');
+  const serialized = JSON.stringify(pub);
   for (const q of pub.questions) {
     assert.equal('quiz' in q, false);
+    assert.equal(q.points, undefined);
   }
-  assert.equal(pub.questions[0].points, 10);
+  // No feedback material anywhere in the public payload. (Correct answers
+  // that are also visible option labels legitimately appear as options.)
+  for (const q of quiz.questions) {
+    if (q.quiz?.feedbackCorrect) assert.ok(!serialized.includes(q.quiz.feedbackCorrect));
+    if (q.quiz?.feedbackIncorrect) assert.ok(!serialized.includes(q.quiz.feedbackIncorrect));
+  }
 });
 
 test('quiz auto-grading scores objective answers and keeps paragraph manual', () => {
@@ -372,5 +385,109 @@ test('rating, file_upload, allowOther, grid limitOnePerColumn, text_contains, an
   assert.ok(prefill.includes('/f/my-slug?'));
   assert.ok(prefill.includes('entry.q1=Hello'));
   assert.deepEqual(parsePrefillParams(`?${prefill.split('?')[1]}`), { q1: 'Hello' });
+});
+
+test('branch change after Back prunes stale answers from orphaned sections', () => {
+  const rsvp = buildSeedFormDefinition('form-rsvp-prune', 'form-rsvp');
+  // Attend first: sec_details becomes active and gets an answer.
+  const attending = {
+    q_guest: 'Alex',
+    q_attending: 'Yes, I will be there',
+    q_guests_count: '3',
+  };
+  assert.deepEqual(getActiveSectionPath(rsvp, attending), ['sec_1', 'sec_details', 'sec_group']);
+  // Go Back, decline instead: sec_details is orphaned and must be pruned.
+  const declined = pruneStaleAnswers(rsvp, { ...attending, q_attending: 'Sorry, cannot make it', q_note: 'hi' });
+  assert.equal(declined.q_guests_count, undefined);
+  assert.equal(declined.q_note, 'hi');
+  assert.deepEqual(getActiveSectionPath(rsvp, declined), ['sec_1', 'sec_decline']);
+  // Pruned submission validates even though the orphaned section had required fields.
+  assert.equal(validateFormSubmission(rsvp, declined).ok, true);
+});
+
+test('stable sheet column map survives question reorder and rename', () => {
+  const form = buildSeedFormDefinition('sheet-stable', 'form-blank');
+  form.questions.push({
+    id: 'q_second', sectionId: form.sections[0].id, type: 'short_text', title: 'Second',
+    description: '', required: false, shuffleOptions: false,
+  });
+  const colMap = ensureSheetColumnMap(form);
+  const qIds = form.questions.filter((q) => q.type !== 'title_block').map((q) => q.id);
+  assert.ok(qIds.length >= 2);
+  const firstQ = qIds[0];
+  const firstCol = colMap[firstQ];
+
+  // Rename + move the first question to the end.
+  const [moved] = form.questions.splice(form.questions.findIndex((q) => q.id === firstQ), 1);
+  moved.title = 'Renamed question';
+  form.questions.push(moved);
+  form.questionSheetColumns = { ...colMap };
+
+  const headers = buildSheetHeadersByColumn(form, ensureSheetColumnMap(form));
+  assert.equal(headers[firstCol], 'Renamed question');
+
+  // A brand-new question appends after every existing column.
+  form.questions.push({
+    id: 'q_brand_new', sectionId: form.sections[0].id, type: 'short_text', title: 'Brand new',
+    description: '', required: false, shuffleOptions: false,
+  });
+  const remapped = ensureSheetColumnMap(form);
+  assert.ok(remapped.q_brand_new > Math.max(...Object.values(colMap)));
+  assert.equal(remapped[firstQ], firstCol);
+
+  const resp: FormResponse = {
+    id: 'r-sheet', formId: form.docId, submittedAt: 1700000000000, schemaVersion: 1,
+    schemaSnapshot: createSchemaSnapshot(form),
+    answers: { [firstQ]: 'still in my column', q_brand_new: 'appended' },
+  };
+  const row = buildSheetRowByColumn(form, resp, remapped);
+  assert.equal(row[firstCol], 'still in my column');
+  assert.equal(row[remapped.q_brand_new], 'appended');
+});
+
+test('frequently-missed ranking sorts quiz questions by miss rate', () => {
+  const form = buildSeedFormDefinition('missed-rank', 'form-quiz');
+  const mkResp = (id: string, overrides: Record<string, string>): FormResponse => {
+    const answers: Record<string, FormAnswerValue> = {
+      q_quiz_1: 'AVERAGE',
+      q_quiz_2: ['GET', 'PATCH'],
+      q_quiz_3: 'CSV',
+      q_quiz_drop: "Leading apostrophe (')",
+      q_quiz_5: 'To merge concurrent and offline edits deterministically without a central transform lock',
+      q_quiz_6: 'Ctrl+Enter',
+      q_quiz_4: 'Keyboard shortcuts',
+      ...overrides,
+    };
+    return {
+      id, formId: form.docId, submittedAt: 1700000000000, schemaVersion: 1,
+      schemaSnapshot: createSchemaSnapshot(form),
+      answers,
+      grading: gradeFormSubmission(form, answers),
+    };
+  };
+  const summary = computeFormSummary(form, [
+    mkResp('a', { q_quiz_3: 'WRONG' }),
+    mkResp('b', { q_quiz_3: 'WRONG' }),
+    mkResp('c', {}),
+  ]);
+  const ranked = rankFrequentlyMissedQuestions(summary);
+  assert.ok(ranked.length > 0);
+  assert.equal(ranked[0].questionId, 'q_quiz_3');
+  assert.ok(ranked[0].missRate >= ranked[ranked.length - 1].missRate);
+});
+
+test('respondent grading strips feedback when the breakdown is hidden', () => {
+  const quiz = buildSeedFormDefinition('quiz-fb-strip', 'form-quiz');
+  const grading = gradeFormSubmission(quiz, { q_quiz_1: 'WRONG' });
+  quiz.settings.showMissedQuestions = false;
+  quiz.settings.showCorrectAnswers = false;
+  const respondent = stripPrivateGradingForRespondent(quiz, grading);
+  assert.ok(respondent);
+  for (const item of Object.values(respondent.items)) {
+    assert.equal(item.feedback, undefined);
+    assert.equal(item.feedbackUrl, undefined);
+    assert.equal(item.correctAnswers, undefined);
+    assert.equal(item.isCorrect, null);
+  }
 });
 

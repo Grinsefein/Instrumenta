@@ -157,10 +157,10 @@ export function sanitizePublicForm(
     mediaUrl: q.mediaUrl ?? null,
     mediaCaption: q.mediaCaption,
     validation: q.validation ? { ...q.validation } : undefined,
-    points:
-      !isContentBlockType(q.type) && def.settings.isQuiz && def.settings.showPointValues
-        ? Math.max(0, Number(q.quiz?.points ?? 0))
-        : undefined,
+    // Zero-leakage: point values never appear in the public schema. They are
+    // only returned in the server-graded submission result when the author
+    // enabled `showPointValues`.
+    points: undefined,
   }));
 
   return {
@@ -783,6 +783,47 @@ export function getReachableSectionIds(
   return visited;
 }
 
+/**
+ * The respondent's active section path: the deterministic chain of sections
+ * reached from Section 1 given the current answers (e.g. ['s1', 's3']).
+ * Equivalent to the traversal `getReachableSectionIds` performs.
+ */
+export function getActiveSectionPath(
+  def: Pick<FormDefinition, 'sections' | 'questions'>,
+  answers: Record<string, FormAnswerValue>,
+): string[] {
+  return getReachableSectionIds(def, answers);
+}
+
+/**
+ * Drop every answer whose question lives outside the active section path.
+ * Used after Back + branch change so orphaned sections never leak stale
+ * (possibly required) answers into validation or submission.
+ */
+export function pruneAnswersForActivePath(
+  def: Pick<FormDefinition, 'sections' | 'questions'>,
+  answers: Record<string, FormAnswerValue>,
+  activePath?: string[],
+): Record<string, FormAnswerValue> {
+  const path = activePath ?? getActiveSectionPath(def, answers);
+  const active = new Set(path);
+  const sectionByQuestion = new Map(def.questions.map((q) => [q.id, q.sectionId]));
+  const out: Record<string, FormAnswerValue> = {};
+  for (const [qid, val] of Object.entries(answers)) {
+    const secId = sectionByQuestion.get(qid);
+    if (secId !== undefined && !active.has(secId)) continue;
+    out[qid] = val;
+  }
+  return out;
+}
+
+export function pruneStaleAnswers(
+  def: Pick<FormDefinition, 'sections' | 'questions'>,
+  answers: Record<string, FormAnswerValue>,
+): Record<string, FormAnswerValue> {
+  return pruneAnswersForActivePath(def, answers);
+}
+
 export function validateFormSubmission(
   def: FormDefinition,
   rawAnswers: Record<string, unknown>,
@@ -945,6 +986,9 @@ export function stripPrivateGradingForRespondent(
   const showPoints = def.settings.showPointValues;
   const showCorrect = def.settings.showCorrectAnswers;
   const showMissed = def.settings.showMissedQuestions;
+  // Author feedback (which may literally restate the answer key) is part of
+  // the missed/correct breakdown: only release it when that breakdown is on.
+  const showFeedback = showMissed || showCorrect;
 
   for (const [qid, item] of Object.entries(grading.items)) {
     items[qid] = {
@@ -952,8 +996,8 @@ export function stripPrivateGradingForRespondent(
       earnedPoints: showPoints ? item.earnedPoints : 0,
       maxPoints: showPoints ? item.maxPoints : 0,
       isCorrect: showMissed ? item.isCorrect : null,
-      feedback: item.feedback,
-      feedbackUrl: item.feedbackUrl,
+      feedback: showFeedback ? item.feedback : undefined,
+      feedbackUrl: showFeedback ? item.feedbackUrl : undefined,
       correctAnswers: showCorrect ? item.correctAnswers : undefined,
     };
   }
@@ -1037,8 +1081,10 @@ export function computeFormSummary(
           qSum.answeredCount++;
           counts.set(val, (counts.get(val) ?? 0) + 1);
         }
-        const earned = r.grading?.items[q.id]?.earnedPoints;
-        if (typeof earned === 'number') earnedList.push(earned);
+        const graded = r.grading?.items[q.id];
+        // Pending manual-review items (isCorrect === null) are not scored yet
+        // and must not drag the average to zero.
+        if (graded && graded.isCorrect !== null && typeof graded.earnedPoints === 'number') earnedList.push(graded.earnedPoints);
       }
       const denom = Math.max(1, qSum.answeredCount);
       qSum.optionCounts = Array.from(counts.entries()).map(([label, count]) => ({
@@ -1057,8 +1103,10 @@ export function computeFormSummary(
           qSum.answeredCount++;
           counts.set(val, (counts.get(val) ?? 0) + 1);
         }
-        const earned = r.grading?.items[q.id]?.earnedPoints;
-        if (typeof earned === 'number') earnedList.push(earned);
+        const graded = r.grading?.items[q.id];
+        // Pending manual-review items (isCorrect === null) are not scored yet
+        // and must not drag the average to zero.
+        if (graded && graded.isCorrect !== null && typeof graded.earnedPoints === 'number') earnedList.push(graded.earnedPoints);
       }
       qSum.scaleCounts = Array.from(counts.entries()).map(([value, count]) => ({ value, count }));
     } else if (isGridType(q.type)) {
@@ -1072,6 +1120,8 @@ export function computeFormSummary(
       }
       for (const r of responses) {
         const val = r.answers[q.id];
+        const graded = r.grading?.items[q.id];
+        if (graded && graded.isCorrect !== null && typeof graded.earnedPoints === 'number') earnedList.push(graded.earnedPoints);
         if (val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0) {
           qSum.answeredCount++;
           for (const [row, v] of Object.entries(val)) {
@@ -1099,8 +1149,10 @@ export function computeFormSummary(
             email: r.respondentEmail,
           });
         }
-        const earned = r.grading?.items[q.id]?.earnedPoints;
-        if (typeof earned === 'number') earnedList.push(earned);
+        const graded = r.grading?.items[q.id];
+        // Pending manual-review items (isCorrect === null) are not scored yet
+        // and must not drag the average to zero.
+        if (graded && graded.isCorrect !== null && typeof graded.earnedPoints === 'number') earnedList.push(graded.earnedPoints);
       }
       qSum.textAnswers = texts;
     }
@@ -1167,6 +1219,113 @@ export function buildSheetRowFromResponse(def: FormDefinition, response: FormRes
     row.push(formatAnswerValue(response.answers[q.id]));
   }
   return row;
+}
+
+/** Number of fixed prefix columns (Timestamp / Email? / Score?) before question columns. */
+export function sheetPrefixColumnCount(def: FormDefinition): number {
+  let n = 1;
+  if (def.settings.collectEmail) n += 1;
+  if (def.settings.isQuiz) n += 1;
+  return n;
+}
+
+/**
+ * Stable Form -> Sheet column map. Existing questionId -> column assignments
+ * are kept verbatim (including deleted questions, whose columns stay
+ * reserved); only never-seen questions are appended after the highest used
+ * column. Reordering or renaming questions therefore never moves data.
+ */
+export function ensureSheetColumnMap(def: FormDefinition): Record<string, number> {
+  const map: Record<string, number> = { ...(def.questionSheetColumns ?? {}) };
+  const used = new Set<number>();
+  for (const [qid, col] of Object.entries(map)) {
+    if (!Number.isInteger(col) || col < 0 || used.has(col)) {
+      delete map[qid];
+    } else {
+      used.add(col);
+    }
+  }
+  let next = Math.max(sheetPrefixColumnCount(def), used.size > 0 ? Math.max(...used) + 1 : 0);
+  for (const q of def.questions) {
+    if (isContentBlockType(q.type)) continue;
+    if (map[q.id] === undefined) {
+      map[q.id] = next;
+      next += 1;
+    }
+  }
+  return map;
+}
+
+export function buildSheetHeadersByColumn(
+  def: FormDefinition,
+  columnMap: Record<string, number>,
+  archivedTitles?: Record<string, string>,
+): string[] {
+  const prefix = buildSheetHeaders(def).slice(0, sheetPrefixColumnCount(def));
+  const maxCol = Math.max(prefix.length - 1, ...Object.values(columnMap), -1);
+  const headers: string[] = new Array(maxCol + 1).fill('');
+  prefix.forEach((h, i) => {
+    headers[i] = h;
+  });
+  for (const [qid, col] of Object.entries(columnMap)) {
+    const q = def.questions.find((qq) => qq.id === qid);
+    headers[col] = q ? q.title || 'Untitled question' : archivedTitles?.[qid] || '(removed question)';
+  }
+  return headers;
+}
+
+export function buildSheetRowByColumn(
+  def: FormDefinition,
+  response: FormResponse,
+  columnMap: Record<string, number>,
+): string[] {
+  const maxCol = Math.max(sheetPrefixColumnCount(def) - 1, ...Object.values(columnMap), -1);
+  const row: string[] = new Array(maxCol + 1).fill('');
+  const base = buildSheetRowFromResponse(def, response);
+  base.slice(0, sheetPrefixColumnCount(def)).forEach((v, i) => {
+    row[i] = v;
+  });
+  for (const q of def.questions) {
+    if (isContentBlockType(q.type)) continue;
+    const col = columnMap[q.id];
+    if (col !== undefined) row[col] = formatAnswerValue(response.answers[q.id]);
+  }
+  // Historical answers for since-deleted questions keep their reserved column.
+  for (const [qid, col] of Object.entries(columnMap)) {
+    if (!def.questions.some((qq) => qq.id === qid)) {
+      row[col] = formatAnswerValue(response.answers[qid]);
+    }
+  }
+  return row;
+}
+
+export interface FrequentlyMissedQuestion {
+  questionId: string;
+  title: string;
+  maxPoints: number;
+  averageEarned: number;
+  percentCorrect: number; // 0..100 of average earned vs max points
+  missRate: number; // 0..100
+}
+
+/** Quiz questions ranked by miss rate (worst first) from a computed summary. */
+export function rankFrequentlyMissedQuestions(summary: FormSummary): FrequentlyMissedQuestion[] {
+  return summary.questions
+    .filter((q) => (q.points ?? 0) > 0 && q.averageEarned !== null && q.averageEarned !== undefined)
+    .map((q) => {
+      const maxPoints = q.points ?? 0;
+      const averageEarned = q.averageEarned ?? 0;
+      const percentCorrect = maxPoints > 0 ? Math.round((averageEarned / maxPoints) * 100) : 100;
+      return {
+        questionId: q.questionId,
+        title: q.title,
+        maxPoints,
+        averageEarned,
+        percentCorrect,
+        missRate: 100 - percentCorrect,
+      };
+    })
+    .sort((a, b) => b.missRate - a.missRate || b.averageEarned - a.averageEarned);
 }
 
 export function buildFormCsv(def: FormDefinition, responses: FormResponse[]): string {

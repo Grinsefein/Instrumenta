@@ -27,6 +27,47 @@ export interface DomPaginationResult {
   signature: string;
 }
 
+export interface DomPaginationCacheEntry {
+  sig: string;
+  from: number;
+  to: number;
+  decos: NodeDecorationEntry[];
+  spacers: LineSpacerEntry[];
+  endShiftY: number;
+  endHighestPage: number;
+  endMaxBottomY: number;
+  endForceNextPage: boolean;
+  endPendingTargetPage: number;
+}
+
+export interface DomPaginationCache {
+  metaKey: string;
+  blocks: Map<number, DomPaginationCacheEntry>;
+  states: Map<number, { shiftY: number; forceNextPage: boolean; pendingTargetPage: number }>;
+  lastSignature: string;
+  prevSignature: string;
+  lastResult: DomPaginationResult | null;
+}
+
+export function createDomPaginationCache(): DomPaginationCache {
+  return {
+    metaKey: '',
+    blocks: new Map(),
+    states: new Map(),
+    lastSignature: '',
+    prevSignature: '',
+    lastResult: null,
+  };
+}
+
+function hashBlockText(text: string): string {
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) {
+    h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  }
+  return `${text.length}:${h}`;
+}
+
 function getNumericMargin(el: Element, prop: 'marginTop' | 'marginBottom'): number {
   const val = Number.parseFloat(window.getComputedStyle(el)[prop]);
   return Number.isFinite(val) && val > 0 ? val : 0;
@@ -266,6 +307,7 @@ function findOversizedBlockLineSpacers(
 
   let addedShift = 0;
   let activePage = getPageIndexForY(anchors[0].top, options);
+  let segmentStart = 0;
 
   for (let i = 1; i < anchors.length; i++) {
     const a = anchors[i];
@@ -273,17 +315,29 @@ function findOversizedBlockLineSpacers(
     const bounds = getPageBounds(activePage, options);
 
     if (shiftedBottom > bounds.contentBottom - BREAK_TOLERANCE_PX) {
+      // Widow/orphan guard (min 2 lines each side): a lone last line carries
+      // one more line with it; a segment with <2 lines on the page is pushed
+      // wholesale to the next page instead of stranding its first line.
+      let breakIdx = i;
+      const isLastLine = i === anchors.length - 1;
+      if (isLastLine && i - 1 - segmentStart >= 2) {
+        breakIdx = i - 1;
+      } else if (i - segmentStart < 2 && anchors[segmentStart].top + addedShift > bounds.contentTop + 4) {
+        breakIdx = segmentStart;
+      }
+      const anchor = anchors[breakIdx];
       const nextPage = activePage + 1;
       const nextBounds = getPageBounds(nextPage, options);
-      const shiftedTop = a.top + addedShift;
+      const shiftedTop = anchor.top + addedShift;
       const spacerHeight = Math.max(0, Math.ceil(nextBounds.contentTop - shiftedTop));
 
       try {
-        const pos = editor.view.posAtDOM(a.node, a.offset);
+        const pos = editor.view.posAtDOM(anchor.node, anchor.offset);
         if (spacerHeight > 0 && pos > 0 && pos < editor.state.doc.content.size) {
           entries.push({ pos, heightPx: spacerHeight });
           addedShift += spacerHeight;
           activePage = nextPage;
+          segmentStart = breakIdx;
         }
       } catch {
         // Ignore unmapped DOM positions
@@ -324,6 +378,7 @@ export function applyDomPagination(
     marginTopPx?: number;
     marginBottomPx?: number;
     gapPx?: number;
+    cache?: DomPaginationCache;
   }
 ): DomPaginationResult | null {
   if (!editor) return null;
@@ -351,6 +406,59 @@ export function applyDomPagination(
   const children = Array.from(pm.children) as HTMLElement[];
   const topRanges = getTopLevelNodeRanges(editor);
 
+  // ---- Phase 1: measure reads only (natural geometry, decorations cleared).
+  // One rect read per top-level block; subtree walks happen lazily only for
+  // blocks at/after the first dirty index during placement below.
+  const cache = options.cache ?? null;
+  const metaKey = `${options.pageSize}:${options.pageHeightPx}x${options.pageWidthPx}:${opts.marginTopPx ?? PAGE_MARGIN_TOP_PX}:${opts.marginBottomPx ?? PAGE_MARGIN_BOTTOM_PX}:${opts.gapPx ?? PAGE_GAP_PX}`;
+  if (cache && cache.metaKey !== metaKey) {
+    cache.metaKey = metaKey;
+    cache.blocks.clear();
+    cache.states.clear();
+    cache.lastSignature = '';
+    cache.prevSignature = '';
+    cache.lastResult = null;
+  }
+
+  interface BlockMeasure {
+    top: number;
+    bottom: number;
+    height: number;
+    marginTop: number;
+    marginBottom: number;
+    sig: string;
+  }
+  const measures: BlockMeasure[] = children.map((el) => {
+    const rect = el.getBoundingClientRect();
+    let mediaSig = '';
+    if (el.tagName === 'IMG' || el.querySelector('img,video')) {
+      const media = el.tagName === 'IMG' ? el : el.querySelector('img,video');
+      mediaSig = `|m:${media?.getAttribute('src')?.slice(0, 48) ?? ''}:${(media as HTMLElement | null)?.offsetHeight ?? 0}`;
+    }
+    return {
+      top: rect.top - paperTop,
+      bottom: rect.bottom - paperTop,
+      height: rect.height,
+      marginTop: getNumericMargin(el, 'marginTop'),
+      marginBottom: getNumericMargin(el, 'marginBottom'),
+      sig: `${el.tagName}|${el.childElementCount}|${Math.round(rect.height)}|${hashBlockText(el.textContent ?? '')}${mediaSig}`,
+    };
+  });
+
+  // First dirty block: prefix blocks keep identical sigs, so their recorded
+  // decorations replay verbatim and no subtree measurement is needed for them.
+  let dirtyIndex = 0;
+  if (cache) {
+    dirtyIndex = measures.length;
+    for (let i = 0; i < measures.length; i++) {
+      if (cache.blocks.get(i)?.sig !== measures[i].sig) {
+        dirtyIndex = i;
+        break;
+      }
+    }
+  }
+  let stabilized = dirtyIndex >= measures.length;
+
   const nodeDecos: NodeDecorationEntry[] = [];
   const lineSpacers: LineSpacerEntry[] = [];
 
@@ -370,20 +478,71 @@ export function applyDomPagination(
     const el = children[i];
     const range = topRanges[i] ?? getNodeRangeForDom(editor, el);
     const isPageBreak = el.getAttribute('data-type') === 'page-break';
+    const measure = measures[i];
+    const stateAtStart = { shiftY, forceNextPage: forceNextPageFromBreak, pendingTargetPage: pendingBreakTargetPage };
+    const blockDecoStart = nodeDecos.length;
+    const blockSpacerStart = lineSpacers.length;
+
+    const recordEntry = () => {
+      if (!cache || !range) return;
+      cache.blocks.set(i, {
+        sig: measure.sig,
+        from: range.from,
+        to: range.to,
+        decos: nodeDecos.slice(blockDecoStart),
+        spacers: lineSpacers.slice(blockSpacerStart),
+        endShiftY: shiftY,
+        endHighestPage: highestPage,
+        endMaxBottomY: maxContentBottomY,
+        endForceNextPage: forceNextPageFromBreak,
+        endPendingTargetPage: pendingBreakTargetPage,
+      });
+      cache.states.set(i, stateAtStart);
+    };
+
+    // Early-stop stabilization: once the incoming state matches the previous
+    // pass at this index, the remaining placements are deterministic replays.
+    if (!stabilized && cache && i > dirtyIndex) {
+      const prevState = cache.states.get(i);
+      if (
+        prevState &&
+        prevState.shiftY === shiftY &&
+        prevState.forceNextPage === forceNextPageFromBreak &&
+        prevState.pendingTargetPage === pendingBreakTargetPage
+      ) {
+        stabilized = true;
+      }
+    }
+
+    const cachedEntry = cache?.blocks.get(i);
+    if (cache && cachedEntry && cachedEntry.sig === measure.sig && (i < dirtyIndex || stabilized)) {
+      const posDelta = (range?.from ?? cachedEntry.from) - cachedEntry.from;
+      for (const deco of cachedEntry.decos) {
+        nodeDecos.push({ from: deco.from + posDelta, to: deco.to + posDelta, attrs: deco.attrs });
+      }
+      for (const spacer of cachedEntry.spacers) {
+        lineSpacers.push({ pos: spacer.pos + posDelta, heightPx: spacer.heightPx });
+      }
+      shiftY = cachedEntry.endShiftY;
+      highestPage = Math.max(highestPage, cachedEntry.endHighestPage);
+      maxContentBottomY = Math.max(maxContentBottomY, cachedEntry.endMaxBottomY);
+      forceNextPageFromBreak = cachedEntry.endForceNextPage;
+      pendingBreakTargetPage = cachedEntry.endPendingTargetPage;
+      continue;
+    }
 
     const rect = el.getBoundingClientRect();
-    const natTop = rect.top - paperTop;
-    const natBottom = rect.bottom - paperTop;
-    const height = rect.height;
+    const natTop = measure.top;
+    const natBottom = measure.bottom;
+    const height = measure.height;
 
-    const prevEl = i > 0 ? children[i - 1] : null;
-    const prevElBottom = prevEl
-      ? prevEl.getBoundingClientRect().bottom - paperTop + shiftY
+    const prevElBottom = i > 0
+      ? measures[i - 1].bottom + shiftY
       : (opts.marginTopPx ?? PAGE_MARGIN_TOP_PX);
 
     // Note: in flex-column ProseMirror, natural gap between prevEl.bottom and el.top is prevMB + elMT
-    const cssMarginTop = getNumericMargin(el, 'marginTop');
-    const prevCssMarginBottom = prevEl ? getNumericMargin(prevEl, 'marginBottom') : 0;
+    const cssMarginTop = measure.marginTop;
+    const prevCssMarginBottom = i > 0 ? measures[i - 1].marginBottom : 0;
 
     if (isPageBreak) {
       pushNodeStyle(range, { style: 'margin-top: 0px;', 'data-page-spacer': '1' });
@@ -393,6 +552,7 @@ export function applyDomPagination(
       pendingBreakTargetPage = brPage + 1;
       forceNextPageFromBreak = true;
       highestPage = Math.max(highestPage, pendingBreakTargetPage);
+      recordEntry();
       continue;
     }
 
@@ -581,11 +741,30 @@ export function applyDomPagination(
 
     if (curBottom > maxContentBottomY) maxContentBottomY = curBottom;
     highestPage = Math.max(highestPage, getPageIndexForY(Math.max(curTop, curBottom - 2), opts));
+    recordEntry();
   }
 
   const pageCount = Math.max(1, highestPage + 1);
   const decoSig = buildNodeDecoKey(nodeDecos, lineSpacers);
   const signature = `${options.pageSize}:${options.pageHeightPx}:${options.pageWidthPx}:${pageCount}:${Math.round(maxContentBottomY)}:${decoSig}`;
+
+  const result: DomPaginationResult = {
+    pageCount,
+    lineSpacers,
+    signature,
+  };
+
+  // Oscillation cycle guard (A-B-A signatures): if this pass reproduces the
+  // signature from two passes ago, the layout is flip-flopping (e.g. a tall
+  // block anchoring itself across the boundary). Lock the previous pass.
+  if (cache && cache.lastResult && signature === cache.prevSignature && signature !== cache.lastSignature) {
+    return cache.lastResult;
+  }
+  if (cache) {
+    cache.prevSignature = cache.lastSignature;
+    cache.lastSignature = signature;
+    cache.lastResult = result;
+  }
 
   dispatchDecorations(editor, {
     nodes: nodeDecos,
@@ -593,9 +772,5 @@ export function applyDomPagination(
     signature,
   });
 
-  return {
-    pageCount,
-    lineSpacers,
-    signature,
-  };
+  return result;
 }

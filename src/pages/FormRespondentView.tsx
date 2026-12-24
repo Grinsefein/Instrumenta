@@ -23,10 +23,12 @@ import {
   SUBMIT_SENTINEL,
   buildPrefillUrl,
   formatAnswerValue,
+  getActiveSectionPath,
   getReachableSectionIds,
   isContentBlockType,
   isValidEmail,
   parsePrefillParams,
+  pruneStaleAnswers,
   resolveNextSectionId,
   validateFormAnswer,
 } from '../lib/forms/engine';
@@ -44,22 +46,80 @@ interface FormRespondentViewProps {
 }
 
 const TOKEN_STORAGE_KEY = 'workdesk_form_respondent_tok_v1';
+const DRAFT_STORAGE_PREFIX = 'workdesk_form_draft_v1';
 
-function getOrCreateRespondentToken(): string {
+function mintRespondentToken(): string {
   try {
-    const existing = localStorage.getItem(TOKEN_STORAGE_KEY);
-    if (existing && existing.length >= 16) return existing;
     const raw =
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID().replace(/-/g, '')
         : Array.from(crypto.getRandomValues(new Uint8Array(16)))
             .map((b) => b.toString(16).padStart(2, '0'))
             .join('');
-    const tok = `ft_${raw}`;
-    localStorage.setItem(TOKEN_STORAGE_KEY, tok);
-    return tok;
+    return `ft_${raw}`;
   } catch {
     return '';
+  }
+}
+
+/** Read (never eagerly persist) the respondent token; persistence is decided
+ * once the form's disableAutosave setting is known (kiosk mode). */
+function getOrCreateRespondentToken(): string {
+  try {
+    const existing = localStorage.getItem(TOKEN_STORAGE_KEY);
+    if (existing && existing.length >= 16) return existing;
+  } catch {
+    // fall through to an in-memory token
+  }
+  return mintRespondentToken();
+}
+
+function persistRespondentToken(token: string): void {
+  try {
+    if (token) localStorage.setItem(TOKEN_STORAGE_KEY, token);
+  } catch {
+    // storage may be unavailable; the in-memory token still works this session
+  }
+}
+
+function clearPersistedRespondentToken(): void {
+  try {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function formDraftKey(formId: string, publishedVersion?: number | null): string {
+  return `${DRAFT_STORAGE_PREFIX}:${formId}:${publishedVersion ?? 'live'}`;
+}
+
+interface StoredFormDraft {
+  answers: Record<string, FormAnswerValue>;
+  email: string;
+  sectionId: string | null;
+  savedAt: number;
+}
+
+function readFormDraft(key: string): StoredFormDraft | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredFormDraft;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.answers !== 'object' || parsed.answers === null) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function clearFormDraft(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // ignore
   }
 }
 
@@ -99,9 +159,16 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
   const [copiedPrefill, setCopiedPrefill] = useState(false);
   const [shuffleSeed] = useState(() => Math.floor(Math.random() * 100000));
   const [otherDrafts, setOtherDrafts] = useState<Record<string, string>>({});
+  const [uploadedFiles, setUploadedFiles] = useState<Record<string, { id: string; name: string; size: number }[]>>({});
+  const [uploadingQuestionId, setUploadingQuestionId] = useState<string | null>(null);
 
-  const respondentToken = useMemo(() => getOrCreateRespondentToken(), []);
+  const [respondentToken, setRespondentToken] = useState<string>(() => getOrCreateRespondentToken());
   const resolvedDocId = form?.docId ?? docId ?? '';
+  const disableAutosave = Boolean(form?.settings.disableAutosave);
+  const draftKey = useMemo(
+    () => (resolvedDocId ? formDraftKey(resolvedDocId, form?.publishedVersion ?? null) : ''),
+    [resolvedDocId, form?.publishedVersion],
+  );
 
   const loadPublicForm = useCallback(async () => {
     setLoading(true);
@@ -120,6 +187,28 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
       const data = (await res.json()) as { form: PublicFormDefinition };
       setForm(data.form);
       setCurrentSectionId(data.form.sections[0]?.id ?? null);
+      // Draft restore (skipped entirely in kiosk/disableAutosave mode and in
+      // prefill mode). Explicit prefill values win over the saved draft.
+      const key = formDraftKey(data.form.docId, data.form.publishedVersion ?? null);
+      if (!data.form.settings.disableAutosave && !isPrefillMode) {
+        const draft = readFormDraft(key);
+        if (draft) {
+          const merged = pruneStaleAnswers(data.form, { ...draft.answers, ...parsePrefillParams(window.location.search) });
+          setAnswers(merged);
+          if (draft.email) setEmail(draft.email);
+          if (draft.sectionId && data.form.sections.some((s) => s.id === draft.sectionId)) {
+            const pathToSection = getActiveSectionPath(data.form, merged);
+            const idx = pathToSection.indexOf(draft.sectionId);
+            if (idx > 0) {
+              setHistory(pathToSection.slice(0, idx));
+              setCurrentSectionId(draft.sectionId);
+            }
+          }
+        }
+      } else if (data.form.settings.disableAutosave) {
+        // Kiosk mode: make sure no previous respondent's draft survives.
+        clearFormDraft(key);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load form.');
     } finally {
@@ -130,6 +219,40 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
   useEffect(() => {
     void loadPublicForm();
   }, [loadPublicForm]);
+
+  // Kiosk mode (disableAutosave): never persist the respondent token or any
+  // draft locally; rotate to a fresh in-memory token so the next respondent
+  // on a shared machine starts clean. Otherwise persist the token normally.
+  useEffect(() => {
+    if (!form) return;
+    if (disableAutosave) {
+      clearPersistedRespondentToken();
+      if (draftKey) clearFormDraft(draftKey);
+      setRespondentToken((prev) => {
+        let persisted: string | null = null;
+        try { persisted = localStorage.getItem(TOKEN_STORAGE_KEY); } catch { /* noop */ }
+        return prev === persisted ? mintRespondentToken() : prev;
+      });
+    } else {
+      persistRespondentToken(respondentToken);
+    }
+    // Runs once per form/settings combination, not on every form reload.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form?.docId, disableAutosave]);
+
+  // Debounced local draft autosave — bypassed completely when disabled.
+  useEffect(() => {
+    if (!form || disableAutosave || isPrefillMode || result || !draftKey) return;
+    const timer = window.setTimeout(() => {
+      try {
+        const draft: StoredFormDraft = { answers, email, sectionId: currentSectionId, savedAt: Date.now() };
+        localStorage.setItem(draftKey, JSON.stringify(draft));
+      } catch {
+        // storage full/blocked — submission still works without a draft
+      }
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [answers, email, currentSectionId, form, disableAutosave, isPrefillMode, result, draftKey]);
 
   const sectionIndex = useMemo(() => {
     if (!form || !currentSectionId) return 0;
@@ -151,18 +274,37 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
     });
   }, [form, currentSection, shuffleSeed, sectionIndex]);
 
+  // Answers pruned to the respondent's active section path. Changing an
+  // answer (after going Back) can orphan whole sections; their answers are
+  // dropped here so they can never fail required-validation or be submitted.
+  const prunedAnswers = useMemo(() => {
+    if (!form) return answers;
+    return pruneStaleAnswers(form, answers);
+  }, [form, answers]);
+
   const nextTarget = useMemo(() => {
     if (!form || !currentSection) return SUBMIT_SENTINEL;
-    return resolveNextSectionId(form, currentSection.id, answers);
-  }, [form, currentSection, answers]);
+    return resolveNextSectionId(form, currentSection.id, prunedAnswers);
+  }, [form, currentSection, prunedAnswers]);
 
   const reachablePath = useMemo(() => {
     if (!form) return [];
-    return getReachableSectionIds(form, answers);
-  }, [form, answers]);
+    return getReachableSectionIds(form, prunedAnswers);
+  }, [form, prunedAnswers]);
+
+  // Active navigation stack, e.g. ['s1', 's3'] — history plus the current page.
+  const sectionStack = useMemo(
+    () => (currentSectionId ? [...history, currentSectionId] : [...history]),
+    [history, currentSectionId],
+  );
 
   const setAnswer = (qid: string, val: FormAnswerValue) => {
-    setAnswers((prev) => ({ ...prev, [qid]: val }));
+    setAnswers((prev) => {
+      const next = { ...prev, [qid]: val };
+      // Prune immediately: if this change re-routes branching, answers from
+      // sections that are no longer on the active path are discarded.
+      return form ? pruneStaleAnswers(form, next) : next;
+    });
     setFieldErrors((prev) => {
       if (!prev[qid]) return prev;
       const copy = { ...prev };
@@ -171,14 +313,14 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
     });
   };
 
-  const validateCurrentSection = (): boolean => {
+  const validateCurrentSection = (sourceAnswers: Record<string, FormAnswerValue> = prunedAnswers): boolean => {
     if (!form || !currentSection) return true;
     const errors: Record<string, string> = {};
     if (sectionIndex === 0 && form.settings.collectEmail && !isPrefillMode && !isValidEmail(email)) {
       errors.__email = 'Please enter a valid email address.';
     }
     for (const q of sectionQuestions) {
-      const check = validateFormAnswer(q, answers[q.id]);
+      const check = validateFormAnswer(q, sourceAnswers[q.id]);
       if (!check.ok) errors[q.id] = check.error ?? 'Invalid response.';
     }
     setFieldErrors(errors);
@@ -192,10 +334,14 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
   };
 
   const handleNext = () => {
-    if (!validateCurrentSection() || !currentSection) return;
-    if (nextTarget !== SUBMIT_SENTINEL) {
+    if (!form || !currentSection) return;
+    const pruned = pruneStaleAnswers(form, answers);
+    setAnswers(pruned);
+    if (!validateCurrentSection(pruned)) return;
+    const target = resolveNextSectionId(form, currentSection.id, pruned);
+    if (target !== SUBMIT_SENTINEL) {
       setHistory((h) => [...h, currentSection.id]);
-      setCurrentSectionId(nextTarget);
+      setCurrentSectionId(target);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   };
@@ -211,9 +357,17 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form || isPrefillMode) return;
-    if (!validateCurrentSection()) return;
+    // Final prune before validation/submission: only answers on the active
+    // section path are validated and sent.
+    const pruned = pruneStaleAnswers(form, answers);
+    setAnswers(pruned);
+    if (uploadingQuestionId) {
+      showSnackbar({ message: 'Please wait for uploads to finish.', tone: 'error' });
+      return;
+    }
+    if (!validateCurrentSection(pruned)) return;
 
-    if (nextTarget !== SUBMIT_SENTINEL) {
+    if (resolveNextSectionId(form, currentSectionId ?? '', pruned) !== SUBMIT_SENTINEL) {
       handleNext();
       return;
     }
@@ -232,7 +386,7 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
         },
         body: JSON.stringify({
           respondentEmail: email.trim() || undefined,
-          answers,
+          answers: pruned,
         }),
       });
       const data = await res.json();
@@ -245,6 +399,7 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
       }
       setResult(data as FormSubmissionResult);
       setEditingResponseId(null);
+      if (draftKey) clearFormDraft(draftKey);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch {
       showSnackbar({ message: 'Unable to reach server. Please try again.', tone: 'error' });
@@ -271,10 +426,60 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
     setEmail('');
     setFieldErrors({});
     setHistory([]);
+    setUploadedFiles({});
     setResult(null);
     setEditingResponseId(null);
+    if (draftKey) clearFormDraft(draftKey);
     setCurrentSectionId(form?.sections[0]?.id ?? null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleFileSelection = async (q: PublicFormQuestion, files: File[]) => {
+    if (files.length === 0) return;
+    const maxFiles = q.fileUpload?.maxFiles ?? 1;
+    const maxBytes = (q.fileUpload?.maxSizeMb ?? 10) * 1024 * 1024;
+    const valid = files.filter((f) => f.size <= maxBytes).slice(0, maxFiles);
+    if (valid.length < files.length) {
+      showSnackbar({
+        message: `Max ${maxFiles} file(s), up to ${q.fileUpload?.maxSizeMb ?? 10} MB each.`,
+        tone: 'error',
+      });
+    }
+    if (valid.length === 0) return;
+    setUploadingQuestionId(q.id);
+    try {
+      const uploaded: { id: string; name: string; size: number }[] = [];
+      for (const file of valid) {
+        const res = await apiFetch(
+          `/api/forms/${encodeURIComponent(resolvedDocId)}/questions/${encodeURIComponent(q.id)}/files?name=${encodeURIComponent(file.name)}`,
+          {
+            method: 'PUT',
+            headers: {
+              ...(respondentToken ? { 'X-Form-Respondent-Token': respondentToken } : {}),
+              'Content-Type': file.type || 'application/octet-stream',
+            },
+            body: file,
+          },
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          file?: { id: string; name: string; size: number };
+        };
+        if (!res.ok || !data.file) {
+          showSnackbar({ message: data.error ?? 'Upload failed. Please try again.', tone: 'error' });
+          return;
+        }
+        uploaded.push(data.file);
+      }
+      setUploadedFiles((prev) => ({ ...prev, [q.id]: uploaded }));
+      const formatOne = (f: { name: string; size: number }) =>
+        `${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB)`;
+      setAnswer(q.id, maxFiles === 1 ? formatOne(uploaded[0]) : uploaded.map(formatOne));
+    } catch {
+      showSnackbar({ message: 'Unable to reach server. Upload failed.', tone: 'error' });
+    } finally {
+      setUploadingQuestionId(null);
+    }
   };
 
   if (loading) {
@@ -409,7 +614,9 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
                     type="button"
                     onClick={() => {
                       setEditingResponseId(result.responseId);
+                      setUploadedFiles({});
                       setResult(null);
+                      setHistory([]);
                       setCurrentSectionId(form.sections[0]?.id ?? null);
                     }}
                     className="font-medium hover:underline cursor-pointer"
@@ -565,7 +772,7 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
         </div>
       )}
 
-      <form onSubmit={handleSubmit} className="max-w-[640px] mx-auto px-3 pt-5 space-y-3.5" noValidate>
+      <form onSubmit={handleSubmit} data-active-section-path={sectionStack.join(',')} className="max-w-[640px] mx-auto px-3 pt-5 space-y-3.5" noValidate>
         {/* Header Card */}
         <div className="bg-white rounded-[8px] border border-[#DADCE0] overflow-hidden">
           <FormBanner
@@ -750,41 +957,34 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
                 <div className="space-y-2">
                   <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#DADCE0] bg-[#FAFAFC] hover:bg-[#F1F3F4] text-[13.5px] font-medium cursor-pointer transition-colors" style={{ color: primary }}>
                     <FileUp className="w-4 h-4" />
-                    <span>Add file</span>
+                    <span>{uploadingQuestionId === q.id ? 'Uploading…' : 'Add file'}</span>
                     <input
                       type="file"
                       multiple={(q.fileUpload?.maxFiles ?? 1) > 1}
+                      disabled={uploadingQuestionId === q.id}
                       className="hidden"
                       onChange={(e) => {
-                        const files = Array.from(e.target.files ?? []);
-                        const maxFiles = q.fileUpload?.maxFiles ?? 1;
-                        const maxBytes = (q.fileUpload?.maxSizeMb ?? 10) * 1024 * 1024;
-                        const valid = files.filter((f) => f.size <= maxBytes).slice(0, maxFiles);
-                        if (valid.length < files.length) {
-                          showSnackbar({
-                            message: `Max ${maxFiles} file(s), up to ${q.fileUpload?.maxSizeMb ?? 10} MB each.`,
-                            tone: 'error',
-                          });
-                        }
-                        if (valid.length > 0) {
-                          setAnswer(
-                            q.id,
-                            maxFiles === 1
-                              ? `${valid[0].name} (${Math.max(1, Math.round(valid[0].size / 1024))} KB)`
-                              : valid.map((f) => `${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB)`),
-                          );
-                        }
+                        void handleFileSelection(q, Array.from(e.target.files ?? []));
+                        e.target.value = '';
                       }}
                     />
                   </label>
                   <p className="text-[11.5px] text-[#5F6368]">
                     Allowed: {(q.fileUpload?.allowedTypes ?? ['any']).join(', ').toUpperCase()} · Max {q.fileUpload?.maxFiles ?? 1} file(s), {q.fileUpload?.maxSizeMb ?? 10} MB each
                   </p>
-                  {val && (
+                  {uploadedFiles[q.id] && uploadedFiles[q.id].length > 0 ? (
+                    <div className="space-y-1">
+                      {uploadedFiles[q.id].map((f) => (
+                        <div key={f.id} className="text-[12.5px] text-[#202124] bg-[#F8F9FA] rounded-md px-3 py-1.5">
+                          {f.name} ({Math.max(1, Math.round(f.size / 1024))} KB)
+                        </div>
+                      ))}
+                    </div>
+                  ) : val ? (
                     <div className="text-[12.5px] text-[#202124] bg-[#F8F9FA] rounded-md px-3 py-1.5 inline-block">
                       {Array.isArray(val) ? val.join(', ') : String(val)}
                     </div>
-                  )}
+                  ) : null}
                 </div>
               )}
 

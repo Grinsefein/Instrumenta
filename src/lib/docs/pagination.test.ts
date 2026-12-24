@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  computeIncrementalPagination,
+  computePagelessLayout,
   computePagination,
   computeSubBlockBreaks,
   findSafeLineSplit,
+  getOrientedPageFormat,
   getPageBounds,
   getPageIndexForY,
   getPageNumberForOffset,
@@ -11,6 +14,7 @@ import {
   PAGE_GAP_PX,
   PAGE_MARGIN_BOTTOM_PX,
   PAGE_MARGIN_TOP_PX,
+  pageFormatToMm,
   type PageBlockMeasure,
 } from './pagination.ts';
 
@@ -199,6 +203,77 @@ describe('findSafeLineSplit & bounds helpers', () => {
     assert.equal(split.lineIndex, 2);
     assert.equal(split.breakTopY, 350);
     assert.equal(split.spacerHeightPx, 460 - 350);
+  });
+
+  it('moves a lone last line (widow) with one more line to the next page', () => {
+    const opts = { pageHeightPx: 400, marginTopPx: 40, marginBottomPx: 40, gapPx: 20 };
+    // Content bottom of page 0 = 360. Crossing line is the LAST line (index 3).
+    const rects = [
+      { top: 200, bottom: 220 },
+      { top: 226, bottom: 246 },
+      { top: 252, bottom: 272 },
+      { top: 278, bottom: 298 },
+      { top: 340, bottom: 362 }, // crosses 360 as final line
+    ];
+    const split = findSafeLineSplit(rects, opts);
+    assert.ok(split !== null);
+    // Widow guard: break at line 3 (not 4) so 2 lines land on page 2.
+    assert.equal(split.lineIndex, 3);
+    assert.equal(split.breakTopY, 278);
+  });
+
+  it('refuses an orphan split leaving a single line at the page bottom', () => {
+    const opts = { pageHeightPx: 400, marginTopPx: 40, marginBottomPx: 40, gapPx: 20 };
+    const rects = [
+      { top: 330, bottom: 350 },
+      { top: 356, bottom: 376 }, // crosses with only 1 line before it on the page
+      { top: 382, bottom: 402 },
+      { top: 408, bottom: 428 },
+    ];
+    assert.equal(findSafeLineSplit(rects, opts), null);
+  });
+
+  it('exposes Legal/A3/A5 formats and landscape orientation with mm sizes for @page', () => {
+    assert.equal(PAGE_FORMATS.legal.heightPx, 1344);
+    assert.equal(PAGE_FORMATS.a3.widthPx, 1123);
+    assert.equal(PAGE_FORMATS.a5.heightPx, 794);
+    const landscapeA4 = getOrientedPageFormat('a4', 'landscape');
+    assert.deepEqual({ w: landscapeA4.widthPx, h: landscapeA4.heightPx }, { w: 1123, h: 794 });
+    assert.deepEqual(pageFormatToMm(getOrientedPageFormat('a4', 'portrait')), { widthMm: 210.1, heightMm: 297.1 });
+    assert.deepEqual(pageFormatToMm(PAGE_FORMATS.letter), { widthMm: 215.9, heightMm: 279.4 });
+  });
+
+  it('pageless layout is a single continuous page with no overrides', () => {
+    const blocks = [block(500, 10, 10), block(400, 10, 10), block(300, 10, 10)];
+    const pageless = computePagelessLayout(blocks);
+    assert.equal(pageless.pageCount, 1);
+    assert.deepEqual(pageless.marginTopOverrides, [null, null, null]);
+    assert.deepEqual(pageless.blockPages, [0, 0, 0]);
+    // Same blocks paged overflow to a second page, pageless never does.
+    assert.ok(computePagination(blocks, { pageHeightPx: 1056 }).pageCount >= 2);
+  });
+
+  it('incremental re-pagination matches a full solve on a 20+ page document', () => {
+    const opts = { pageHeightPx: 1056, marginTopPx: 64, marginBottomPx: 64, gapPx: 28 };
+    const blocks: PageBlockMeasure[] = Array.from({ length: 220 }, () => block(100, 0, 10));
+    const full = computePagination(blocks, opts);
+    assert.ok(full.pageCount >= 20, `expected 20+ pages, got ${full.pageCount}`);
+
+    // Grow a middle block; incremental from that block must equal a full solve.
+    const edited = blocks.map((b, i) => (i === 100 ? { ...b, height: 260 } : b));
+    const incremental = computeIncrementalPagination(edited, opts, { blocks, result: full }, 100);
+    const expected = computePagination(edited, opts);
+    assert.deepEqual(incremental.marginTopOverrides, expected.marginTopOverrides);
+    assert.deepEqual(incremental.blockPages, expected.blockPages);
+    assert.equal(incremental.pageCount, expected.pageCount);
+
+    // Shrink a block within page slack: breaks stabilize, suffix is reused.
+    const slack = blocks.map((b, i) => (i === 150 ? { ...b, height: 92 } : b));
+    const inc2 = computeIncrementalPagination(slack, opts, { blocks, result: full }, 150);
+    const exp2 = computePagination(slack, opts);
+    assert.deepEqual(inc2.blockPages, exp2.blockPages);
+    assert.equal(inc2.pageCount, exp2.pageCount);
+    assert.equal(inc2.checkpoints.length, exp2.checkpoints.length);
   });
 
   it('computes accurate page bounds and page indices', () => {

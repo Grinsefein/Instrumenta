@@ -171,7 +171,7 @@ export interface MentionCandidate {
 export interface NotificationItem {
   id: string;
   userEmail: string;
-  type: 'mention' | 'reply' | 'share';
+  type: 'mention' | 'reply' | 'share' | 'grade_released';
   docId: string;
   docTitle: string;
   docKind: DocKind;

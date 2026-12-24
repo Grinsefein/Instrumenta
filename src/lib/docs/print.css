@@ -1,0 +1,71 @@
+/*
+ * Print/PDF parity for Docs.
+ *
+ * The exact `@page` size (paper format + orientation in mm) is injected by
+ * DocsEditor at runtime so printed pages share the on-screen page geometry.
+ * The base rule below only zeroes the browser-imposed margins: the paged
+ * paper already carries the document's own top/bottom/left/right margins,
+ * which keeps every printed sheet aligned with its on-screen counterpart
+ * and prevents trailing blank pages.
+ */
+@page {
+  margin: 0;
+}
+
+@media print {
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  /* Paged paper: full-bleed sheet stack, document margins come from the
+     paper's own inline padding (left/right) — top/bottom page margins are
+     reproduced by the browser page box itself at the matching @page size. */
+  .workdesk-doc-paged {
+    box-shadow: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    margin: 0 !important;
+    padding-top: 0 !important;
+    padding-bottom: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    min-height: 0 !important;
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .workdesk-doc-pageless {
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    min-height: 0 !important;
+  }
+
+  /* Repeating table headers on every printed page a table spans. */
+  .workdesk-doc .ProseMirror thead {
+    display: table-header-group;
+  }
+
+  .workdesk-doc .ProseMirror tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  /* Manual page breaks are the only hard breaks we invent; everything
+     else flows so no extra blank sheets are emitted. */
+  .workdesk-doc .ProseMirror .workdesk-page-break {
+    break-after: page;
+    page-break-after: always;
+  }
+
+  .workdesk-doc .ProseMirror .workdesk-page-break:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+}
