@@ -177,6 +177,8 @@ export default function DocsEditor({ docId, onNavigate }: DocsEditorProps) {
       onRename={state.renameDoc}
       onToggleStar={state.toggleStar}
       onSavePermissions={state.savePermissions}
+      onSaveShareSettings={state.saveShareSettings}
+      onUpdateMeta={state.updateMetaLocal}
       onCreateComment={state.createComment}
       onReplyComment={state.replyComment}
       onToggleCommentStatus={state.toggleCommentStatus}
@@ -203,6 +205,8 @@ interface InnerProps {
   onRename: (t: string) => Promise<void>;
   onToggleStar: () => Promise<void>;
   onSavePermissions: ReturnType<typeof useDocSession>['savePermissions'];
+  onSaveShareSettings: ReturnType<typeof useDocSession>['saveShareSettings'];
+  onUpdateMeta: ReturnType<typeof useDocSession>['updateMetaLocal'];
   onCreateComment: ReturnType<typeof useDocSession>['createComment'];
   onReplyComment: ReturnType<typeof useDocSession>['replyComment'];
   onToggleCommentStatus: ReturnType<typeof useDocSession>['toggleCommentStatus'];
@@ -227,6 +231,8 @@ function DocsEditorInner({
   onRename,
   onToggleStar,
   onSavePermissions,
+  onSaveShareSettings,
+  onUpdateMeta,
   onCreateComment,
   onReplyComment,
   onToggleCommentStatus,
@@ -264,6 +270,8 @@ function DocsEditorInner({
   const [pageCount, setPageCount] = useState(1);
   const [currentPage, setCurrentPage] = useState(1);
   const [suggestionMode, setSuggestionMode] = useState(false);
+  const [viewingPreview, setViewingPreview] = useState(false);
+  const [moveOpen, setMoveOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
@@ -1066,6 +1074,26 @@ function DocsEditorInner({
           setRightPanel('history');
         },
         onOpenShare: () => setShareOpen(true),
+        onOpenMove: () => setMoveOpen(true),
+        viewingPreview,
+        onSetMode: (mode) => {
+          if (mode === 'viewing') {
+            setViewingPreview(true);
+            setSuggestionMode(false);
+            editor?.setEditable(false);
+            handleNotify('Switched to viewing mode');
+          } else if (mode === 'suggesting') {
+            setViewingPreview(false);
+            setSuggestionMode(true);
+            editor?.setEditable(canEdit);
+            handleNotify('Switched to suggesting mode');
+          } else {
+            setViewingPreview(false);
+            setSuggestionMode(false);
+            editor?.setEditable(canEdit);
+            handleNotify('Switched to editing mode');
+          }
+        },
         onMakeCopy: () => {
           void handleMakeCopy();
         },
@@ -1085,6 +1113,7 @@ function DocsEditorInner({
       meta,
       settings,
       suggestionMode,
+      viewingPreview,
       canEdit,
       user.name,
       locale,
@@ -1361,6 +1390,11 @@ function DocsEditorInner({
       }}
       onOpenShare={() => setShareOpen(true)}
       onToggleOffline={onToggleOffline}
+      onUpdateMeta={onUpdateMeta}
+      moveOpen={moveOpen}
+      onOpenMove={() => setMoveOpen(true)}
+      onCloseMove={() => setMoveOpen(false)}
+      onRestoreEditorFocus={() => editor?.commands.focus()}
     >
       <input ref={fileInputRef} type="file" accept=".docx,.md,.markdown,.html,.htm,.txt" onChange={handleImportDoc} className="hidden" />
       <input ref={imageInputRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={handleInsertImageFile} className="hidden" />
@@ -1754,6 +1788,7 @@ function DocsEditorInner({
           currentRole={role}
           onClose={() => setShareOpen(false)}
           onSavePermissions={onSavePermissions}
+          onSaveShareSettings={onSaveShareSettings}
           onSwitchPreviewRole={setRole}
         />
       )}

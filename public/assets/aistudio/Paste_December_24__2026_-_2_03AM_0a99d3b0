@@ -1,0 +1,385 @@
+Cloning Google Workspace’s core quartet (**Docs, Sheets, Slides, Forms**) with a **100% self-hostable, non-proprietary backend** is not building four web apps—it is building **a distributed state machine, three specialized custom layout/rendering engines, a compiler/DAG evaluator, and a multi-tenant Virtual File System (VFS) + permissions fabric**.
+
+Below is an exact, implementation-level architectural blueprint covering the **shared platform layer**, **each product’s internal engine**, **every subsystem visible in the Google Workspace UI walkthroughs** (publishing controls, version history, suggesting mode, filter views, master slides, linked objects, offline sync, scripting, exports), and the **hidden engineering traps** that break naive clones.
+
+---
+
+# 1. Self-Hostable, Non-Proprietary Infrastructure Stack
+
+To avoid vendor lock-in (no Firebase, no proprietary AWS services, no Google APIs), anchor the platform on standard, containerized open-source primitives:
+
+| Subsystem | Recommended Self-Hosted Stack | Why / Role |
+| :--- | :--- | :--- |
+| **Identity & Auth** | **Keycloak** or **Authentik** (OIDC / SAML2 / WebAuthn) | SSO, MFA, session revocation, user directory for `@`-mentions & email verification. |
+| **Authorization (ReBAC)** | **SpiceDB** or **OpenFGA** (backed by PostgreSQL) | Implements Google’s **Zanzibar** graph model for nested folder inheritance, link sharing, and split editor/responder ACLs. |
+| **Collaboration Gateway** | **Rust** (`axum` + `yrs`/`loro`) or **Node/TS** (`uWebSockets.js` / `Hocuspocus`) | Stateful WebSocket rooms for CRDT/OT sync + ephemeral presence (cursors, live laser pointers). |
+| **Horizontal Fanout & Ephemeral State** | **NATS JetStream** or **Redis / Valkey** | Cross-node pub/sub for document rooms, distributed locks, presence TTLs, rate limits, form response ingestion queues. |
+| **Primary Relational DB** | **PostgreSQL 16+** | VFS metadata, folder tree, CRDT WAL logs, compacted snapshots, version history, form schemas, form submissions, audit logs. |
+| **Object / Blob Storage** | **MinIO** or **Garage** (S3-compatible) | Uploaded images/audio/video, cold binary snapshots, font files, generated exports (`.pdf`, `.docx`, `.xlsx`, `.pptx`). |
+| **Export / Conversion Workers** | **Headless Chromium** + **Custom OOXML Builders** + **LibreOffice Headless** | Dedicated async worker pool (never run exports on API servers). |
+| **Sandbox / Apps Script** | **Deno** / **QuickJS-WASM** / **`isolated-vm`** + **gVisor** | Untrusted user macro/script execution with strict memory/CPU/network quotas. |
+| **Reverse Proxy / Ingress** | **Caddy** or **Traefik** | TLS termination, HTTP/2 & WebSocket upgrades, sticky/consistent routing by `document_id`. |
+
+---
+
+# 2. The Shared Core Platform (Common to All 4 Apps)
+
+Looking across Docs, Sheets, Slides, and Forms, ~50% of the engineering complexity lives in **shared infrastructure**:
+
+## 2.1 Real-Time Collaboration: CRDTs vs. OT
+Google historically built Docs/Sheets/Slides on **Operational Transformation (OT)** (Jupiter protocol) with a single authoritative server transforming concurrent operations. For a modern self-hosted clone, **state-based/delta-based CRDTs** (e.g., **Yjs / `yrs` (Rust)** or **Loro**) are vastly easier to make offline-capable and fault-tolerant—*with major caveats per app*:
+
+* **Key Algorithm Choices:**
+  * **Sequence CRDT (YATA / RGA):** Used for linear text (Docs), slide ordering, and table rows/columns.
+  * **Peritext Algorithm (for Rich Text Formatting):** Naive CRDTs break when User A bolds chars `[0..10]` while User B inserts a character at index `5` or removes bold on `[3..7]`. You *must* represent formatting marks as **paired start/end anchors with Lamport timestamps + expand-behavior flags** (e.g., bold expands on typed text at end boundary; link/comment marks do not).
+  * **LWW-Map / LWW-Register (Last-Write-Wins):** Used for object properties (`x`, `y`, `width`, `fillColor`, `cellValue`). Ties are deterministically broken by `(lamportTimestamp, clientID)`.
+  * **Collaborative Undo/Redo (`UndoManager`):** Global undo stacks destroy other users' work. Implement **local per-client undo stacks** that store *inverse operations relative to your own `clientID`*, rebasing those inverses over concurrent remote insertions/deletions.
+* **The Tombstone Bloat Problem & Safe Compaction:**
+  * CRDTs never truly delete characters—they mark them as *tombstones* so concurrent edits can still resolve positions. A heavily edited 20-page Doc can grow to tens of megabytes of tombstones.
+  * **Solution:** Maintain a server-side `min_active_state_vector` across recently connected/offline clients. Once tombstones are older than your offline retention window (e.g., 30 days) or all known offline clients have synced, run a **Garbage Collection (GC) epoch bump** that strips tombstones into a clean base snapshot (`epoch = N+1`), forcing stale clients older than `epoch N` to perform a clean state reset/merge on reconnect.
+
+## 2.2 Hot vs. Cold Persistence & Version History (`Versionsverlauf`)
+Never overwrite a JSON blob in Postgres on every keystroke, and never replay 200,000 CRDT binary deltas from scratch on room open.
+
+1. **Write Path (Hot):**
+   * Client sends binary CRDT delta over WebSocket.
+   * Gateway validates write permission (`editor` or `commenter` for suggestions), broadcasts delta to room peers via NATS/Redis, and appends the binary delta (`doc_id`, `seq_id`, `author_id`, `timestamp`, `payload BYTEA`) to an append-only Postgres/JetStream WAL.
+2. **Compaction Worker:**
+   * Every $K$ deltas (e.g., 500 updates) or $T$ idle seconds, a worker merges pending WAL deltas into the current compacted binary CRDT snapshot (`snapshot BYTEA`) in Postgres/MinIO and truncates merged WAL rows.
+3. **Version History (`Versionsverlauf`) & Named Versions:**
+   * **Auto-grouping:** Don't save 1,000 tiny keystroke versions. Group consecutive edits by `(user_id, time_window_e.g._10min)` into **time-bucketed revision checkpoints** storing `(snapshot_blob_ref, contributors[], timestamp)`.
+   * **Rendering Diffs:** To highlight "what changed since Version X" (and to power Docs’ `Dokumente vergleichen`), compute a structural diff between `Snapshot(V1)` and `Snapshot(V2)` (for Docs: Myers diff on normalized text runs + formatting marks; for Sheets: cell-by-cell map diff; for Slides: shape-level JSON diff), tagging ranges with `author_color` in a read-only overlay.
+
+## 2.3 Offline Mode (`Offline verfügbar machen`)
+As seen in Docs (`Datei -> Offline verfügbar machen`), supporting offline requires:
+1. **Service Worker:** Caches the static SPA bundle, WASM engines, and **self-hosted font binaries** (Cache Storage API).
+2. **Local Database:** Store full CRDT state vectors, pending outbound delta queues, and document metadata in **OPFS (Origin Private File System) + SQLite WASM** (much faster and less corruption-prone than large IndexedDB blobs).
+3. **Sync Protocol on Reconnect:** Perform a 2-step **State Vector Exchange**:
+   * Client sends `StateVector_local`. Server computes `missing_deltas_for_client`.
+   * Server sends `StateVector_server`. Client sends `missing_deltas_for_server`.
+   * Both merge deterministically. Handle **Revoked Access on Reconnect**: If a user’s access was revoked while offline, the server rejects outbound deltas on reconnect and forces the client to wipe local offline caches for that `doc_id` (storing local un-synced diffs in a recovery prompt if needed).
+
+## 2.4 Virtual File System (VFS) & Zanzibar Permissions
+Every document lives in a single unified Drive VFS:
+* **Schema:** `vfs_nodes (id UUID, parent_folder_id UUID, type ENUM('folder','doc','sheet','slide','form','shortcut'), target_id UUID NULL, owner_id, trashed_at, created_at, updated_at)`.
+* **Moving (`Verschieben`) & Cycle Prevention:** Moving Folder A into Folder B requires an atomic check that `B` is not a descendant of `A` (use a Closure Table or Materialized Path / `ltree` in Postgres).
+* **Permissions Graph (SpiceDB/OpenFGA):**
+  * Relations on `folder`: `owner`, `editor`, `viewer`, `parent`.
+  * Relations on `document`: `owner`, `editor`, `commenter`, `viewer`, `parent_folder`, `link_role (none | viewer | commenter | editor)`, `restricted_download_copy_print BOOL` (seen in `Sicherheitsbeschränkungen`!).
+  * **Forms Split ACL (critical!):** A `form` resource has *two* orthogonal planes: `editor` (can edit schema/view all responses) vs. `responder` (`Teilnehmer` — can view published schema and submit responses only, e.g., `anyone_with_link` or `domain_users`).
+* **Im Web veröffentlichen (Publish to Web):** Creates a frozen or auto-republished read-only static HTML/JSON snapshot served from an unauthenticated CDN/cache route, stripping all collaboration metadata, comments, and edit history.
+
+## 2.5 Comment Anchoring & Suggesting Mode (`Vorschläge`)
+* **Anchoring:** Never anchor comments to raw character offsets (`offset: 412`), because typing at offset `10` shifts everything.
+  * **Docs:** Store CRDT `RelativePosition(startItemID, endItemID)`.
+  * **Sheets:** Anchor to `(sheet_id, stable_row_id, stable_col_id)` (not `"B5"`!).
+  * **Slides:** Anchor to `(slide_id, shape_id)` (or slide-level if no shape selected).
+* **Suggesting Mode (Docs):**
+  * Do **not** hide edits in a separate database table—store them **inline in the CRDT document** as attributed marks (`suggestion: { id, type: 'insert' | 'delete' | 'format', authorId, createdAt }`).
+  * Why? Because if User A accepts a deletion while User B is concurrently typing next to it, inline CRDT tracking ensures positions stay exact.
+  * **Accepting a suggestion:**
+    * `insert` suggestion -> strip the `suggestion` mark (text becomes permanent).
+    * `delete` suggestion -> actually delete the CRDT character range.
+  * **Rejecting a suggestion:** Inverse of the above.
+  * **Edge Case:** Nested suggestions (User B deletes half of User A’s suggested insertion). Track parent/child `suggestion_id` layers or flatten by resolving innermost/newest ranges cleanly.
+
+## 2.6 Cross-App Linking (`Verknüpfte Objekte`) & Smart Chips
+Seen in all 4 apps (`Aus Google Sheets` charts/tables in Docs/Slides, Form -> Sheet linking, Smart Chips `Personen / Datei / Ort / Kalender`):
+* **Linked Objects:** Embed a `LinkedObjectNode { sourceDocId, sourceEntityId (chartId | rangeId), cachedRenderSnapshot (SVG/JSON), syncedAtRevision }`.
+* **Why manual "Update" buttons exist in Google Workspace:** If User A links a private Finance Sheet table into a Slide shared with Marketing, auto-syncing on open would either leak confidential Sheet data or fail silently. Instead:
+  * An explicit `Update` trigger checks if the *clicking user* has `viewer` access on `sourceDocId`. If yes, it pulls the new data/render and writes the updated `cachedRenderSnapshot` into the target Doc/Slide.
+* **Smart Chips:** Structured inline nodes backed by internal metadata APIs (`/api/directory/users`, `/api/vfs/preview`, `/api/calendar/events`) rendered as interactive hover-cards.
+
+## 2.7 Browser Networking & Memory Traps
+* **HTTP/1.1 6-Connection Limit:** If a user opens 8 tabs of your Docs/Sheets/Slides, opening 8 separate WebSockets on HTTP/1.1 freezes the browser!
+  * **Fix:** Serve over **HTTP/2 (RFC 8441 Extended CONNECT for WebSockets)** or multiplex all tabs through a single **`SharedWorker` + `BroadcastChannel`** holding one WebSocket connection to your gateway.
+* **UTF-16 vs. UTF-8 vs. Grapheme Clusters:** JavaScript `string.length` counts UTF-16 code units (`"🚀".length === 2`), Rust `yrs`/`loro` often uses UTF-8 byte offsets or Unicode scalar counts, and visual cursor movement uses **Extended Grapheme Clusters (UAX #29)** (`"👨‍👩‍👧‍👦"` is 1 visual glyph, 11 UTF-16 units, 25 UTF-8 bytes!). Pick **Unicode Scalar Indices** or **UTF-16 units** consistently across client/CRDT, and step cursors via `Intl.Segmenter` (`granularity: 'grapheme'`) so arrow keys never land mid-emoji!
+
+---
+
+# 3. Product-by-Product Deep Implementation Specifications
+
+---
+
+## 3.1 Google Docs Clone (Paginated & Pageless Rich Document Engine)
+
+### Rendering & Layout Architecture (The Biggest Architectural Decision)
+Why plain `contenteditable` fails: Inconsistent browser selection behavior across Chrome/Firefox/Safari, zero control over exact page breaks, tables splitting mid-row, footnotes, multi-column text flow, and print/PDF drift.
+
+You have two viable paths:
+1. **Pragmatic Path (ProseMirror / Custom Virtual DOM + CSS Paged Layout Engine):**
+   * Use **ProseMirror** (headless, transaction-based schema tree—never raw `contenteditable` mutations) wired to **Yjs (`y-prosemirror`)**.
+   * **Pagination (`Seitenumbruch`):** ProseMirror does *not* paginate out of the box. You must write a **Post-Transaction Layout Splitter** (using a hidden off-screen measurement container or incremental `getBoundingClientRect()` pass) that divides top-level blocks into fixed-height `<div class="page">` slices, computing headers/footers, page numbers, and footnote reservoirs.
+   * *Trade-off:* Native accessibility, native browser spellcheck, easy IME handling—but pixel precision vs. LibreOffice/MS Word PDF export requires tuning.
+2. **True Google Docs Path (Canvas-Rendered Layout Engine — how Google Docs actually works since 2021):**
+   * **Text Shaping & Measurement:** Run **HarfBuzz + FreeType + ICU (via CanvasKit/Skia WASM or custom WebGPU/Canvas2D + `measureText` glyph cache)** to measure every word/glyph advance width, kerning, and **Unicode BiDi (UAX #9)** directionality (RTL Arabic/Hebrew mixed with LTR English).
+   * **Hidden Input Bridge:** Position an invisible `<textarea>` (or tiny `contenteditable`) at the exact `(x, y)` coordinates of the caret to receive native **IME composition events** (`compositionstart/update/end` for Japanese/Chinese/accents), native context menus, and mobile keyboards.
+   * **Accessibility Mirror:** Maintain a parallel lightweight hidden ARIA DOM tree synced to the viewport so screen readers (NVDA/VoiceOver) can read and navigate the document.
+   * *Result:* Zero cross-browser layout variance, 100% identical screen-to-PDF rendering, effortless custom selection painting, line numbers (`Zeilennummern`), and non-printing characters (`¶`, `·`).
+
+### Document Data Model
+A Google Doc (including the new **Document Tabs `Dokumenttabs`** shown in Video 4) has a strict hierarchical AST:
+```text
+Document
+ └─ tabs: Map<TabId, TabNode> (supports nested sub-tabs, title, icon, order)
+     └─ body: Fragment
+         ├─ SectionBreak (pageSize, margins, orientation, columns, pageColor, headerFooterConfig)
+         ├─ Paragraph (style: normal|h1..h6|title, align, lineSpacing, indentLeft/Right/FirstLine, keepWithNext)
+         │   ├─ TextRun (text, marks: [bold, italic, underline, strike, font, size, color, bg, link, sup, sub, suggestion])
+         │   ├─ InlineImage (assetId, width, height, wrapMode: inline|wrap|break|behind|infront)
+         │   ├─ FootnoteRef (footnoteId -> references separate FootnoteFragment)
+         │   ├─ EquationInline (LaTeX/MathML AST)
+         │   ├─ SmartChip / Dropdown / BookmarkAnchor
+         ├─ List (ordered|bullet|checklist, nestingLevel, startAt)
+         ├─ Table (colWidths[], rows[] -> cells[] -> colspan, rowspan, borders, bg, cellPadding -> Fragment)
+         ├─ HorizontalRule / PageBreak / TableOfContents (computed from Headings)
+```
+
+### Critical Docs Edge Cases & Algorithms
+1. **The Pagination + Footnote Oscillation Bug:**
+   * *Bug:* Line 42 on Page 1 contains Footnote `[3]`. Adding the 3-line footnote body at the bottom of Page 1 shrinks Page 1's body height, pushing Line 42 onto Page 2. Now Footnote `[3]` moves to Page 2, freeing space on Page 1, pulling Line 42 *back* to Page 1 -> **infinite layout loop!**
+   * *Fix:* Detect oscillation using a layout state hash `(pageIndex, lineId, footnoteId)`. Break the cycle deterministically (just like TeX/InDesign): split the footnote text across Page 1 & Page 2, or lock the push-forward state once a line moves forward.
+2. **Incremental Layout Invalidation:**
+   * If a user edits Page 80 of a 200-page doc, do **not** re-layout Pages 1–79. Maintain cached layout metrics (`y_start`, `height`, `page_idx`) per top-level block. Invalidate forward starting from the edited block and stop re-paginating as soon as the resulting page break boundaries align identically with the previous layout pass.
+3. **Pageless Mode (`Seitenlos`):**
+   * Bypass page-splitting entirely; render blocks in a continuous vertical scroll container where wide tables horizontally scroll inside their own overflow container (`overflow-x: auto`) instead of clipping at page margins.
+4. **Watermarks (`Wasserzeichen`) & Headers/Footers:**
+   * Repeat a cached offscreen bitmap/fragment across every page layer (`z-index` below text, optionally suppressing `firstPageHeader` or splitting `odd/even` page headers).
+5. **Clipboard Sanitization & RTF/HTML Paste:**
+   * Browsers paste horrific HTML (`<mso-normal>`, `<span style="font-size:12pt">`, `<font>` tags). Run an AST **Schema Normalizer** (like ProseMirror’s `DOMParser`) that strips unknown tags/scripts (preventing XSS!), maps CSS styles (`font-weight: 700` -> `bold`), and supports **`Ohne Formatierung einfügen` (Ctrl+Shift+V)** by reading `clipboardData.getData('text/plain')`.
+6. **Citations, Translation & Document Compare:**
+   * **Citations:** Store structured CSL-JSON (Citation Style Language) objects and render bibliographies using open-source **`citeproc-js`**.
+   * **Translate Document (`Dokument übersetzen`):** Export clean segment runs preserving inline node placeholders (`<ph id="1">`), send to self-hosted **LibreTranslate / NLLB / local LLM**, and create a new VFS copy reconstructing inline formatting marks around translated spans.
+
+---
+
+## 3.2 Google Sheets Clone (Canvas Virtual Grid + Reactive Compiler)
+
+A spreadsheet is **not** a styled HTML table. It is a **virtualized 2D vector grid** glued to a **reactive functional programming language compiler**.
+
+### Rendering Engine: High-FPS HTML5 `<canvas>`
+DOM-based grids (even virtualized `<div>`s) stall when scrolling fast across dense formatted sheets, freezing panes, rotated text, or conditionally styled cells.
+* **Canvas Viewport Virtualization:**
+  * Use binary search over cumulative row heights & column widths (stored efficiently using **Fenwick Trees / Segment Trees** or RLE span arrays so summing height of rows `0..50,000` is $O(\log N)$!) to find `[startRow..endRow]` and `[startCol..endCol]`.
+  * Scale canvas backing store by `window.devicePixelRatio` and offset gridlines by `+0.5px` so 1px borders render razor-sharp without blurry anti-aliasing.
+* **4-Quadrant Rendering for Frozen Panes (`Fixieren`):**
+  * Split the canvas into 4 clipped rendering regions: **(1) Top-Left corner (frozen rows & cols)**, **(2) Top-Right (frozen rows, scrolled cols)**, **(3) Bottom-Left (scrolled rows, frozen cols)**, **(4) Bottom-Right (main scrolled body)**—plus sticky row/column headers.
+* **Text Overflow (`Überlauf` / `Umbrechen` / `Abschneiden`):**
+  * Before drawing cell text in `Overflow` mode, scan adjacent cells horizontally (`col + 1, col + 2...` or left for right-aligned text) until hitting a non-empty cell, computing the exact clip rectangle.
+* **Active Cell Editor Overlay:**
+  * Do *not* build a text editor inside Canvas. When the user double-clicks or types on `(row, col)`, mount a single positioned DOM `<div contenteditable>` / CodeMirror overlay directly over the cell (auto-growing over adjacent cells as text widens) to get native IME, spellcheck, and colored formula range highlighting (`=SUM(A1:B5)` with colored tokens matching dashed borders on the canvas!).
+
+### Data Model: Sparse Coordinate Mapping & Structural CRDTs
+**Fatal Mistake:** Storing cells keyed by `"A1"`, `"B5"` in a CRDT map. If User A inserts a row above Row 2 while User B edits `"B5"` and User C writes `=SUM(B2:B10)`:
+* Keying by `"A1"` forces shifting 100,000 keys and causes silent data corruption/collisions!
+
+**Correct Architecture:**
+* **Stable Row & Column Identities:**
+  * `rows`: Ordered CRDT list (or fractional-indexed B-tree) of immutable `rowId`s (e.g., `r_9f8a`).
+  * `cols`: Ordered CRDT list of immutable `colId`s (e.g., `c_2d1c`).
+  * **Display index (`1, 2, 3...` / `A, B, C...`) is purely computed from the current position in the `rows` / `cols` ordered CRDT lists!**
+* **Sparse Cell Storage:** `Map<RowId, Map<ColId, CellObject>>` (only non-empty or formatted cells exist in memory).
+* **Run-Length Encoded Style Layers (`Abwechselnde Farben`, Column formatting):**
+  * If someone selects Column A (`1,000,000` rows) and sets background yellow, **never create 1,000,000 cell objects!**
+  * Maintain hierarchical style inheritance layers resolved at render time:
+    `SheetDefaultStyle` < `AlternatingColorBands` < `ColStyle[colId]` < `RowStyle[rowId]` < `CellStyle[rowId, colId]` < `ConditionalFormattingRules` (evaluated dynamically!).
+* **Internal Formula Representation:**
+  * Store `=SUM(B2:B10)` internally as an AST referencing **`RowId`/`ColId` pairs** (with `$` fixed flags), e.g., `=SUM({c_2}:{r_2} .. {c_2}:{r_10})`.
+  * When rows/cols are inserted, deleted, or moved concurrently, the formula AST *automatically* stays pointing at the exact intended cells—and decompiles to `"B2:B11"` at render time! (Only `INDIRECT("B2")` stores raw text).
+
+### The Formula Compiler & Reactive DAG Evaluator (Run in a Web Worker / WASM!)
+Run formula computation off the main UI thread (in a **Web Worker**, ideally compiled from **Rust -> WASM** or **HyperFormula** with custom extensions) so massive recalculations never freeze scrolling.
+
+1. **Pipeline:**
+   `Input String` -> **Locale-Aware Lexer** -> **Recursive-Descent/Pratt Parser** -> **AST** -> **Dependency Graph Builder** -> **Topological Evaluator**.
+2. **Locale Sensitivity (`Landessprache` in Video 2 `00:24`):**
+   * In German locale (`Deutschland`), `,` is the decimal separator and `;` is the argument separator: `=SUMME(A1:A5; 1,5)`. In US English, `.` is decimal and `,` is separator: `=SUM(A1:A5, 1.5)`.
+   * Store formulas in a **canonical locale-neutral AST/normalized syntax** internally, formatting/parsing dynamically according to the spreadsheet's `locale` setting!
+3. **Dependency DAG & Topological Evaluation:**
+   * Maintain two adjacency maps: `dependencies[cell] -> Set<cell | range>` and `dependents[cell] -> Set<cell>`.
+   * **Range Indexing Optimization:** If 500 formulas reference `=SUM(A1:A100000)`, adding 100,000 individual edges per formula will OOM the browser. Index **Range Nodes** in an **Interval Tree / R-Tree** (`Range(A1:A100000)`) so updating cell `A500` queries overlapping ranges in $O(\log R + k)$.
+   * **Topological Sort (Kahn’s Algorithm):** When cells change, mark reachable `dependents` dirty, topologically sort the dirty subgraph, and evaluate each node **exactly once** (eliminating diamond glitches where `D = B + C` evaluates twice before `C` updates).
+   * **Circular References & Iterative Calculation (`Iterative Berechnung`):** Detect cycles via **Tarjan’s Strongly Connected Components (SCC)**. If iterative calculation is disabled -> emit `#REF!`. If enabled -> iterate the SCC up to `maxIterations` (e.g., 50) until `max(|new - old|) < convergenceThreshold` (e.g., `0.001`).
+4. **Volatile Functions & Time Triggers (`Berechnungsmodus`):**
+   * Mark `NOW()`, `TODAY()`, `RAND()`, `RANDBETWEEN()` as `isVolatile`. Re-evaluate volatile roots based on spreadsheet settings (`On change`, `Every minute`, `Every hour`).
+5. **Floating-Point & Excel Date Traps:**
+   * IEEE 754 `0.1 + 0.2 = 0.30000000000000004` destroys financial sheets. Use a **Decimal / high-precision arithmetic representation** (or smart 15-significant-digit IEEE rounding matching Excel/Sheets conventions) and implement serial date math (`days since 1899-12-30`—accounting for the infamous **1900 Excel leap-year bug** if `.xlsx` compatibility is desired!).
+6. **Dynamic Array Spilling (`ARRAYFORMULA`, `FILTER`, `UNIQUE`, `QUERY`):**
+   * A formula returning a $M \times N$ matrix writes a **Virtual Spill Range**. If any non-empty cell blocks the spill footprint -> emit `#REF! (Array result was not expanded because it would overwrite data...)`.
+   * Implement a miniature **SQL-like AST compiler** for Google’s signature `=QUERY(range, "SELECT A, SUM(B) GROUP BY A")` function.
+7. **Format Strings & Pivot Tables:**
+   * **Number Formatting:** Implement an Excel/ICU format pattern compiler supporting 4 semicolon-separated sections: `positive;negative;zero;text` (e.g., `#,##0.00 €;[Red]-#,##0.00 €;"-";@`).
+   * **Pivot Tables:** Build an in-memory OLAP-style grouping cube aggregating `(rowGroups[], colGroups[], values[] with SUM/COUNT/AVG/MEDIAN/CUSTOM, filters[])` into a read-only output spill region.
+   * **Filter Views (`Filteransichten`):** Regular filters change visibility globally? Actually in modern Sheets, *standard filters* mutate shared view state while **Filter Views** store filter predicates **privately per user session (or named view URL `#fvid=...`)** without hiding rows for collaborators! Implement hidden-row bitsets per-view rather than mutating the shared sheet model.
+   * **Protected Ranges (`Geschützte Bereiche`):** Validate range locks **server-side** in the collaboration gateway! Never trust the client not to send edits to a locked range; inspect every incoming CRDT mutation against the sheet’s `protected_ranges` rules before accepting/broadcasting.
+
+---
+
+## 3.3 Google Slides Clone (Vector Scene Graph, Cascading Themes & Animation Runtime)
+
+Slides is effectively **Figma-lite + PowerPoint Master Inheritance + Timeline Sequencer + Multi-Window Presenter**.
+
+### Rendering & Coordinate System
+* **Coordinate Units:** Store all object coordinates in **EMUs (English Metric Units)** (`1 inch = 914,400 EMUs`, `1 pt = 12,700 EMUs`) or high-precision floats normalized to slide page setup (`16:9` = `9,144,000 x 5,143,500 EMUs`). Why? **Lossless `.pptx` (OOXML) import/export** without rounding drift!
+* **Rendering Engine:**
+  * **Hybrid Canvas/WebGL + DOM Text Overlay (Best performance & crispness):** Render slides onto an HTML5 `<canvas>` (using a scene-graph renderer like **Konva**, **PixiJS**, or custom **Canvas2D/CanvasKit**). When double-clicking a text box or shape to type, overlay a scaled HTML/ProseMirror rich-text box transformed via CSS `transform: matrix(...)` so editing rotated text works seamlessly!
+  * *Alternative:* Pure **SVG** scene graph makes text/shapes crisp and selectable out of the box, *but* degrades badly on slides with 100+ shapes, complex drop shadows (`feDropShadow`), reflections (`Spiegelung`), and rapid zooming/panning.
+
+### 3-Tier Theme & Master Inheritance (`Design-Builder` & `Layout anwenden`)
+Every element on a Slide uses a **cascading override hierarchy** (just like CSS or OOXML SlideMasters):
+```text
+Theme (Color Palette: accent1..6, dark1, light1; Font Pair: major/minor)
+ └─ Master Slide (Background, shared footer/logo shapes, default Title/Body styles)
+     └─ Layout Slide (e.g., "Title and 2 Columns", defines Placeholder slots with idx/type)
+         └─ Actual Slide (Inherits Master + Layout; overrides ONLY modified properties)
+```
+* **The `placeholderId` Override Rule:** A shape on Slide 4 with `placeholderRef: "title_0"` stores **deltas only**. If `x, y, width, height, fontFamily` are `null/undefined`, resolve them dynamically up the chain `Slide -> Layout -> Master -> Theme`. If the user drags that title box 20px right on Slide 4, set `x` explicitly on Slide 4 (`dirty` override), while still inheriting font color from the Master until overridden!
+* **Theme Color References:** Store colors as symbolic tokens (`themeColor: "accent1"`, optional `tint/shade` transform) rather than hardcoded `#4285F4` hex values so switching Themes (`Design ändern`) re-colors all shapes, charts, and text automatically.
+
+### Interactive Geometry, Connectors & Layout Math
+1. **Oriented Bounding Boxes (OBB) for Rotated Shapes:**
+   * If a user rotates a rectangle $37^\circ$ and drags the top-right handle, naive AABB math causes the shape to drift across the screen!
+   * **Exact Math:** Transform pointer deltas into the shape's **local unrotated coordinate space** (`inverseRotate(delta, -angle)`), compute the new local width/height, keep the **opposite anchor corner fixed in world space**, then recompute the new center `(cx, cy)` in world space!
+2. **Smart Connectors (`Gewinkelte/Gekrümmte Verbindungselemente`):**
+   * Each shape exposes connection ports (`top`, `right`, `bottom`, `left`, or arbitrary edge perimeter coordinates).
+   * Connectors store `{ startConnection: { shapeId, port }, endConnection: { shapeId, port }, routingType: 'straight' | 'elbow' | 'curved' }`.
+   * For **Elbow connectors**, implement an **orthogonal A* / heuristic router** with entry/exit stub offsets and obstacle avoidance so arrows turn cleanly at $90^\circ$ angles when shapes move.
+3. **Snapping & Alignment Guides (`Führungslinien`):**
+   * Maintain sorted X/Y edge + center coordinates of all sibling objects on the active slide. On drag/resize, binary-search within a `5px` screen-space tolerance to snap and draw red alignment lines + equal-spacing gap indicators (`|<-- 24px -->|`).
+4. **Text Fitting (`Textanpassung` — Shrink Text on Overflow):**
+   * When enabled inside a fixed-dimension shape, run a **binary search over font-scale factor `[0.2 .. 1.0]`** using your text layout measurer until `measuredTextHeight <= shapeInnerHeight`.
+5. **Filmstrip Thumbnails (`Folienübersicht`) & `Folien importieren`:**
+   * **Never render 80 live editors in the left sidebar.** Render slide thumbnails onto an `OffscreenCanvas` (or queue via `requestIdleCallback`), serialize to compressed WebP/PNG or `ImageBitmap` cache, and re-render only the dirty slide after a 300ms debounce.
+   * **Grid View (`Rasteransicht`):** Renders those same cached bitmaps in a responsive virtual grid with multi-slide drag reordering.
+
+### Presentation Runtime, Transitions & Multi-Screen (`Diashow`)
+1. **Animation Sequencer (`Objektanimationen`):**
+   * Model animations as an ordered timeline queue of steps: `{ id, targetShapeId, effect, trigger: 'onClick' | 'withPrevious' | 'afterPrevious', durationMs, byParagraph: boolean }`.
+   * **`Absatzweise` (By Paragraph):** Expands a single text box into sub-steps `(targetShapeId, paragraphIndex)` dynamically during presentation runtime.
+2. **Slide Transitions (`Übergang`):**
+   * Cross-fade, Push, Cube (`Würfel`), Flip (`Wenden`), Gallery: Use **CSS 3D transforms / WebGL shaders** operating on two rendered slide bitmaps (`outgoingSlide`, `incomingSlide`) for locked 60fps transitions.
+3. **Presenter View (`Vortragenden-Ansicht`), Live Pointers & Audience Q&A:**
+   * Open a synchronized secondary window using the **`BroadcastChannel` API** (same browser, dual monitor) or a lightweight **WebSocket Presentation Session** (for remote screen casting + Audience Q&A `F&A-Verlauf` where audience phones submit/upvote questions over a short URL, appearing live inside the presenter's private console!).
+   * **Live Pointers (`Live-Zeiger`):** Broadcast high-frequency ephemeral `{ slideId, normX, normY, userId }` messages over WebSocket/NATS (never persisted to CRDT or Postgres!) with client-side linear interpolation (`lerp`) for silky-smooth laser pointers.
+4. **Vector Diagrams (`Diagramm` — Org Charts, Timelines, Cycles):**
+   * Parametric smart shapes: store a lightweight semantic data tree (`nodes[]`, `steps: 4`, `variant: 'timeline'`), run a deterministic layout generator (e.g., Reingold-Tilford tree layout for Hierarchy/Org charts) to emit grouped editable shapes & connectors.
+
+---
+
+## 3.4 Google Forms Clone (Dual-Plane Form Compiler & High-Concurrency Ingestion)
+
+Forms looks deceptively simple compared to Sheets/Docs, yet contains **three notorious architectural traps**: (1) coupling editor CRDTs to responder traffic, (2) leaking quiz answers to the browser, and (3) invalidating conditional section logic.
+
+### Dual-Plane Architecture (Strict Separation!)
+**Never make respondents connect to your collaborative CRDT WebSocket!**
+If 30,000 people open a form at once, CRDT state sync will crush your servers—and exposing draft edits mid-typing breaks live surveys.
+
+1. **Plane 1: Authoring Plane (Collaborative Schema Builder):**
+   * Uses the same CRDT/WebSocket engine as Docs/Slides to allow multiple authors to edit questions, design themes (`Kopfzeile`, fonts, colors), and settings concurrently.
+   * **Published Snapshot (`Veröffentlicht` / `Optionen für veröffentlichte Formulare`):** Clicking Publish compiles the CRDT draft into an **immutable versioned JSON Schema** (`form_versions` table: `form_id, version_id, schema_json, grading_key_json, status: 'accepting' | 'closed'`). Authors can continue editing the draft safely without breaking live responders until they hit "Publish changes" (`Veröffentlichung aktualisieren`) or unpublish (`Formularveröffentlichung aufheben`).
+2. **Plane 2: High-Concurrency Submission Plane (Stateless Edge):**
+   * Serves the compiled `PublicResponderSchema` from **Redis/CDN cache**.
+   * Writes submissions asynchronously: Validate payload -> push to **NATS JetStream / Redis Stream** (or atomic Postgres batch insert) -> respond `200 OK` immediately -> background worker updates aggregates, sends email confirmations/receipts, and projects rows into linked Google Sheets.
+
+### Critical Forms Logic & Security Mechanics
+1. **Conditional Branching DAG (`Abschnitte` / Go to Section Based on Answer):**
+   * Model the form as an array of **Sections**, where each Section has a default `nextSectionId | 'SUBMIT'` and `multipleChoice`/`dropdown` questions can carry per-option `gotoSectionId`.
+   * **Runtime Navigation Stack:** As a responder fills out `Section 1` -> jumps to `Section 4` -> jumps to `Section 2`, maintain a **history stack `[S1, S4, S2]`**.
+   * **The Back-Button Trap:** If the user clicks *Back* from `S2` to `S1`, changes their choice so `S1` now routes to `S3`, and submits: **You MUST prune/ignore stale answers from `S4` and `S2` on submission**, otherwise hidden orphaned answers corrupt your response dataset and trigger false `required` validation failures!
+   * **Editor Cycle Detection:** Run DFS on the section graph to warn authors about unreachable sections or infinite loops (`S1 -> S2 -> S1`).
+2. **Quiz Mode (`Zum Quiz machen`) — Zero Answer Leakage!**
+   * **Fatal Security Bug:** Sending `{ question: "2+2?", options: ["3", "4"], correctOption: "4", points: 5 }` to the client browser. Any student using Network DevTools instantly gets 100%.
+   * **Fix:** Strip `correctAnswers`, `points`, and `answerFeedback` completely when building `PublicResponderSchema`. Keep `GradingKey` strictly server-side!
+   * **Grading Modes:**
+     * *Immediate release (`Sofort nach der Abgabe`):* Server grades on submit and returns a signed/scoped `SubmissionResult` containing only what the author allowed (`missedQuestions`, `correctAnswers`, `pointValues`).
+     * *Manual review (`Später, nach manueller Überprüfung`):* Marks submission `pending_review`; freezes score visibility until the author triggers grade release (sending email via self-hosted SMTP/Postfix/Mailpit).
+3. **Atomic Limits & Deduplication (`Maximal eine Antwort`, Cutoff Date/Count):**
+   * **Max 1 Response (`Maximal eine Antwort`):** Require authenticated OIDC identity (`user_id`), enforce a **PostgreSQL `UNIQUE (form_id, user_id)`** constraint (or upserts if `Antworten dürfen bearbeitet werden` is enabled!).
+   * **Response Cap (`Nach einer bestimmten Anzahl von Antworten`):** Naive `SELECT COUNT(*) < 100; INSERT ...` fails under race conditions (100 simultaneous requests will insert 115 rows!). Use an atomic Postgres `UPDATE forms SET response_count = response_count + 1 WHERE id = $1 AND response_count < max_responses RETURNING response_count` (or atomic Redis `INCR` + Lua script) inside the submission check.
+   * **Date Cutoff:** Check server UTC clock against `closes_at` inside the submission handler.
+4. **Autosave Privacy Toggle (`Automatisches Speichern für alle Teilnehmer deaktivieren`):**
+   * Normally, save respondent draft answers per `(form_id, version_id, user_id)` in `localStorage`/IndexedDB + optional server draft (`30 days` TTL) so refreshing doesn't lose progress. When this toggle is ON (e.g., shared school exam kiosks), disable both local persistence and server-side draft caching so the next student doesn't see the previous student's typed answers!
+5. **Pre-filled URLs (`Formular vorab ausfüllen`) & Embeds (`HTML einbetten`):**
+   * Encode question answers into deterministic query params: `?entry.q_84a2=Option+A&entry.q_11b9=Hello`. Client parses query params on mount and hydrates initial form state.
+   * **URL Shortener (`URL kürzen`):** Generate a base62 short slug (`6–8 chars`) stored in Postgres/Redis mapping to the full form URL.
+6. **File Uploads in Forms:**
+   * Never proxy large uploads through your API server. Issue **short-lived S3/MinIO Pre-Signed `PUT` URLs** with strict `Content-Length-Range` and `Content-Type` conditions.
+   * Run async **magic-byte validation + ClamAV virus scan** on upload completion, and **always serve uploaded files from an isolated domain/subdomain** with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff` to eliminate Stored XSS!
+7. **Live Form -> Sheet Projection (`Mit Google Sheets verknüpfen`):**
+   * **Fatal Mistake:** Mapping Form responses to Sheet columns by question order (`Col A = Q1, Col B = Q2`). If the author drags Q3 above Q1 in Forms, subsequent submissions write Q3 into Q1's historical column!
+   * **Fix:** Store a persistent mapping **`Map<QuestionId, SheetColId>`** inside the linked Sheet metadata! When a new question is added to the Form, append a new `colId` to the mapping. Submissions append new rows atomically via the server-side Sheets CRDT gateway so live viewers of the Sheet see new Form responses appear in real time!
+
+---
+
+# 4. Async Import / Export & Document Fidelity Engine
+
+Looking at the download menus across all 4 apps, you must support:
+* **Docs:** `.docx`, `.odt`, `.rtf`, `.pdf`, `.txt`, `.html`, `.epub`, `.md`
+* **Sheets:** `.xlsx`, `.ods`, `.pdf`, `.html`, `.csv`, `.tsv`
+* **Slides:** `.pptx`, `.odp`, `.pdf`, `.txt`, `.jpg`, `.png`, `.svg`
+
+### How to Architect This Cleanly:
+1. **Metric-Compatible Open Fonts (Crucial!):**
+   * Microsoft Office documents default to **Calibri, Cambria, Arial, Times New Roman**. Linux/self-hosted containers don't have proprietary Windows fonts—substituting random fonts ruins line wrapping and pagination!
+   * **Fix:** Bundle **metric-identical open-source fonts** in both your Web client (WOFF2) and export worker containers:
+     * **Carlito** = exact metric match for Calibri
+     * **Caladea** = exact metric match for Cambria
+     * **Liberation Sans / Arimo** = exact metric match for Arial
+     * **Liberation Serif / Tinos** = exact metric match for Times New Roman
+     * **Noto Sans / Noto Serif / Noto Color Emoji** = fallback coverage for global scripts.
+2. **OOXML (`.docx`, `.xlsx`, `.pptx`) Builders/Parsers:**
+   * OOXML files are ZIP containers holding dozens of XML parts (`word/document.xml`, `xl/worksheets/sheet1.xml`, `xl/sharedStrings.xml`, `ppt/slides/slide1.xml`, `[Content_Types].xml`, `_rels/.rels`).
+   * Write dedicated **bidirectional AST <-> OOXML converters** (e.g., Rust `calamine`/`rust_xlsxwriter` for Sheets, custom ZIP+XML builders for Docs/Slides) so formulas, master slides, comments, and tracked changes (`<w:ins>`, `<w:del>` for Docs Suggesting mode!) survive round-tripping cleanly.
+3. **Pixel-Perfect PDF / Image Export:**
+   * Do **not** rely on LibreOffice to convert your rich Docs/Slides to PDF—it introduces massive layout drift from what the user saw on screen!
+   * **Best Practice:** Run a headless pool of **Playwright / Chromium** rendering your *exact* client-side Docs/Slides/Sheets Print/Export route (`--print-to-pdf` or Canvas/SVG-to-PDF via **Skia/PDFKit**) so screen layout and PDF output match down to the subpixel! Use **LibreOffice Headless (`soffice --headless --convert-to`)** inside isolated sandboxes solely as a fallback adapter for legacy `.odt`, `.ods`, `.odp`, `.rtf`, and `.epub` conversions.
+4. **CSV/TSV Encoding Edge Cases:**
+   * Always handle UTF-8 BOM (`\uFEFF`) for Excel compatibility, locale delimiter detection (`,` vs `;`), RFC 4180 quoting (`"a, ""b"""`), and **CSV Formula Injection defense** (prefixing untrusted leading `=`, `+`, `-`, `@` on exported strings if needed).
+
+---
+
+# 5. Sandboxed Extensions, Macros & Apps Script (`Erweiterungen`)
+
+Every app in the videos includes **Add-ons (Workspace Marketplace)**, **Apps Script**, and (in Sheets) **Macros**:
+
+1. **Macro Recorder (Sheets):**
+   * Simply records user UI actions (`setBackground('#ff0000')`, `insertRowAfter(5)`) as serializable AST commands and transpiles them directly into TypeScript/JS function calls against your Spreadsheet API!
+2. **Server-Side Scripting (`Apps Script`):**
+   * Run user scripts in **Deno** or **`isolated-vm` / QuickJS-WASM** inside locked-down containers (`no raw filesystem`, `no arbitrary internal network access / SSRF protection` blocking `169.254.169.254`, `10.0.0.0/8`, `127.0.0.1`!).
+   * Expose clean RPC bindings (`DocsAPI`, `SheetsAPI`, `SlidesAPI`, `FormsAPI`, `MailAPI`, `FetchAPI`) that execute mutations through your **official CRDT/REST gateway** under the executing user's permission token.
+   * Enforce strict **CPU time caps** (e.g., 6 minutes max), **memory caps** (e.g., 256MB), and **rate limits**.
+3. **UI Add-ons (`Add-ons aufrufen`):**
+   * Render third-party/internal add-on sidebars and modals strictly inside **`<iframe sandbox="allow-scripts allow-forms">`**, with **zero `allow-same-origin`** (or on a completely separate origin domain!) communicating solely via typed `window.postMessage` capability RPC.
+
+---
+
+# 6. Master "Gotchas" Checklist (What Breaks in Production)
+
+Before writing line 1 of code, bake protections against these silent killers into your design:
+
+1. **Never store Sheets coordinates as `"A1"` in the database or formulas.** Always use stable `rowId` / `colId` CRDT references; compute `"A1"` strictly at the UI/export boundary.
+2. **Never trust client-side permission checks for `Protected Ranges`, `Suggesting Mode`, or `Quiz Grading`.** Enforce role-based mutation validation inside the authoritative server gateway before persisting or broadcasting CRDT deltas.
+3. **Never index rich-text CRDTs with raw JS `string.length` if mixing with Rust/C++ backends.** Standardize on UTF-16 or Unicode scalar counts across the wire and use `Intl.Segmenter` for visual grapheme cursor movement.
+4. **Never store large embedded base64 images inside CRDT documents.** Upload binaries to S3/MinIO first (`POST /assets`), deduplicate by **SHA-256 content hash**, and store only `{ assetId, width, height, cropRect }` inside the CRDT! Embedding base64 images into Yjs/OT documents blows up memory, kills WebSocket sync speed, and breaks version history diffs.
+5. **Never load the entire Sheet or 200-slide deck into GPU/DOM memory at once.** Virtualize Canvas cells, lazily hydrate offscreen slides, and cache thumbnail bitmaps.
+6. **Build a robust Test Fuzzing Harness (`Property-Based / Chaos Testing`) for your CRDTs:** Simulate 10 virtual users simultaneously typing, pasting, undoing, inserting rows, splitting tables, going offline for 50 operations, and reconnecting—asserting that **every client converges to the exact byte-identical AST** with zero orphaned marks or NaN coordinates.
+7. **Search Indexing (`Suche` across Drive & inside documents):** Use an async indexer worker (pushing text projections from compacted snapshots into **Meilisearch**, **Typesense**, or **Postgres `tsvector` + `pg_trgm`**) enforcing SpiceDB/OpenFGA ACL filtering on search results so users never see titles or snippets of documents they cannot access.
+
+---
+
+# 7. Realistic Build Order (Phased Implementation Roadmap)
+
+If you are building this from scratch with a small engineering team, do **not** start all four apps in parallel:
+
+1. **Phase 1 — The Platform Core:**
+   Keycloak OIDC + Postgres VFS + SpiceDB/OpenFGA ACLs + MinIO Asset Service + Rust/TS CRDT WebSocket Gateway + SharedWorker client sync + Version Snapshotter.
+2. **Phase 2 — Forms (Fastest ROI, Validates Dual-Plane & Sheets Prep):**
+   Schema Builder + Section Branching DAG + Public Submission Edge + Server-Side Quiz Grading + Pre-signed Uploads.
+3. **Phase 3 — Docs (Establishes Rich Text, Peritext, Comments & Suggesting Mode):**
+   ProseMirror/Canvas layout engine + Peritext CRDT + Suggesting marks + Comment relative anchoring + Pagination & Headless Chromium PDF export. (Everything learned in rich-text editing gets reused inside Slides text boxes and Sheets formatted text!).
+4. **Phase 4 — Slides (Scene Graph & Presenter):**
+   Canvas OBB Geometry + 3-tier Master/Layout/Slide inheritance + Smart Connectors + Linked Objects + Animation Timeline + Dual-Screen `BroadcastChannel` Presenter View.
+5. **Phase 5 — Sheets (Highest Algorithmic Complexity):**
+   Virtual 2D Canvas Grid + Stable Row/Col CRDT + WASM/Worker Formula Compiler + Interval-Tree Range DAG + Iterative Calculation + Pivot Tables + Form-to-Sheet Live Sync.
+6. **Phase 6 — Extensibility & Full Office Interop:**
+   Full `.docx`/`.xlsx`/`.pptx` OOXML lossless round-trippers, Offline OPFS SQLite mode, and sandboxed Apps Script / Macro execution.

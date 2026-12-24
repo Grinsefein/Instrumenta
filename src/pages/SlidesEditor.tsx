@@ -178,6 +178,8 @@ export default function SlidesEditor({ docId, onNavigate }: SlidesEditorProps) {
       onRename={state.renameDoc}
       onToggleStar={state.toggleStar}
       onSavePermissions={state.savePermissions}
+      onSaveShareSettings={state.saveShareSettings}
+      onUpdateMeta={state.updateMetaLocal}
       onCreateComment={state.createComment}
       onReplyComment={state.replyComment}
       onToggleCommentStatus={state.toggleCommentStatus}
@@ -510,6 +512,8 @@ interface InnerProps {
   onRename: (t: string) => Promise<void>;
   onToggleStar: () => Promise<void>;
   onSavePermissions: ReturnType<typeof useDocSession>['savePermissions'];
+  onSaveShareSettings: ReturnType<typeof useDocSession>['saveShareSettings'];
+  onUpdateMeta: ReturnType<typeof useDocSession>['updateMetaLocal'];
   onCreateComment: ReturnType<typeof useDocSession>['createComment'];
   onReplyComment: ReturnType<typeof useDocSession>['replyComment'];
   onToggleCommentStatus: ReturnType<typeof useDocSession>['toggleCommentStatus'];
@@ -534,6 +538,8 @@ function SlidesEditorInner({
   onRename,
   onToggleStar,
   onSavePermissions,
+  onSaveShareSettings,
+  onUpdateMeta,
   onCreateComment,
   onReplyComment,
   onToggleCommentStatus,
@@ -558,6 +564,7 @@ function SlidesEditorInner({
   const [companionTool, setCompanionTool] = useState<CompanionTool | null>(null);
   const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
   const [presentMenuOpen, setPresentMenuOpen] = useState(false);
+  const [moveOpen, setMoveOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [dragSlideIdx, setDragSlideIdx] = useState<number | null>(null);
   const [dropSlideIdx, setDropSlideIdx] = useState<number | null>(null);
@@ -1349,6 +1356,7 @@ function SlidesEditorInner({
         onCreateNewDeck: () => void handleCreateNewDeck(),
         onMakeCopy: () => void handleMakeDeckCopy(),
         onOpenShare: () => setShareOpen(true),
+        onOpenMove: () => setMoveOpen(true),
         onOpenHistory: () => toggleRightPanel('history'),
         onOpenComments: () => toggleRightPanel('comments'),
         onOpenDesignTab: openDesignTab,
@@ -1667,6 +1675,10 @@ function SlidesEditorInner({
       currentUser={user}
       companionTool={companionTool}
       onCompanionChange={handleCompanionChange}
+      onUpdateMeta={onUpdateMeta}
+      moveOpen={moveOpen}
+      onOpenMove={() => setMoveOpen(true)}
+      onCloseMove={() => setMoveOpen(false)}
       rightActions={
         <div ref={presentMenuRef} className="relative flex items-center shrink-0">
           <div className="inline-flex items-center rounded-full border border-[#DDD4C7] bg-white overflow-hidden">
@@ -2431,6 +2443,7 @@ function SlidesEditorInner({
           currentRole={role}
           onClose={() => setShareOpen(false)}
           onSavePermissions={onSavePermissions}
+          onSaveShareSettings={onSaveShareSettings}
           onSwitchPreviewRole={setRole}
         />
       )}

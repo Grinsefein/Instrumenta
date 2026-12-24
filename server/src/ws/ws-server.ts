@@ -40,7 +40,10 @@ interface Room {
     changes: { added: number[]; updated: number[]; removed: number[] },
     origin: unknown,
   ) => void;
+  evictTimer?: NodeJS.Timeout;
 }
+
+const EMPTY_ROOM_TTL_MS = 5 * 60 * 1000;
 
 export interface WsHubOptions {
   server: http.Server;
@@ -71,7 +74,13 @@ export function createWsHub(options: WsHubOptions): WsHub {
 
   function getOrCreateRoom(docId: string): Room {
     const existing = rooms.get(docId);
-    if (existing) return existing;
+    if (existing) {
+      if (existing.evictTimer) {
+        clearTimeout(existing.evictTimer);
+        existing.evictTimer = undefined;
+      }
+      return existing;
+    }
 
     const doc = store.getYDoc(docId);
     const awareness = new awarenessProtocol.Awareness(doc);
@@ -318,6 +327,16 @@ export function createWsHub(options: WsHubOptions): WsHub {
         }
         if (room.conns.size === 0) {
           store.flushToDisk();
+          if (room.evictTimer) clearTimeout(room.evictTimer);
+          room.evictTimer = setTimeout(() => {
+            if (room.conns.size === 0 && rooms.get(docId) === room) {
+              room.doc.off('update', room.onDocUpdate);
+              room.awareness.off('update', room.onAwarenessUpdate);
+              room.awareness.destroy();
+              rooms.delete(docId);
+            }
+          }, EMPTY_ROOM_TTL_MS);
+          room.evictTimer.unref?.();
         }
       });
     }) as any,
@@ -327,6 +346,7 @@ export function createWsHub(options: WsHubOptions): WsHub {
     closeRoom(docId: string) {
       const room = rooms.get(docId);
       if (room) {
+        if (room.evictTimer) clearTimeout(room.evictTimer);
         room.doc.off('update', room.onDocUpdate);
         room.awareness.off('update', room.onAwarenessUpdate);
         for (const [ws] of room.conns) ws.terminate();
@@ -336,6 +356,7 @@ export function createWsHub(options: WsHubOptions): WsHub {
     },
     close() {
       for (const room of rooms.values()) {
+        if (room.evictTimer) clearTimeout(room.evictTimer);
         room.doc.off('update', room.onDocUpdate);
         room.awareness.off('update', room.onAwarenessUpdate);
         for (const [ws] of room.conns) ws.terminate();

@@ -41,6 +41,9 @@ export interface BuildDocsMenusInput {
   onOpenComments: () => void;
   onOpenHistory: () => void;
   onOpenShare: () => void;
+  onOpenMove: () => void;
+  onSetMode?: (mode: 'editing' | 'suggesting' | 'viewing') => void;
+  viewingPreview?: boolean;
   onMakeCopy: () => void;
   onCreateNewDoc: () => void;
   onPastePlain: () => void;
@@ -73,6 +76,8 @@ export function buildDocsMenus(ctx: BuildDocsMenusInput): MenuDefinition[] {
   } = ctx;
 
   const currentLineSpacing = settings.lineSpacing;
+  const blockExport = !canEdit && Boolean(meta.disableDownloadCopyPrint);
+  const effectiveViewing = !canEdit || Boolean(ctx.viewingPreview);
 
   return [
     // 1. FILE
@@ -112,17 +117,18 @@ export function buildDocsMenus(ctx: BuildDocsMenusInput): MenuDefinition[] {
         },
         {
           label: 'Download',
+          disabled: blockExport,
           children: [
-            { label: 'Microsoft Word (.docx)', onClick: () => editor && exportDocDocx(meta.title, editor.getHTML()) },
-            { label: 'PDF Document (.pdf)', onClick: () => window.print() },
-            { label: 'Rich Text Format (.rtf)', onClick: () => editor && exportDocRtf(meta.title, editor.getHTML()) },
-            { label: 'Plain Text (.txt)', onClick: () => editor && exportDocTxt(meta.title, editor.getHTML()) },
-            { label: 'Web Page (.html)', onClick: () => editor && exportDocHtml(meta.title, editor.getHTML()) },
-            { label: 'Markdown (.md)', onClick: () => editor && exportDocMarkdown(meta.title, editor.getHTML()) },
+            { label: 'Microsoft Word (.docx)', disabled: blockExport, onClick: () => editor && exportDocDocx(meta.title, editor.getHTML()) },
+            { label: 'PDF Document (.pdf)', disabled: blockExport, onClick: () => window.print() },
+            { label: 'Rich Text Format (.rtf)', disabled: blockExport, onClick: () => editor && exportDocRtf(meta.title, editor.getHTML()) },
+            { label: 'Plain Text (.txt)', disabled: blockExport, onClick: () => editor && exportDocTxt(meta.title, editor.getHTML()) },
+            { label: 'Web Page (.html)', disabled: blockExport, onClick: () => editor && exportDocHtml(meta.title, editor.getHTML()) },
+            { label: 'Markdown (.md)', disabled: blockExport, onClick: () => editor && exportDocMarkdown(meta.title, editor.getHTML()) },
           ],
         },
         { label: 'Rename', dividerBefore: true, onClick: ctx.onJumpRename, disabled: !canEdit },
-        { label: 'Move to workspace', onClick: () => ctx.onNavigate('/docs') },
+        { label: 'Move', onClick: ctx.onOpenMove },
         { label: 'Move to trash', onClick: () => ctx.onOpenDialog('confirmDelete'), disabled: !canEdit },
         {
           label: t('versionHistory'),
@@ -145,7 +151,7 @@ export function buildDocsMenus(ctx: BuildDocsMenusInput): MenuDefinition[] {
           })),
         },
         { label: 'Page setup', dividerBefore: true, onClick: () => ctx.onOpenDialog('pageSetup') },
-        { label: t('printPdf'), shortcut: 'Ctrl+P', onClick: () => window.print() },
+        { label: t('printPdf'), shortcut: 'Ctrl+P', disabled: blockExport, onClick: () => window.print() },
       ],
     },
 
@@ -188,25 +194,39 @@ export function buildDocsMenus(ctx: BuildDocsMenusInput): MenuDefinition[] {
           children: [
             {
               label: 'Editing',
-              checked: canEdit && !suggestionMode,
+              checked: !effectiveViewing && !suggestionMode,
               disabled: !canEdit,
               onClick: () => {
-                if (suggestionMode) ctx.onToggleSuggestionMode();
-                editor?.setEditable(canEdit);
+                if (ctx.onSetMode) {
+                  ctx.onSetMode('editing');
+                } else {
+                  if (suggestionMode) ctx.onToggleSuggestionMode();
+                  editor?.setEditable(canEdit);
+                }
               },
             },
             {
               label: 'Suggesting',
-              checked: canEdit && suggestionMode,
+              checked: !effectiveViewing && suggestionMode,
               disabled: !canEdit,
               onClick: () => {
-                if (!suggestionMode) ctx.onToggleSuggestionMode();
+                if (ctx.onSetMode) {
+                  ctx.onSetMode('suggesting');
+                } else if (!suggestionMode) {
+                  ctx.onToggleSuggestionMode();
+                }
               },
             },
             {
               label: 'Viewing',
-              checked: !canEdit,
-              onClick: () => ctx.onOpenDialog('security'),
+              checked: effectiveViewing,
+              onClick: () => {
+                if (ctx.onSetMode) {
+                  ctx.onSetMode('viewing');
+                } else {
+                  editor?.setEditable(false);
+                }
+              },
             },
           ],
         },
@@ -302,7 +322,7 @@ export function buildDocsMenus(ctx: BuildDocsMenusInput): MenuDefinition[] {
           disabled: !canEdit,
           onClick: () => ctx.onOpenDialog('symbols'),
         },
-        { label: t('insertLink'), shortcut: 'Ctrl+K', dividerBefore: true, onClick: ctx.onOpenLink, disabled: !canEdit },
+        { label: t('insertLink'), dividerBefore: true, onClick: ctx.onOpenLink, disabled: !canEdit },
         {
           label: 'Chart (Recharts)',
           disabled: !canEdit,
@@ -466,7 +486,7 @@ export function buildDocsMenus(ctx: BuildDocsMenusInput): MenuDefinition[] {
             },
           ],
         },
-        { label: t('docsWordCount'), shortcut: 'Ctrl+Shift+C', onClick: ctx.onOpenWordCount },
+        { label: 'Word count', shortcut: 'Ctrl+Shift+C', onClick: ctx.onOpenWordCount },
         { label: 'Review suggested edits', onClick: ctx.onOpenComments },
         { label: 'Document outline', checked: settings.showOutline, onClick: () => ctx.onUpdateSettings({ showOutline: !settings.showOutline }) },
         { label: 'Line numbers', checked: settings.showLineNumbers, onClick: () => ctx.onUpdateSettings({ showLineNumbers: !settings.showLineNumbers }) },

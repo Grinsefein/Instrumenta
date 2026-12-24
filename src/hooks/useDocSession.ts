@@ -25,7 +25,7 @@ export function useDocSession(docId: string) {
   const token = auth.token ?? undefined;
 
   const [meta, setMeta] = useState<DocMeta | null>(null);
-  const [role, setRole] = useState<DocRole>('editor');
+  const [role, setRole] = useState<DocRole>('viewer');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -163,13 +163,19 @@ export function useDocSession(docId: string) {
     }
   }, [docId, meta, user.email, showSnackbar]);
 
-  const savePermissions = useCallback(
-    async (sharedWith: PermissionEntry[]) => {
+  const saveShareSettings = useCallback(
+    async (patch: {
+      sharedWith?: PermissionEntry[];
+      linkAccess?: 'restricted' | 'anyone';
+      linkRole?: Exclude<DocRole, 'owner'>;
+      linkExpiresAt?: number | null;
+      disableDownloadCopyPrint?: boolean;
+    }) => {
       try {
         const res = await apiFetch(`/api/docs/${docId}/permissions`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sharedWith, userEmail: user.email }),
+          body: JSON.stringify({ ...patch, userEmail: user.email }),
         });
         if (res.ok) {
           const data = (await res.json()) as { doc: DocMeta };
@@ -186,6 +192,15 @@ export function useDocSession(docId: string) {
     },
     [docId, user.email, showSnackbar]
   );
+
+  const savePermissions = useCallback(
+    async (sharedWith: PermissionEntry[]) => saveShareSettings({ sharedWith }),
+    [saveShareSettings]
+  );
+
+  const updateMetaLocal = useCallback((updated: DocMeta) => {
+    setMeta(updated);
+  }, []);
 
   const createComment = useCallback(
     async (body: string, anchorText: string, anchorRef?: string) => {
@@ -332,6 +347,8 @@ export function useDocSession(docId: string) {
     renameDoc,
     toggleStar,
     savePermissions,
+    saveShareSettings,
+    updateMetaLocal,
     createComment,
     replyComment,
     toggleCommentStatus,

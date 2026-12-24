@@ -5,10 +5,13 @@ import * as Y from 'yjs';
 import type {
   CommentReply,
   CommentThread,
+  DocActivityEntry,
   DocKind,
   DocMeta,
   DocRole,
   DocSnapshot,
+  FolderMeta,
+  LinkAccessKind,
   PermissionEntry,
   SheetChart,
   SheetMeta,
@@ -56,6 +59,8 @@ interface PersistedDatabase {
   comment_thread: Record<string, CommentThread>;
   form_definition: Record<string, FormDefinition>;
   form_response: Record<string, FormResponse[]>;
+  folders: Record<string, FolderMeta>;
+  activity_log: Record<string, DocActivityEntry[]>;
 }
 
 const DEFAULT_DB: PersistedDatabase = {
@@ -67,6 +72,8 @@ const DEFAULT_DB: PersistedDatabase = {
   comment_thread: {},
   form_definition: {},
   form_response: {},
+  folders: {},
+  activity_log: {},
 };
 
 function ensureDir(dirPath: string) {
@@ -2428,6 +2435,8 @@ export class WorkspaceStore {
           comment_thread: parsed.comment_thread ?? {},
           form_definition: parsed.form_definition ?? {},
           form_response: parsed.form_response ?? {},
+          folders: parsed.folders ?? {},
+          activity_log: parsed.activity_log ?? {},
         };
       }
     } catch (err) {
@@ -2609,7 +2618,12 @@ export class WorkspaceStore {
     ownerEmail: string;
     templateId?: string;
     starred?: boolean;
+    folderId?: string | null;
     sharedWith?: PermissionEntry[];
+    linkAccess?: LinkAccessKind;
+    linkRole?: Exclude<DocRole, 'owner'>;
+    linkExpiresAt?: number | null;
+    disableDownloadCopyPrint?: boolean;
   }): DocMeta {
     const id = input.id && isValidDocId(input.id) ? input.id : `${input.kind}-${crypto.randomBytes(5).toString('hex')}`;
     const now = Date.now();
@@ -2619,9 +2633,14 @@ export class WorkspaceStore {
       title: input.title.trim() || `Untitled ${input.kind}`,
       ownerEmail: input.ownerEmail || 'anonymous@workdesk.local',
       ownerName: input.ownerName || 'Anonymous',
+      folderId: input.folderId && this.db.folders[input.folderId] ? input.folderId : null,
       starred: Boolean(input.starred),
       trashed: false,
       sharedWith: input.sharedWith ?? [],
+      linkAccess: input.linkAccess ?? 'restricted',
+      linkRole: input.linkRole ?? 'viewer',
+      linkExpiresAt: input.linkExpiresAt ?? null,
+      disableDownloadCopyPrint: Boolean(input.disableDownloadCopyPrint),
       createdAt: now,
       updatedAt: now,
       latestSnapshotId: null,
@@ -2650,20 +2669,209 @@ export class WorkspaceStore {
     this.db.doc_meta[id] = meta;
     this.liveDocs.set(id, ydoc);
     this.saveSnapshot(id, 'Initial version', meta.ownerName);
+    this.recordActivity(id, 'created', meta.ownerName, meta.ownerEmail, `Created ${meta.kind} "${meta.title}"`);
     this.schedulePersist();
     return meta;
   }
 
-  updateDocMeta(id: string, patch: Partial<Pick<DocMeta, 'title' | 'starred' | 'trashed' | 'sharedWith'>>): DocMeta | null {
+  updateDocMeta(
+    id: string,
+    patch: Partial<
+      Pick<
+        DocMeta,
+        | 'title'
+        | 'starred'
+        | 'trashed'
+        | 'sharedWith'
+        | 'folderId'
+        | 'linkAccess'
+        | 'linkRole'
+        | 'linkExpiresAt'
+        | 'disableDownloadCopyPrint'
+      >
+    >,
+  ): DocMeta | null {
     const meta = this.getDocMeta(id);
     if (!meta) return null;
     if (patch.title !== undefined) meta.title = patch.title.trim() || meta.title;
     if (patch.starred !== undefined) meta.starred = Boolean(patch.starred);
     if (patch.trashed !== undefined) meta.trashed = Boolean(patch.trashed);
     if (patch.sharedWith !== undefined) meta.sharedWith = patch.sharedWith;
+    if (patch.folderId !== undefined) {
+      meta.folderId = patch.folderId && this.db.folders[patch.folderId] ? patch.folderId : null;
+    }
+    if (patch.linkAccess !== undefined) meta.linkAccess = patch.linkAccess;
+    if (patch.linkRole !== undefined) meta.linkRole = patch.linkRole;
+    if (patch.linkExpiresAt !== undefined) meta.linkExpiresAt = patch.linkExpiresAt;
+    if (patch.disableDownloadCopyPrint !== undefined) {
+      meta.disableDownloadCopyPrint = Boolean(patch.disableDownloadCopyPrint);
+    }
     meta.updatedAt = Date.now();
     this.schedulePersist();
     return meta;
+  }
+
+  // --- Folders (native workspace hierarchy with cycle prevention) ---
+  listFolders(): FolderMeta[] {
+    return Object.values(this.db.folders).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  getFolder(id: string): FolderMeta | null {
+    return this.db.folders[id] ?? null;
+  }
+
+  createFolder(input: {
+    name: string;
+    parentId?: string | null;
+    ownerEmail: string;
+    ownerName: string;
+    color?: string;
+  }): FolderMeta {
+    const id = `fld-${crypto.randomBytes(5).toString('hex')}`;
+    const now = Date.now();
+    const parentId = input.parentId && this.db.folders[input.parentId] ? input.parentId : null;
+    const folder: FolderMeta = {
+      id,
+      name: input.name.trim().slice(0, 100) || 'Untitled folder',
+      parentId,
+      ownerEmail: input.ownerEmail || 'anonymous@workdesk.local',
+      ownerName: input.ownerName || 'Anonymous',
+      color: input.color,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db.folders[id] = folder;
+    this.schedulePersist();
+    return folder;
+  }
+
+  isFolderDescendant(candidateId: string, ancestorId: string): boolean {
+    let curr: string | null = candidateId;
+    const visited = new Set<string>();
+    while (curr && !visited.has(curr)) {
+      if (curr === ancestorId) return true;
+      visited.add(curr);
+      curr = this.db.folders[curr]?.parentId ?? null;
+    }
+    return false;
+  }
+
+  updateFolder(
+    id: string,
+    patch: { name?: string; parentId?: string | null; color?: string },
+  ): { ok: true; folder: FolderMeta } | { ok: false; error: string; status: number } {
+    const folder = this.db.folders[id];
+    if (!folder) return { ok: false, error: 'Folder not found', status: 404 };
+    if (patch.parentId !== undefined) {
+      if (patch.parentId === null || patch.parentId === '') {
+        folder.parentId = null;
+      } else if (!this.db.folders[patch.parentId]) {
+        return { ok: false, error: 'Destination folder not found', status: 404 };
+      } else if (this.isFolderDescendant(patch.parentId, id)) {
+        return { ok: false, error: 'Cannot move a folder into itself or a subfolder', status: 400 };
+      } else {
+        folder.parentId = patch.parentId;
+      }
+    }
+    if (patch.name !== undefined) {
+      const trimmed = patch.name.trim().slice(0, 100);
+      if (trimmed) folder.name = trimmed;
+    }
+    if (patch.color !== undefined) {
+      folder.color = patch.color;
+    }
+    folder.updatedAt = Date.now();
+    this.schedulePersist();
+    return { ok: true, folder };
+  }
+
+  deleteFolder(id: string): boolean {
+    const folder = this.db.folders[id];
+    if (!folder) return false;
+    const parentId = folder.parentId ?? null;
+    // Reparent children and contained documents cleanly so nothing is lost
+    for (const child of Object.values(this.db.folders)) {
+      if (child.parentId === id) child.parentId = parentId;
+    }
+    for (const doc of Object.values(this.db.doc_meta)) {
+      if (doc.folderId === id) doc.folderId = parentId;
+    }
+    delete this.db.folders[id];
+    this.schedulePersist();
+    return true;
+  }
+
+  // --- Activity / audit trail ---
+  recordActivity(
+    docId: string,
+    action: DocActivityEntry['action'],
+    actorName: string,
+    actorEmail: string,
+    detail: string,
+  ): DocActivityEntry {
+    const entry: DocActivityEntry = {
+      id: `act-${crypto.randomBytes(5).toString('hex')}`,
+      docId,
+      action,
+      actorName: actorName || 'Anonymous',
+      actorEmail: actorEmail || '',
+      detail: detail.slice(0, 240),
+      ts: Date.now(),
+    };
+    const list = this.db.activity_log[docId] ?? [];
+    list.unshift(entry);
+    if (list.length > 100) list.length = 100;
+    this.db.activity_log[docId] = list;
+    this.schedulePersist();
+    return entry;
+  }
+
+  listActivity(docId: string): DocActivityEntry[] {
+    return (this.db.activity_log[docId] ?? []).slice(0, 50);
+  }
+
+  // Lightweight plain-text extraction for server-side content search
+  getSearchableText(docId: string): string {
+    const meta = this.getDocMeta(docId);
+    if (!meta) return '';
+    const chunks: string[] = [meta.title, meta.ownerName, meta.ownerEmail];
+    try {
+      const ydoc = this.liveDocs.get(docId);
+      if (ydoc) {
+        if (meta.kind === 'doc') {
+          const text = ydoc.getXmlFragment('default').toString().replace(/<[^>]+>/g, ' ');
+          chunks.push(text.slice(0, 4000));
+        } else if (meta.kind === 'slide') {
+          const slidesArr = ydoc.getArray<SlidePage>('slides');
+          slidesArr.forEach((s) => {
+            if (s.notes) chunks.push(s.notes);
+            for (const el of s.elements ?? []) {
+              if (el.text) chunks.push(el.text);
+            }
+          });
+        } else if (meta.kind === 'sheet') {
+          const cellsRoot = ydoc.getMap<Y.Map<{ value?: unknown }>>('cells');
+          let count = 0;
+          cellsRoot.forEach((tab) => {
+            tab.forEach((cell) => {
+              if (count < 200 && cell?.value) {
+                chunks.push(String(cell.value));
+                count += 1;
+              }
+            });
+          });
+        }
+      } else if (meta.kind === 'form') {
+        const def = this.db.form_definition[docId];
+        if (def) {
+          chunks.push(def.description ?? '');
+          for (const q of def.questions ?? []) chunks.push(q.title);
+        }
+      }
+    } catch {
+      // Ignore search indexing errors for individual docs
+    }
+    return chunks.join(' ').toLowerCase();
   }
 
   deleteDocPermanent(id: string): boolean {
@@ -2671,6 +2879,7 @@ export class WorkspaceStore {
     delete this.db.doc_meta[id];
     delete this.db.form_definition[id];
     delete this.db.form_response[id];
+    delete this.db.activity_log[id];
     this.db.doc_update = this.db.doc_update.filter((u) => u.docId !== id);
     this.db.doc_snapshot = this.db.doc_snapshot.filter((s) => s.docId !== id);
     for (const [tid, thread] of Object.entries(this.db.comment_thread)) {

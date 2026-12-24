@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ListTree, Search, X } from 'lucide-react';
 
 export interface OutlineHeading {
@@ -27,6 +27,17 @@ export function DocOutlineSidebar({
   onClose,
 }: DocOutlineSidebarProps) {
   const [filter, setFilter] = useState('');
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window === 'undefined' ? true : window.matchMedia('(min-width: 1024px)').matches
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const onChange = () => setIsDesktop(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -138,33 +149,33 @@ export function DocOutlineSidebar({
     </>
   );
 
-  return (
-    <>
-      {/* Desktop docked left sidebar */}
+  if (isDesktop) {
+    return (
       <aside
         data-testid="docs-outline-sidebar"
-        className="no-print hidden lg:flex flex-col w-60 shrink-0 bg-[#F8FAFD] border-r border-[#E1E3E1] overflow-hidden"
+        className="no-print flex flex-col w-60 shrink-0 bg-[#F8FAFD] border-r border-[#E1E3E1] overflow-hidden"
       >
         {listContent}
       </aside>
+    );
+  }
 
-      {/* Mobile / tablet slide-up sheet */}
-      <div
-        className="no-print lg:hidden fixed inset-0 z-50 flex items-end bg-[#1F1F1F]/35 backdrop-blur-[1px] animate-m3-scrim"
-        onClick={onClose}
+  return (
+    <div
+      className="no-print fixed inset-0 z-50 flex items-end bg-[#1F1F1F]/35 backdrop-blur-[1px] animate-m3-scrim"
+      onClick={onClose}
+    >
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        data-testid="docs-outline-mobile-sheet"
+        className="w-full max-h-[68vh] flex flex-col bg-[#F8FAFD] rounded-t-[28px] border-t border-[#DCE2EA] shadow-[0_-8px_32px_rgba(15,23,42,0.18)] overflow-hidden animate-m3-pop pb-[env(safe-area-inset-bottom)]"
+        onClick={(e) => e.stopPropagation()}
       >
-        <aside
-          role="dialog"
-          aria-modal="true"
-          aria-label={title}
-          data-testid="docs-outline-mobile-sheet"
-          className="w-full max-h-[68vh] flex flex-col bg-[#F8FAFD] rounded-t-[28px] border-t border-[#DCE2EA] shadow-[0_-8px_32px_rgba(15,23,42,0.18)] overflow-hidden animate-m3-pop pb-[env(safe-area-inset-bottom)]"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div className="w-9 h-1 rounded-full bg-[#C4C7C5] mx-auto mt-2.5 shrink-0" />
-          {listContent}
-        </aside>
-      </div>
-    </>
+        <div className="w-9 h-1 rounded-full bg-[#C4C7C5] mx-auto mt-2.5 shrink-0" />
+        {listContent}
+      </aside>
+    </div>
   );
 }

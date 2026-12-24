@@ -67,6 +67,15 @@ export function isRegisteredEmail(email: string, users: UserRepository): boolean
   return Boolean(users.getRecordByEmail(email));
 }
 
+function resolveLinkRole(meta: { linkAccess?: string; linkRole?: DocRole; linkExpiresAt?: number | null }): DocRole | null {
+  if (meta.linkAccess !== 'anyone') return null;
+  if (typeof meta.linkExpiresAt === 'number' && meta.linkExpiresAt > 0 && Date.now() > meta.linkExpiresAt) {
+    return null;
+  }
+  const role = meta.linkRole ?? 'viewer';
+  return role === 'owner' ? 'viewer' : role;
+}
+
 export function canViewDocInList(
   store: WorkspaceStore,
   users: UserRepository,
@@ -82,8 +91,9 @@ export function canViewDocInList(
 
 /**
  * Resolves the caller's role for a document. Unauthenticated callers can never
- * own or edit documents owned by a registered account, and other registered
- * accounts must be explicitly shared on a document to edit it.
+ * own or edit documents owned by a registered account (unless granted via an
+ * active non-expired share link), and other registered accounts must be
+ * explicitly shared or use an active share link.
  */
 export function resolveDocRole(
   store: WorkspaceStore,
@@ -94,13 +104,15 @@ export function resolveDocRole(
   const meta = store.getDocMeta(docId);
   if (!meta) return 'viewer';
   const ownerIsRegistered = isRegisteredEmail(meta.ownerEmail, users);
+  const linkRole = resolveLinkRole(meta);
   if (identity.kind === 'authenticated') {
     const explicit = store.getExplicitRoleForUser(docId, identity.email);
     if (explicit) return explicit;
+    if (linkRole) return linkRole;
     return ownerIsRegistered ? 'viewer' : 'editor';
   }
   if (ownerIsRegistered) {
-    return 'viewer';
+    return linkRole ?? 'viewer';
   }
   if (identity.kind === 'demo') {
     return store.getRoleForUser(docId, identity.email);

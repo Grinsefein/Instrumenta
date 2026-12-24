@@ -23,6 +23,7 @@ export interface BuildSheetsMenusInput {
   onMakeCopy: () => void;
   onOpenImport: () => void;
   onOpenShare: () => void;
+  onOpenMove: () => void;
   onOpenHistory: () => void;
   onOpenComments: () => void;
   onOpenCharts: () => void;
@@ -63,6 +64,7 @@ const QUICK_FUNCTIONS = ['SUM', 'AVERAGE', 'COUNT', 'MAX', 'MIN', 'IF', 'VLOOKUP
 
 export function buildSheetsMenus(ctx: BuildSheetsMenusInput): MenuDefinition[] {
   const { meta, sheets, activeSheet, rawBySheetName, selectedRow, selectedCol, settings, canEdit, t } = ctx;
+  const blockExport = !canEdit && Boolean(meta.disableDownloadCopyPrint);
 
   return [
     // 1. FILE
@@ -98,16 +100,17 @@ export function buildSheetsMenus(ctx: BuildSheetsMenusInput): MenuDefinition[] {
         },
         {
           label: 'Download',
+          disabled: blockExport,
           children: [
-            { label: 'Microsoft Excel (.xlsx)', onClick: () => void exportSheetXlsx(meta.title, sheets, rawBySheetName) },
-            { label: 'PDF Document (.pdf)', onClick: () => window.print() },
-            { label: 'Web Page (.html)', onClick: () => exportSheetHtml(meta.title, activeSheet, rawBySheetName) },
-            { label: 'Comma Separated Values (.csv)', onClick: () => exportSheetCsv(meta.title, activeSheet, rawBySheetName, sheets) },
-            { label: 'Tab Separated Values (.tsv)', onClick: () => exportSheetTsv(meta.title, activeSheet, rawBySheetName) },
+            { label: 'Microsoft Excel (.xlsx)', disabled: blockExport, onClick: () => void exportSheetXlsx(meta.title, sheets, rawBySheetName) },
+            { label: 'PDF Document (.pdf)', disabled: blockExport, onClick: () => window.print() },
+            { label: 'Web Page (.html)', disabled: blockExport, onClick: () => exportSheetHtml(meta.title, activeSheet, rawBySheetName) },
+            { label: 'Comma Separated Values (.csv)', disabled: blockExport, onClick: () => exportSheetCsv(meta.title, activeSheet, rawBySheetName, sheets) },
+            { label: 'Tab Separated Values (.tsv)', disabled: blockExport, onClick: () => exportSheetTsv(meta.title, activeSheet, rawBySheetName) },
           ],
         },
         { label: 'Rename', dividerBefore: true, onClick: ctx.onJumpRename, disabled: !canEdit },
-        { label: 'Move to workspace', onClick: () => ctx.onNavigate('/sheets') },
+        { label: 'Move', onClick: ctx.onOpenMove },
         { label: 'Move to trash', onClick: () => ctx.onOpenDialog('confirmDelete'), disabled: !canEdit },
         {
           label: t('versionHistory'),
@@ -117,7 +120,7 @@ export function buildSheetsMenus(ctx: BuildSheetsMenusInput): MenuDefinition[] {
         { label: 'Details', dividerBefore: true, onClick: () => ctx.onOpenDialog('details') },
         { label: 'Security limitations', onClick: () => ctx.onOpenDialog('security') },
         { label: 'Settings', onClick: () => ctx.onOpenDialog('settings') },
-        { label: t('printPdf'), shortcut: 'Ctrl+P', dividerBefore: true, onClick: () => window.print() },
+        { label: t('printPdf'), shortcut: 'Ctrl+P', dividerBefore: true, disabled: blockExport, onClick: () => window.print() },
       ],
     },
 

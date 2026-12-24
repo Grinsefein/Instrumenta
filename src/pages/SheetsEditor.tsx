@@ -164,6 +164,8 @@ export default function SheetsEditor({ docId, onNavigate }: SheetsEditorProps) {
       onRename={state.renameDoc}
       onToggleStar={state.toggleStar}
       onSavePermissions={state.savePermissions}
+      onSaveShareSettings={state.saveShareSettings}
+      onUpdateMeta={state.updateMetaLocal}
       onCreateComment={state.createComment}
       onReplyComment={state.replyComment}
       onToggleCommentStatus={state.toggleCommentStatus}
@@ -190,6 +192,8 @@ interface InnerProps {
   onRename: (t: string) => Promise<void>;
   onToggleStar: () => Promise<void>;
   onSavePermissions: ReturnType<typeof useDocSession>['savePermissions'];
+  onSaveShareSettings: ReturnType<typeof useDocSession>['saveShareSettings'];
+  onUpdateMeta: ReturnType<typeof useDocSession>['updateMetaLocal'];
   onCreateComment: ReturnType<typeof useDocSession>['createComment'];
   onReplyComment: ReturnType<typeof useDocSession>['replyComment'];
   onToggleCommentStatus: ReturnType<typeof useDocSession>['toggleCommentStatus'];
@@ -214,6 +218,8 @@ function SheetsEditorInner({
   onRename,
   onToggleStar,
   onSavePermissions,
+  onSaveShareSettings,
+  onUpdateMeta,
   onCreateComment,
   onReplyComment,
   onToggleCommentStatus,
@@ -225,6 +231,7 @@ function SheetsEditorInner({
   const { t } = useI18n();
   const { showSnackbar } = useSnackbar();
   const canEdit = role === 'owner' || role === 'editor';
+  const [moveOpen, setMoveOpen] = useState(false);
   const ydoc = session.doc;
   const undoManagerRef = useRef<Y.UndoManager | null>(null);
 
@@ -1801,6 +1808,7 @@ function SheetsEditorInner({
         onMakeCopy: () => void handleMakeSheetCopy(),
         onOpenImport: () => fileInputRef.current?.click(),
         onOpenShare: () => setShareOpen(true),
+        onOpenMove: () => setMoveOpen(true),
         onOpenHistory: () => toggleRightPanel('history'),
         onOpenComments: () => toggleRightPanel('comments'),
         onOpenCharts: () => toggleRightPanel('charts'),
@@ -1995,6 +2003,11 @@ function SheetsEditorInner({
       onOpenHistory={() => toggleRightPanel('history')}
       onOpenShare={() => setShareOpen(true)}
       onToggleOffline={onToggleOffline}
+      onUpdateMeta={onUpdateMeta}
+      moveOpen={moveOpen}
+      onOpenMove={() => setMoveOpen(true)}
+      onCloseMove={() => setMoveOpen(false)}
+      onRestoreEditorFocus={() => gridContainerRef.current?.focus()}
     >
       <input ref={fileInputRef} type="file" accept=".csv,.xlsx" onChange={handleImportFile} className="hidden" />
 
@@ -2601,6 +2614,7 @@ function SheetsEditorInner({
           currentRole={role}
           onClose={() => setShareOpen(false)}
           onSavePermissions={onSavePermissions}
+          onSaveShareSettings={onSaveShareSettings}
           onSwitchPreviewRole={setRole}
         />
       )}

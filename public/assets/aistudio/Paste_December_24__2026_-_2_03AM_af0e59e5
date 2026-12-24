@@ -1,0 +1,326 @@
+Based on **all four Google Workspace reference walkthroughs** (every menu, submenu, toolbar pill, modal, and micro-interaction) combined with your **`instrumenta-current-outline.md`**, this audit breaks down:
+1. **Structural UI/UX inconsistencies & lag bottlenecks already visible in Instrumenta’s architecture**
+2. **Exact, Google-parity fulfillment spec for every tiny menu item, toolbar control, context menu, and edge case** across HomeHub, Shared Chrome, Docs, Sheets, Slides, and Forms
+3. **Exact performance engineering rules** to make Instrumenta feel instant and 60fps
+4. **What I need from your codebase next** to audit every single click handler line-by-line.
+
+---
+
+# 1. Immediate Inconsistencies & Lag Root-Causes Exposed by Your Outline
+
+Before looking at individual buttons, your outline already reveals **7 systemic defects** that directly cause inconsistent menus and UI lag:
+
+| Symptom in User Experience | Root Cause in `instrumenta-current-outline.md` | Exact Fix |
+| :--- | :--- | :--- |
+| **Inconsistent menus, shortcuts & missing dialogs across apps** | `buildDocsMenus`, `buildSheetsMenus`, `buildSlidesMenus` + 3 separate `*MenuDialogs.tsx` + 3 separate command palettes (`600–900` lines each); `FormsEditor` sits outside the shared menu pattern. | Unify into **one declarative `ActionRegistry` + `CommandPalette` in `EditorShell`**. Every action defines `{ id, label, shortcut, icon, enabledWhen(ctx), visibleInModes, execute }`. Apps only register app-specific actions; `File`, `Edit` (Undo/Redo/Find), `Share`, `Version History`, `Details`, `Move`, `Copy`, `Print`, `Settings`, `Help` live **once** in `EditorShell`. |
+| **Laggy typing & scrolling in Sheets** | `SheetsEditor` (`2,721` LOC) lacks grid virtualization (`P4`), and `formulaEngine.ts` (`1,095` LOC) evaluates synchronously on the main React thread. | Replace DOM table/divs with an **HTML5 `<canvas>` virtualized viewport** (or virtualized fixed-row/col window) + move `formulaEngine.ts` into a **Web Worker** with topological dirty-subgraph recalc. |
+| **Keystroke jank & cursor jumps in Docs** | `applyDomPagination.ts` (`601` LOC) mutates/measures DOM geometry post-render alongside TipTap/ProseMirror, causing forced synchronous reflows (`read -> write -> read`). | Batch DOM reads/writes via `requestAnimationFrame`, paginate **only from the dirty block forward** (stop when page-break offsets stabilize), and never mutate ProseMirror-owned text DOM nodes directly (use spacer/margin widgets or ProseMirror decorations). |
+| **Slow drag/typing in Slides (>15 slides)** | `SlidesEditor` (`2,475` LOC) renders live elements across both canvas and filmstrip without cached bitmaps; React re-renders the whole slide tree on pointer move. | Drive live drag/resize/rotate via **CSS `transform` / imperative canvas refs** during `pointermove` (commit to React/Yjs only on `pointerup`), and cache left filmstrip thumbnails as **debounced `OffscreenCanvas` / PNG snapshots**. |
+| **Random 100–300ms typing/cursor freezes across all clients** | `store.ts` (`3,223` LOC) runs `JSON.stringify` over the **entire** `workspace-store.json` (plus base64 Yjs updates & snapshots) every `150ms` on the Node event loop; empty WS rooms are never evicted. | Migrate to **SQLite (`better-sqlite3` / `node:sqlite`)** incremental `INSERT` for Yjs WAL deltas + periodic compacted snapshots + LRU room eviction (`ttl = 5m` after last disconnect). |
+| **Role-gated menus still let viewers edit / leak controls** | `store.ts` defaults non-owners to `editor`, `useDocSession` sets an optimistic `editor` role, and `ShareDialog` "Copy link" is cosmetic. | Default to `none` (private), enforce read/write gates in both REST and WS, and hide/disable edit controls cleanly when `role === 'viewer'` or `'commenter'`. |
+| **Dead stubs breaking user trust** | `Move` is a stub, `Drive` nav drawer is "Coming soon", `Share` email is `mailto:`, `Copy link` is cosmetic, `ShareDialog` has hardcoded non-i18n strings. | **Golden Rule of Polish:** Never leave a clickable menu item that does nothing or lies. Either implement it end-to-end or cleanly hide/tag it until ready. |
+
+---
+
+# 2. Exact Menu-by-Menu, Tool-by-Tool Fulfillment Spec (Google Workspace Standard)
+
+Below is **every small tool, menu item, toolbar control, context menu, and state transition** observed in Google's products—and what separates a *"looks like Google"* clone from a *"works like Google"* clone.
+
+---
+
+## A. Shared Chrome & HomeHub (`HomeHub.tsx` + `EditorShell.tsx`)
+
+### 1. HomeHub (`/`, `/docs`, `/sheets`, `/slides`, `/forms`)
+* **App Switcher & Nav Drawer:** Switching between Docs/Sheets/Slides/Forms preserves scroll/filter state; the **Template Gallery** must be collapsible (`Vorlagengalerie` expanded/collapsed persisted in `localStorage`).
+* **File Cards / List Rows:**
+  * **Hover & Overflow (`⋮`) Context Menu:** `Rename` (inline or modal pre-selected without extension), `Make a copy` (opens copy or shows toast with "Open"), `Move to` (folder tree modal), `Add/Remove Star`, `Open in new tab`, `Available offline` toggle (with checkmark badge on card), `Move to trash`.
+  * **Trash (`Papierkorb`) View:** Must **replace** normal context options with **`Restore`** and **`Delete forever`** (with confirmation modal), and display read-only preview instead of opening into live editing!
+* **Search Bar:** Must support instant debounce + `owner:`, `type:`, `is:starred` operators and query the server (not fetch-all client filtering).
+* **Empty States & File Import:** Drag-and-drop onto HomeHub (`.docx`, `.xlsx`, `.pptx`, `.csv`, `.md`, `.html`) must show upload progress, auto-convert into the matching Instrumenta doc type, and open it cleanly.
+
+### 2. Shared Top Header (`EditorShell.tsx`)
+* **App Icon (top-left):** Clicking returns to `/<app>` (HomeHub filtered to current app).
+* **Document Title Input:**
+  * *Perfection detail:* Never fire a Yjs/HTTP update on every keystroke! Edit locally, commit on `Enter` or `blur` (and revert on `Escape`), sanitize empty title -> `"Untitled document"` / `"Unbenanntes Dokument"`, and update `document.title` (`<title>`).
+* **Star Icon + Move Folder Icon + Cloud Sync Status Pill:**
+  * Sync status must show **4 exact states**:
+    1. `Saving…` (spinning) when local Yjs updates haven't been ACKed by WS
+    2. `Saved to Workdesk` (cloud check) when ACKed
+    3. `Saved offline (IndexedDB)` when WS disconnected but locally persisted
+    4. `Sync conflict / Reconnecting…` with click-to-open **Offline/Sync Drawer** showing pending delta count.
+* **Presence Avatars & Live Follow Mode:**
+  * Clicking a collaborator's avatar **jumps & scrolls your viewport** to their active cursor / sheet cell / slide!
+  * Cap visible avatars at 4 + `+N` overflow popover listing everyone currently connected.
+  * When *you* are in multiple tabs, deduplicate or clearly label `(You)`.
+* **Mode / Role Enforcement in Toolbar & Menus:**
+  * If `role === 'viewer'`: Hide formatting toolbar completely, show a sleek **`View only` + `Request edit access`** pill next to Share, disable all `Insert/Format/Tools` mutations, keep `File -> Download / Make a copy / Print` active (unless `Sicherheitsbeschränkungen` disables download/print/copy!).
+* **Command Palette (`Alt+/` or `Ctrl+K` / `Hilfe -> In Menüs suchen`):**
+  * **Must NOT be three separate implementations.** One fuzzy-searchable palette that filters dynamically by current app + current selection (e.g., typing `"merge"` inside Sheets when 1 cell is selected shows `Merge cells` disabled with reason `"Select 2+ cells"` rather than hiding or crashing!).
+* **Submenus & Menu UX (Crucial Non-Laggy Feel):**
+  * **Hover-triangle / safe-zone delay (Amazon/Google menu pattern):** Moving the mouse diagonally from a menu item to its open submenu must **not** accidentally close the submenu when crossing the neighbor item below it! Implement a 150ms hover-intent or triangular pointer trajectory check.
+  * **Full Arrow-Key Navigation:** `↑/↓` cycles items (skipping separators/disabled items or highlighting without executing), `→` opens submenu, `←` closes submenu, `Esc` closes menus and **returns focus back to the exact editor caret/cell/shape** (never leave focus trapped on `<button>`!).
+  * **Keyboard Shortcut Badges:** Right-aligned OS-accurate (`Ctrl+` on Win/Linux, `⌘` on Mac).
+
+---
+
+## B. Google Docs (`DocsEditor.tsx` + `applyDomPagination.ts`)
+
+### 1. Top Toolbar (Every Control & Edge Case)
+* **Paint Format (`Format übertragen`):**
+  * *Single-click:* Copies character + paragraph style at caret, changes cursor to roller icon, applies once on next selection/click, then turns off.
+  * *Double-click:* Locks Paint Format **ON** until `Esc` or clicked again! (Almost every clone misses double-click lock.)
+* **Zoom (`100%` / `Fit` / `50%–200%`):** Scales the page sheet visually via CSS `transform: scale(...)` inside a layout wrapper whose scroll height scales cleanly (so no giant empty whitespace appears below a `50%` zoomed page!).
+* **Styles Dropdown (`Normaler Text`, `Titel`, `Untertitel`, `Überschrift 1–6`):**
+  * Must preview each style in its actual font/size inside the dropdown AND include the submenu `Update 'Heading 1' to match` / `Reset to default` (propagating changes to every H1 in the doc!).
+* **Font Family & Font Size (`- 11 +`):**
+  * Must support **mixed-selection state**: If selection spans 11pt and 14pt text, font size box shows **blank** (not `11`!), bold button shows **indeterminate/off** unless all chars are bold. Typing a number directly into the font size box and pressing `Enter` works (`1`–`400pt`).
+* **Lists (Checklist / Bulleted / Numbered):**
+  * Each has a split chevron (`▾`) showing 6 visual preset grids (e.g. `• ◦ ▪`, `1. a. i.`, Checklist strikethrough behavior). Pressing `Tab`/`Shift+Tab` inside a list indents/outdents and updates prefix tier automatically.
+* **Mode Switcher (`Bearbeitung` / `Vorschläge` / `Anzeigen`):**
+  * Must visibly show active color pill (Green = Suggesting). In `Vorschläge`, every insertion wraps in a green dashed underline mark, every deletion strikes through without removing text, and an inline floating review card (`✓` Accept / `✕` Reject) tracks the focused suggestion!
+
+### 2. Every Docs Menu Item — Fulfillment Audit
+* **`Datei` (File):**
+  * `Neu` -> `Dokument` / `Aus Vorlagengalerie`
+  * `Kopie erstellen` -> Options: `"Copy comments and suggestions"` checkbox!
+  * `Freigeben` -> Real link permissions (`Restricted` / `Anyone with link`) + `Im Web veröffentlichen` (live embed/public read-only snapshot).
+  * `E-Mail` -> `Diese Datei per E-Mail senden` (attaches `.pdf`/`.docx` or inlines HTML) / `E-Mail an Mitbearbeiter`.
+  * `Herunterladen` -> `.docx`, `.odt`, `.rtf`, `.pdf`, `.txt`, `.html` (zipped with images), `.epub`, `.md`. *Note:* PDF must match on-screen pagination (`@media print` / headless render), never browser auto-reflow garbage!
+  * `Offline verfügbar machen` -> Explicitly triggers IndexedDB/OPFS pin + shows offline badge.
+  * `Versionsverlauf` -> `Aktuelle Version benennen` + `Versionsverlauf aufrufen` (shows side-by-side red/green diff + restore without wiping post-restore history—restore appends a new version!).
+  * `Details` -> Location, Owner, Modified/Created dates, Word/Char counts.
+  * `Sicherheitsbeschränkungen` -> Toggle `"Disable download, print, and copy for viewers/commenters"`.
+  * `Sprache` -> Drives spellcheck locale + smart quote rules (`„…“` for `de`, `“…”` for `en`).
+  * `Seiteneinrichtung` -> Tabs: **`Seiten`** (Portrait/Landscape, Paper size A4/Letter/Legal/A3/A5, Margins Top/Bottom/Left/Right in cm/in, Page color, `Set as default`) vs. **`Seitenlos` (Pageless)** (Background color, Text width Narrow/Medium/Wide).
+* **`Bearbeiten`:**
+  * `Rückgängig` / `Wiederholen` (Yjs `UndoManager` scoped to local `clientID`!).
+  * `Ohne Formatierung einfügen` (`Ctrl+Shift+V`) -> Strictly strips HTML styles and inherits destination caret marks.
+  * `Suchen und ersetzen` (`Ctrl+H`) -> Floating non-blocking HUD (so you can keep editing while it stays open!), supports **Match case**, **Use regex**, **Match diacritics**, live `"3 of 17"` counter, `Next/Prev`, `Replace`, `Replace all`.
+* **`Ansicht`:**
+  * `Modus`, `Kommentare` (`Show all / Hide`), `Tabs und Gliederung einblenden` (left sidebar), `Lineal einblenden`, `Gleichungsleiste einblenden`, `Nicht druckbare Zeichen anzeigen` (renders blue `¶` paragraph ends, `·` spaces, `→` tabs, `↵` soft breaks, section/page break markers!), `Vollbild`.
+* **`Einfügen`:**
+  * `Bild` (Upload, URL, Drive/Workspace assets, Camera) -> Clicking image opens contextual floating toolbar: **Wrap text (`Inline` / `Wrap` / `Break text` / `Behind` / `In front`)**, **Crop**, **Reset**, **Image options sidebar** (Size/Rotation, Recolor, Brightness/Contrast/Opacity).
+  * `Tabelle` -> Interactive hover grid (`10x10` expanding to `20x20`) + `Tabellenvorlagen` (Product Roadmap, Review Tracker). Inside a table: **Row/Col hover `+` buttons**, drag-to-resize column borders, context menu (`Insert row above/below`, `Insert col left/right`, `Merge cells`, `Split cell`, `Distribute rows/columns`, `Pin header row` for multi-page split!).
+  * `Diagramm` -> `Aus Sheets` (linked chart snapshot with manual `Update` badge!).
+  * `Horizontale Linie`, `Emoji`, `Smart-Chips` (`@` trigger menu: People, Files, Date `@today`, Dropdowns), `Drop-down` (inline colored pill selectors with configurable options!).
+  * `Fußnote` (`Ctrl+Alt+F`) -> Inserts superscript number at caret and jumps focus to bottom-of-page footnote reservoir; auto-renumbers when reordered or deleted!
+  * `Bausteine` (Meeting notes, Email draft, Code block with language syntax highlighting!).
+  * `Sonderzeichen` -> Categorized symbol grid + **Freehand Canvas Draw-to-Recognize / Keyword Search**.
+  * `Gleichung` -> Renders inline **KaTeX/MathML** node with equation toolbar (Greek letters, operators, fractions, integrals, limits).
+  * `Wasserzeichen` -> Right sidebar: Image watermark (scale %, faded toggle) or Text watermark (text, font, opacity, diagonal/horizontal), rendered behind every page's content layer.
+  * `Kopf- und Fußzeilen` + `Seitenzahlen` -> Double-clicking top/bottom margin opens header/footer editor (`Erste Seite anders` / `Gerade & ungerade Seiten unterschiedlich`, margin height slider, `Remove`).
+  * `Umbruch` -> `Seitenumbruch` (`Ctrl+Enter`), `Abschnittsumbruch (Nächste Seite)`, `Abschnittsumbruch (Fortlaufend)` (allows switching from 1 column to 2 columns mid-page!), `Spaltenumbruch`.
+  * `Textmarke` (Bookmark) + `Inhaltsverzeichnis` (Plain text, Dotted, Blue links — with hover `Refresh TOC` button!).
+* **`Format`:**
+  * `Text` (B/I/U/S, Superscript `Ctrl+.`, Subscript `Ctrl+,`, Capitalization), `Spalten` (1, 2, 3 + spacing + line between columns), `Zeilen- und Absatzabstand` (including **Keep with next**, **Keep lines together**, **Prevent single lines / Widow-Orphan control**), `Formatierung entfernen` (`Ctrl+\`).
+* **`Tools`:**
+  * `Wortzahl` (`Ctrl+Shift+C`) -> Modal showing Pages, Words, Characters, Characters excluding spaces + **`Beim Eingeben anzeigen`** floating bottom-left live pill!
+  * `Vorgeschlagene Änderungen überprüfen` -> Modal/Card stepping through suggestions with `Accept all` / `Reject all`.
+  * `Dokumente vergleichen` -> Pick second doc -> generates new comparison Doc with diffs rendered as `Vorschläge` (Suggestions)!
+  * `Zitate`, `Zeilennummern` (Continuous / Restart per page / Restart per section), `Dokument übersetzen`, `Spracheingabe` (Web Speech API / self-hosted Whisper fallback), `Einstellungen` (Smart quotes, Auto-detect links/lists, Substitutions table like `--` -> `—`, `(c)` -> `©`).
+
+### 3. Horizontal Ruler Perfection
+* Clicking the ruler adds **Left / Center / Right Tab Stops** (`├`, `┴`, `┤`); dragging the top rectangle (`First Line Indent`) independently of the bottom triangle (`Left Indent`) creates hanging indents smoothly on the active paragraph/selection.
+
+---
+
+## C. Google Sheets (`SheetsEditor.tsx` + `formulaEngine.ts`)
+
+### 1. Canvas Grid Mechanics & Micro-Interactions (Crucial for Non-Laggy UX!)
+* **Selection & Drag-Fill (`AutoFill Handle`):**
+  * Small blue square at bottom-right of active selection. Dragging down/right **detects patterns**: `[1, 2] -> 3, 4, 5`; `["Jan", "Feb"] -> "Mar", "Apr"`; `[=A1*2] -> [=A2*2]` (adjusting relative references, locking `$A$1`!). Double-clicking the fill handle auto-fills down to match the adjacent non-empty column length!
+* **Row & Column Headers:**
+  * Hovering border between Col A & B changes cursor to `col-resize`. **Double-clicking** the resize border **auto-fits column width** to the widest visible/measured content!
+  * Selecting multiple columns and dragging one resizes **all selected columns uniformly**.
+  * Right-clicking header: `Insert 1 above/below`, `Delete`, `Clear`, `Hide row/col` (shows opposing `◀ ▶` expand triangles in header!), `Resize` (exact pixel modal), `Protect range`, `Freeze up to row/col X`, `Group`.
+* **In-Cell Editor vs. Formula Bar (`fx`):**
+  * Typing straight into a selected cell **replaces** its value; pressing `F2` or double-clicking enters **Edit mode** preserving existing text.
+  * Typing `=` switches to **Formula Pointing Mode**: clicking or arrow-keying onto other cells inserts their `A1` or `Sheet2!B4` reference into the formula at the caret and draws **color-coded dashed highlights** around referenced ranges!
+  * **Autocomplete Popup:** Typing `=SUM` shows instant fuzzy-matched function list with signature, example, and expandable help card (`>`).
+* **Status Bar Quick Aggregator (bottom-right):**
+  * Selecting 2+ numeric cells must compute `Sum`, `Avg`, `Min`, `Max`, `Count`, `Count Numbers` asynchronously (throttled on drag, instant on release) inside a clickable switcher pill.
+
+### 2. Every Sheets Menu Item — Fulfillment Audit
+* **`Datei`:**
+  * `Importieren` -> Upload `.csv`/`.xlsx`/`.tsv` with modal choice: **`Create new spreadsheet`**, **`Insert new sheet(s)`**, **`Replace spreadsheet`**, **`Replace current sheet`**, **`Append to current sheet`** + delimiter & auto-convert-text-to-numbers toggles!
+  * `Einstellungen`:
+    * `Landessprache` (Locale: controls decimal `.` vs `,`, formula arg separator `,` vs `;`, default currency, date format `DD.MM.YYYY` vs `MM/DD/YYYY`).
+    * `Zeitzone` (drives `NOW()` / `TODAY()`).
+    * `Berechnungsmodus`: `On change` | `On change and every minute` | `On change and every hour`.
+    * `Iterative Berechnung`: Off/On, `Max iterations` (e.g., 50), `Convergence threshold` (e.g., `0.001`).
+* **`Bearbeiten` -> `Inhalte einfügen` (Paste Special):**
+  * **Every single sub-option must actually work cleanly:**
+    * `Nur Werte` (evaluates formulas to literals before pasting)
+    * `Nur Formatierung`
+    * `Nur Formel` (translates relative refs without copying styles)
+    * `Nur bedingte Formatierung` / `Nur Datenvalidierung`
+    * `Transponieren` (flips $M \times N$ to $N \times M$, rewrites refs safely!)
+    * `Nur Spaltenbreite` / `Alles außer Rahmenlinien`.
+* **`Ansicht`:**
+  * `Einblenden`: `Bearbeitungsleiste` (Formula bar), `Gitternetzlinien` (per-sheet!), `Formeln` (toggles showing `=SUM(...)` instead of evaluated output across all cells!), `Geschützte Bereiche` (crosshatched overlay).
+  * `Fixieren` (`Freeze`): **Also drag-handle on top-left corner of row/col headers!**
+* **`Einfügen`:**
+  * `Bild in Zelle` (`=IMAGE()` / cell-clipped aspect-fit bitmap) vs. `Bild über Zellen` (floating draggable image layer above grid!).
+  * `Kästchen` (Checkbox — cell stores boolean `TRUE`/`FALSE`, spacebar toggles!), `Drop-down` (Data validation pill chip inside cell with colored tags!).
+  * `Vorgefertigte Tabellen` / `In Tabelle konvertieren` -> Creates structured table with typed columns, header styling, filter dropdowns, and `Group by` views (`Ansicht „Gruppieren nach“ erstellen`).
+  * `Diagramm` -> Side panel editor (Chart type: Column, Bar, Line, Area, Pie, Scatter, Combo; Data range; X-axis; Series; Customize titles/legend/axes) reacting live to cell edits!
+  * `Pivot-Tabelle` -> Opens on new or existing sheet + Pivot Editor sidebar (`Rows`, `Columns`, `Values`, `Filters` with drag-reorder fields).
+  * `Kommentar` (threaded discussion) vs. `Notiz` (simple yellow sticky tooltip on hover — distinct black triangle top-right vs yellow/orange comment triangle!).
+* **`Format`:**
+  * `Zahl` -> Full Excel/ICU format string support (including custom formats like `0.00 "kg"`, `[Red]-#,##0.00 €`, Duration `[h]:mm:ss`).
+  * `Textumbruch`: `Überlauf` (Overflow into empty right/left neighbors), `Umbrechen` (Wrap — **dynamically expands row height!**), `Abschneiden` (Clip).
+  * `Drehung` (`0°`, `±45°`, `±90°`, Vertical stacked).
+  * `Zellen verbinden`: Must block merging if partial overlap with existing merged cells or array spill, and handle top-left-value preservation warning when merging multiple non-empty cells!
+  * `Bedingte Formatierung`: Single color rules (`is empty`, `>`, `text contains`, `custom formula =A1>10`) AND Color Scales (`Minpoint` -> `Midpoint` -> `Maxpoint` gradient) evaluated in priority order!
+  * `Abwechselnde Farben`: Right sidebar applying alternating stripe bands dynamically across a range (survives row insert/delete!).
+* **`Daten`:**
+  * `Tabellenblatt sortieren` vs `Bereich sortieren` (`Data has header row` checkbox + multi-column sort stack!).
+  * `Filter erstellen` (shared sheet filter) vs `Filteransichten` (**per-user private dark-bordered filter bar** saved by name/URL without altering what collaborators see!).
+  * `Datenschnitt` (Slicer — floating interactive filter pill card bound to table/chart/pivot).
+  * `Tabellenblätter und Bereiche schützen` -> Enforced server-side!
+  * `Benannte Bereiche` + `Benannte Funktionen` (`LAMBDA`-like reusable parameterized formulas).
+  * `Spaltenstatistiken` -> Right sidebar showing histogram/bar distribution, total/empty/unique count, sum/avg/min/max for selected column!
+  * `Datenbereinigung` -> `Duplikate entfernen` (column selector modal), `Leerzeichen entfernen` (trim leading/trailing/consecutive spaces).
+  * `Text in Spalten aufteilen` -> Floating bottom-right delimiter detector (`Detect automatically`, `,`, `;`, `.`, Space, Custom).
+
+### 3. Formula Engine Gaps to Close (Compared to Outline's ~19 Functions)
+Your outline currently notes ~19 functions (`SUMIF(S)`, `COUNTIF(S)`, `AVERAGEIF(S)`, `IF(S)`, `IFERROR`, `INDEX/MATCH`, `VLOOKUP`, `XLOOKUP`). To feel truly enterprise-ready without hitting `#NAME?` constantly, prioritize expanding to:
+* **Math/Stats:** `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `COUNTBLANK`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `ABS`, `MOD`, `MEDIAN`, `SUMPRODUCT`, `SUBTOTAL` (respecting hidden/filtered rows!).
+* **Text:** `CONCAT`, `CONCATENATE`, `TEXTJOIN`, `SPLIT`, `LEFT`, `RIGHT`, `MID`, `LEN`, `TRIM`, `LOWER`, `UPPER`, `PROPER`, `SUBSTITUTE`, `REGEXMATCH`, `REGEXEXTRACT`, `TEXT`.
+* **Date/Time:** `TODAY`, `NOW`, `DATE`, `YEAR`, `MONTH`, `DAY`, `EDATE`, `EOMONTH`, `DATEDIF`, `NETWORKDAYS`, `WEEKDAY`.
+* **Dynamic Arrays / Google Signatures:** `UNIQUE`, `SORT`, `FILTER`, `ARRAYFORMULA`, `FLATTEN`, `SPARKLINE`, `HYPERLINK`, `IMAGE`, `QUERY` (subset SQL engine).
+
+---
+
+## D. Google Slides (`SlidesEditor.tsx` + `PresentMode`)
+
+### 1. Canvas Mechanics & Non-Laggy Direct Manipulation
+* **Selection & Multi-Selection:**
+  * Rubber-band marquee drag from empty canvas selects every intersecting element.
+  * Holding `Shift` toggles element selection and constrains drag to $0^\circ / 90^\circ$ axes or resize to locked aspect ratio!
+  * Holding `Alt` (Option) disables snap-to-grid/guides temporarily or duplicates on drag (`Ctrl+Drag`).
+* **Smart Alignment Guides (`Führungslinien` & `Ausrichten an`):**
+  * Moving/resizing objects snaps cleanly to slide edges, slide center X/Y, sibling edges/centers, and equal spacing gaps—painting crisp transient red guides.
+* **Rotation Handle & Bounding Box:**
+  * Top-center lollipop handle rotates smoothly (`Shift` snaps to $15^\circ$ increments) with live angle badge tooltip (`45°`). Resizing a rotated shape **must anchor the opposite corner in world space** (via local inverse-rotation matrix) so the shape doesn't walk across the slide!
+* **Text Box Auto-Fit (`Textanpassung`):**
+  * Options: `Do not autofit` | `Shrink text on overflow` | `Resize shape to fit text`.
+* **Filmstrip (`Folienübersicht`) & `Rasteransicht` (Grid View):**
+  * Dragging slides reorders smoothly (supporting multi-slide selection with `Shift`/`Ctrl+Click`), showing slide number, hidden/skipped eye-slash badge (`Folie überspringen`), transition icon, and animation icon.
+
+### 2. Every Slides Menu Item — Fulfillment Audit
+* **`Datei`:**
+  * `Folien importieren` -> Pick another presentation -> modal grid lets user check specific slides + `"Keep original theme"` checkbox!
+  * `Seiteneinrichtung` -> `4:3`, `16:9`, `16:10`, `Benutzerdefiniert` (scales existing elements or re-centers cleanly).
+  * `Herunterladen` -> `.pptx` (OOXML via `pptxgenjs` preserving master/text/images/shapes!), `.odp`, `.pdf` (1 slide/page), `.txt` (slide text + speaker notes), `.jpg`/`.png`/`.svg` (current slide!).
+  * `Druckeinstellungen und -vorschau` -> Handout modes (`1/2/3/4/6/9 slides per page`, `1 slide with notes`, hide background!).
+* **`Bearbeiten`:**
+  * **`Duplizieren` (`Ctrl+D`) — Smart Power-Duplicate!** If you duplicate a box, move it `+40px` right, and press `Ctrl+D` again without deselecting, it places the 3rd copy another `+40px` right!
+* **`Ansicht`:**
+  * `Bewegung` (Transitions & Animations right panel), `Design-Builder` (enters Master/Layout editor mode with dark ruler bar and `"Rename layout"` / `"Insert placeholder"`), `Rasteransicht`, `Lineal`, `Führungslinien` (draggable horizontal/vertical persistent cyan guides from rulers!), `Live-Zeiger` (collaborators' real-time cursors on slide canvas!).
+* **`Einfügen`:**
+  * `Bild` -> Double-clicking image enters **Crop Mode** (black crop handles + **`Crop to shape` mask dropdown** e.g. circle/rounded-rect/arrow!).
+  * `Form` (Shapes, Arrows, Callouts, Equation symbols — with **yellow diamond adjustment handles** for corner radius, arrow head width, speech bubble tail!).
+  * `Linie` -> `Line`, `Arrow`, **`Elbow connector` (`Gewinkeltes Verbindungselement`)**, **`Curved connector`**, `Curve`, `Polyline`, `Scribble`. Connectors attach magnetically to purple dots on shape edges and reroute dynamically when shapes move!
+  * `WordArt` (SVG/Canvas outlined scalable text), `Video` (MP4/WebM/YouTube embed with Start/End time trim & Autoplay in `Format options`), `Audio` (play on click/automatically, loop, hide icon when presenting).
+  * `Diagramm` -> `Aus Sheets` (linked chart) + **Smart Vector Diagrams** (`Zeitachse`, `Hierarchie`, `Prozess`, `Zyklus` with step count `3–5` + theme color picker emitting grouped editable shapes!).
+* **`Format` -> `Formatierungsoptionen` Sidebar:**
+  * `Größe und Drehung` (Width, Height, Lock aspect ratio, Scale %, Rotate $90^\circ$/Flip H/V), `Position` (Top-left vs Center X/Y), `Textanpassung`, `Schlagschatten` (Color, Opacity, Angle, Distance, Blur radius), `Spiegelung` (Opacity, Distance, Size).
+* **`Folie`:**
+  * `Folie überspringen` (skips slide during `Diashow` while keeping it editable), `Hintergrund ändern` (Color / Gradient / Image + `Apply to theme`), `Layout anwenden`, `Übergang` (`None`, `Dissolve`, `Fade`, `Slide from right/left`, `Flip`, `Cube`, `Gallery` + speed slider + `Apply to all slides`), `Design ändern` (right panel).
+* **`Anordnen`:**
+  * `Reihenfolge` (`Bring to front` / `Bring forward` / `Send backward` / `Send to back`), `Ausrichten` (Left/Center/Right/Top/Middle/Bottom — aligns to **selection bounding box** when 2+ selected, or **slide edges** when 1 selected!), `Verteilen` (Horizontally / Vertically across 3+ selected objects), `Auf Seite zentrieren`, `Gruppieren` (`Ctrl+Alt+G` — grouped objects resize proportionally together; double-clicking enters group to edit individual child!).
+* **`Diashow` (`PresentMode`):**
+  * **Fullscreen Player:** Arrow keys/Space/Click step cleanly through **object animations** (`onClick`, `withPrevious`, `afterPrevious`, `byParagraph`) and slide transitions; `B`/`W` blacks/whites out screen; `L` toggles laser pointer with fading red trail; typing `12 + Enter` jumps to Slide 12; floating bottom-left hover bar (`Prev/Slide Picker/Next/Laser/Q&A/Notes/Exit`).
+  * **`Vortragenden-Ansicht` (Presenter View):** Opens synchronized popout (`BroadcastChannel` + optional WS session) with Elapsed Timer (`Pause/Reset`), Current & Next Slide preview, Speaker Notes (`+/-` font size), and **Audience Tools (`F&A-Verlauf`)** where audience members submit & upvote questions live!
+
+---
+
+## E. Google Forms (`FormsEditor.tsx` + `FormRespondentView.tsx`)
+
+### 1. Editor Chrome & Design Consistency Fix
+* Bring `FormsEditor` under `EditorShell` header chrome (preserving the 3 centered tabs `Fragen | Antworten (N) | Einstellungen`) so Share, Undo/Redo, Star, Move, Cloud sync, Comments, and Version History work consistently with Docs/Sheets/Slides!
+* **Dual Title Sync:** Clicking the top-left VFS filename when it's still `"Unbenanntes Formular"` auto-copies the H1 form title (matching Google's UX) while still allowing independent filenames afterward.
+
+### 2. Every Forms Control — Fulfillment Audit
+* **Design Sidebar (`🎨`):**
+  * Separate font family + size for `Kopfzeile` (Header), `Frage` (Question), `Text`.
+  * Header image upload/picker (`Kopfzeile`) with crop tool (4:1 aspect ratio) + **automatic dominant-color extraction** populating suggested theme color swatches + 4 auto-tinted `Hintergrund` (background) shades!
+* **Publishing & Access Control (`Veröffentlicht` / `Optionen für veröffentlichte Formulare`):**
+  * Clear split between **Draft editing** and **Published Responder Schema**.
+  * Close rules: Manual toggle (`Antworten möglich`) + editable closed message, **Close at exact date/time**, **Close after N responses** (atomic server counter!).
+  * Split ACL modal: **`Ansicht für Mitarbeiter`** (Editors) vs **`Ansicht für Teilnehmer`** (Responders: Restricted vs Anyone with link).
+* **Responder Link Modal (`🔗`):**
+  * Show full responder link, `URL kürzen` (short link generator), and `Kopieren` button with toast feedback.
+* **More (`⋮`) Menu:**
+  * `Formular vorab ausfüllen` -> Opens interactive pre-fill mode generating `?entry.<qId>=...` URL!
+  * `HTML einbetten` -> Width/Height inputs + live `<iframe>` snippet copy (`frameborder`, `marginheight`).
+  * `Formularveröffentlichung aufheben` -> Unpublishes cleanly with confirmation modal.
+  * `Tastenkombinationen` -> Keyboard shortcut modal.
+* **`Fragen` (Questions) Tab:**
+  * Drag-and-drop reorder handle (`⋮⋮`) on questions **and** sections (`Abschnitt 1 von 3`, `Abschnitt minimieren`, `Abschnitt duplizieren/löschen/verschieben`).
+  * Floating vertical rail stays **smoothly anchored** alongside the currently focused question card as you scroll!
+  * **All 11 Question Types + Validations:**
+    1. Short answer (Validation: Number, Text, Length, Regex + custom error message)
+    2. Paragraph (Length, Regex)
+    3. Multiple choice (`+ "Sonstiges"` / "Other" free-text option!, Shuffle option order, Go to section based on answer, per-option images!)
+    4. Checkboxes (`Select at least / at most / exactly N`)
+    5. Dropdown (Go to section based on answer, Shuffle)
+    6. File upload (Allow specific file types: Document/Spreadsheet/PDF/Video/Presentation/Drawing/Image/Audio, Max files `1/5/10`, Max file size `1MB–1GB`, backed by private MinIO/S3 pre-signed URLs + MIME magic-byte check!)
+    7. Linear scale (`0/1` to `2..10` + min/max labels)
+    8. Rating (`1..10` Stars/Hearts/Thumbs)
+    9. Multiple choice grid / Checkbox grid (`Require one response per row`, `Limit to one response per column`, Shuffle row order)
+    10. Date (Include time, Include year) / Time (Time vs Duration).
+  * **Question Import (`Fragen importieren`):** Side drawer/modal listing user's other forms -> select checkboxes to import specific questions/sections directly!
+* **`Antworten` (Responses) Tab:**
+  * **3 Subtabs:**
+    * `Zusammenfassung` (Pie/Bar/Histogram charts per question, average/median/range quiz score distribution, Frequently missed questions!).
+    * `Frage` (Review all answers to Q3 across respondents + **inline manual point override & individual feedback** for Quiz mode!).
+    * `Einzeln` (`< 1 von 42 >` pagination, Print individual response, Delete individual response, `Score released` status).
+  * **`Mit Google Sheets verknüpfen`:** Maps stable `questionId -> sheetColId` (so reordering form questions never corrupts historical Sheet columns!).
+* **`Einstellungen` (Settings) Tab & `FormRespondentView`:**
+  * **Quiz security:** Strip answer keys from `/api/forms/:id/public` completely; enforce `immediate` vs `manual review` release server-side.
+  * **Section Branching & Back-Button Pruning:** Maintain navigation history stack `[S1, S3]` in `FormRespondentView`; if user clicks Back and picks another branch, prune stale answers from abandoned sections before validating `required` fields and submitting!
+  * **`Automatisches Speichern für alle Teilnehmer deaktivieren`:** When enabled, clear/bypass `localStorage`/IndexedDB draft persistence on `FormRespondentView` (critical for shared kiosk/exam machines).
+  * **Edit After Submit (`Antworten dürfen bearbeitet werden`):** Confirmation screen provides `"Antwort bearbeiten"` link loading the submitted response token safely.
+
+---
+
+# 3. Concrete Architecture Rules for Non-Laggy 60fps UX in React 19 + Yjs
+
+Since your frontend is **Vite + React 19 + TipTap + Yjs**, here are the exact micro-patterns that eliminate lag:
+
+1. **Decouple High-Frequency State from React Context:**
+   * Never pass Yjs awareness (live cursor coordinates) or Sheets active cell hover state through top-level React Context (`useDocSession`). That re-renders the entire `EditorShell`, menus, and sidebars 30 times/second!
+   * Use **external store subscriptions (`useSyncExternalStore`)** or **imperative DOM/Canvas refs** so cursor moves only touch the exact `<CursorOverlay />` or Canvas layer.
+2. **Debounce Expensive Derived Projections:**
+   * Word count (`Docs`), Outline tree (`Docs`), Filmstrip thumbnail bitmaps (`Slides`), and Summary chart recomputations (`Forms`) should run inside **`requestIdleCallback` / 250ms debounced Web Workers**, never synchronously inside an `onUpdate` transaction!
+3. **Zero-Layout-Thrash Virtualization:**
+   * `HomeHub` lists, `SheetsEditor` grids, `Docs` outline, and `Slides` grid view must virtualize DOM nodes (or render via Canvas) so scrolling 10,000 rows or 500 documents renders only ~30 visible items.
+4. **Chunk & Lazy-Load Heavy Dependencies:**
+   * Keep `docx`, `mammoth`, `exceljs`, `pptxgenjs`, `recharts`, and `katex` dynamically imported (`import(...)`) strictly when the user inserts a chart/equation or clicks Import/Export—never on initial editor boot.
+5. **Fix `store.ts` Immediately (P0):**
+   * Moving Yjs persistence from `workspace-store.json` (`JSON.stringify` every 150ms) to **SQLite WAL rows** will immediately eliminate random 200ms server broadcast stutters during multi-user typing.
+
+---
+
+# 4. What I Need From You Next (To Audit Every Button Line-by-Line)
+
+Right now I only have the high-level summary (`instrumenta-current-outline.md`). Because I cannot read your local filesystem directly in this chat, if you want me to audit **every single menu item, dialog, toolbar control, and performance trap directly against your actual Instrumenta code**, please paste or share:
+
+1. **Menu & Dialog Definitions (the top priority for inconsistency audit):**
+   * `src/components/EditorShell.tsx` (or equivalent layout wrapper)
+   * `buildDocsMenus*`, `buildSheetsMenus*`, `buildSlidesMenus*` + their `*MenuDialogs.tsx`
+   * `src/pages/FormsEditor.tsx` & `src/pages/FormRespondentView.tsx` (or at least their toolbar/menu/tab sections)
+2. **The 4 Core Bottleneck Files (for lag & edge-case code review):**
+   * `src/lib/docs/applyDomPagination.ts` + TipTap setup in `DocsEditor.tsx`
+   * `src/pages/SheetsEditor.tsx` (grid rendering + selection/edit handlers) & `src/lib/sheets/formulaEngine.ts`
+   * `src/pages/SlidesEditor.tsx` (canvas/filmstrip rendering + drag/resize/present triggers)
+   * `server/src/store.ts` (top ~400 lines excluding seed data) + `server/src/ws/ws-server.ts`
+3. **Your Decisions on §10 of Your Outline:**
+   * **Private-by-default now?** (Yes/No — affects how `ShareDialog`, `EditorShell`, and demo mode behave)
+   * **Native folders/shared drives vs. external `Horrea/` integration?** (Affects `Move`, `Share`, `HomeHub` nav drawer)
+   * **First deep editor overhaul after P0/P1?** (Docs vs. Sheets vs. uniform shell pass first?)
+   * **Bundle endpoint (`bundles.controller.ts`):** Gate/cache or remove?
+
+Send whichever pieces of those files you want me to dissect first (even one module at a time—e.g. start with **`EditorShell` + the 3 menu files**, or **`SheetsEditor`**, or **`DocsEditor`**), and I will give you an exact item-by-item defect list and drop-in architectural refactor plan!

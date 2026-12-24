@@ -18,8 +18,13 @@ import {
   Check,
   Eye,
   EyeOff,
+  Folder,
+  FolderPlus,
+  ChevronRight,
+  Home,
 } from 'lucide-react';
-import type { DocKind, DocMeta, TemplateItem, UserProfile } from '../lib/types';
+import type { DocKind, DocMeta, FolderMeta, TemplateItem, UserProfile } from '../lib/types';
+import { MoveToFolderDialog } from '../components/MoveToFolderDialog';
 import { WORKSPACE_TEMPLATES } from '../lib/templates';
 import {
   DriveGlyph,
@@ -79,11 +84,17 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const auth = useAuth();
 
   const [docs, setDocs] = useState<DocMeta[]>([]);
+  const [folders, setFolders] = useState<FolderMeta[]>([]);
+  const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
+  const [totalDocs, setTotalDocs] = useState(0);
+  const [hasMoreDocs, setHasMoreDocs] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [filter, setFilter] = useState<HomeFilter>(initialSection);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>('anyone');
   const [sortOrder, setSortOrder] = useState<SortOrder>('opened');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => defaultViewModeFor(initialSection));
@@ -105,6 +116,11 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const [androidModalOpen, setAndroidModalOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
+  const [moveTargetDoc, setMoveTargetDoc] = useState<DocMeta | null>(null);
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [deleteFolderTarget, setDeleteFolderTarget] = useState<FolderMeta | null>(null);
 
   const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(null);
   const [rowMenu, setRowMenu] = useState<{ doc: DocMeta; x: number; y: number } | null>(null);
@@ -123,11 +139,18 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const ownerMenuRef = useRef<HTMLDivElement | null>(null);
   const sortMenuRef = useRef<HTMLDivElement | null>(null);
   const templateMenuRef = useRef<HTMLDivElement | null>(null);
+  const PAGE_SIZE = 40;
 
   useEffect(() => {
     setFilter(initialSection);
     setViewMode(defaultViewModeFor(initialSection));
+    if (initialSection !== 'all') setActiveFolderId(null);
   }, [initialSection]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 180);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   useEffect(() => {
     const onPointerDown = (e: MouseEvent) => {
@@ -141,25 +164,58 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     return () => document.removeEventListener('mousedown', onPointerDown);
   }, []);
 
-  const fetchDocs = async () => {
-    setLoading(true);
+  const fetchFolders = async () => {
+    try {
+      const res = await apiFetch('/api/folders');
+      if (res.ok) {
+        const data = (await res.json()) as { folders: FolderMeta[] };
+        setFolders(data.folders ?? []);
+      }
+    } catch {
+      // ignore offline folder fetch failure gracefully
+    }
+  };
+
+  const fetchDocs = async (offset = 0, append = false) => {
+    if (append) setLoadingMore(true);
+    else setLoading(true);
     setError(null);
     try {
-      const res = await apiFetch('/api/docs?trashed=1');
+      const params = new URLSearchParams();
+      params.set('trashed', '1');
+      params.set('limit', String(PAGE_SIZE));
+      params.set('offset', String(offset));
+      if (debouncedSearch) {
+        params.set('q', debouncedSearch);
+        params.set('folderId', '*');
+      } else if (filter === 'all' && activeFolderId) {
+        params.set('folderId', activeFolderId);
+      } else if (filter === 'all' && folders.length > 0 && activeFolderId === null) {
+        params.set('folderId', '*');
+      }
+      const res = await apiFetch(`/api/docs?${params.toString()}`);
       if (!res.ok) throw new Error('Could not load workspace files');
-      const data = (await res.json()) as { docs: DocMeta[] };
-      setDocs(data.docs);
+      const data = (await res.json()) as { docs: DocMeta[]; total?: number; hasMore?: boolean };
+      setDocs((prev) => (append ? [...prev, ...(data.docs ?? [])] : data.docs ?? []));
+      setTotalDocs(data.total ?? (data.docs?.length ?? 0));
+      setHasMoreDocs(Boolean(data.hasMore));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to reach workspace server');
     } finally {
       setLoading(false);
+      setLoadingMore(false);
     }
   };
 
   useEffect(() => {
-    fetchDocs();
+    void fetchFolders();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auth.token]);
+
+  useEffect(() => {
+    void fetchDocs(0, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth.token, debouncedSearch, activeFolderId, filter]);
 
   const toggleHideTemplates = () => {
     setHideTemplates((prev) => {
@@ -177,8 +233,26 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
   const activeApp: 'all' | DocKind =
     filter === 'doc' || filter === 'sheet' || filter === 'slide' || filter === 'form' ? filter : initialSection;
 
+  const folderBreadcrumbs = useMemo(() => {
+    const trail: FolderMeta[] = [];
+    const byId = new Map(folders.map((f) => [f.id, f]));
+    let curr = activeFolderId;
+    const seen = new Set<string>();
+    while (curr && byId.has(curr) && !seen.has(curr)) {
+      seen.add(curr);
+      const item = byId.get(curr)!;
+      trail.unshift(item);
+      curr = item.parentId;
+    }
+    return trail;
+  }, [folders, activeFolderId]);
+
+  const visibleFolders = useMemo(() => {
+    if (debouncedSearch || filter !== 'all') return [];
+    return folders.filter((f) => (f.parentId ?? null) === activeFolderId);
+  }, [folders, activeFolderId, debouncedSearch, filter]);
+
   const visibleDocs = useMemo(() => {
-    const q = search.trim().toLowerCase();
     const myEmail = user.email.toLowerCase();
     const filtered = docs.filter((d) => {
       if (filter === 'trash') {
@@ -191,12 +265,12 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         if (filter === 'form' && d.kind !== 'form') return false;
         if (filter === 'starred' && !d.starred) return false;
         if (filter === 'shared' && d.ownerEmail.toLowerCase() === myEmail) return false;
+        if (filter === 'all' && !debouncedSearch && activeFolderId !== null && (d.folderId ?? null) !== activeFolderId) {
+          return false;
+        }
       }
       if (ownerFilter === 'me' && d.ownerEmail.toLowerCase() !== myEmail) return false;
       if (ownerFilter === 'not_me' && d.ownerEmail.toLowerCase() === myEmail) return false;
-      if (q) {
-        return d.title.toLowerCase().includes(q) || d.ownerName.toLowerCase().includes(q);
-      }
       return true;
     });
 
@@ -209,7 +283,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
       sorted.sort((a, b) => b.updatedAt - a.updatedAt);
     }
     return sorted;
-  }, [docs, filter, ownerFilter, search, sortOrder, user.email]);
+  }, [docs, filter, ownerFilter, sortOrder, user.email, debouncedSearch, activeFolderId]);
 
   const groupedSheetDocs = useMemo(() => {
     const now = new Date();
@@ -274,6 +348,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
           ownerName: user.name,
           ownerEmail: user.email,
           templateId: template.id,
+          folderId: activeFolderId,
         }),
       });
       if (res.ok) {
@@ -446,11 +521,56 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
     showSnackbar({ message: `Signed out of ${previousName}'s account.`, tone: 'info' });
   };
 
+  const handleCreateFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newFolderName.trim();
+    if (!trimmed) return;
+    setCreatingFolder(true);
+    try {
+      const res = await apiFetch('/api/folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: trimmed, parentId: activeFolderId }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { folder: FolderMeta };
+        setFolders((prev) => [...prev, data.folder].sort((a, b) => a.name.localeCompare(b.name)));
+        setNewFolderName('');
+        setNewFolderOpen(false);
+        showSnackbar({ message: `Created folder “${data.folder.name}”.`, tone: 'success' });
+      } else {
+        showSnackbar({ message: 'Could not create folder.', tone: 'error' });
+      }
+    } catch {
+      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
+    } finally {
+      setCreatingFolder(false);
+    }
+  };
+
+  const handleConfirmDeleteFolder = async () => {
+    if (!deleteFolderTarget) return;
+    const target = deleteFolderTarget;
+    setDeleteFolderTarget(null);
+    try {
+      const res = await apiFetch(`/api/folders/${target.id}`, { method: 'DELETE' });
+      if (res.ok) {
+        await fetchFolders();
+        await fetchDocs(0, false);
+        if (activeFolderId === target.id) setActiveFolderId(target.parentId ?? null);
+        showSnackbar({ message: `Deleted folder “${target.name}”.`, tone: 'info' });
+      } else {
+        showSnackbar({ message: 'Could not delete folder.', tone: 'error' });
+      }
+    } catch {
+      showSnackbar({ message: 'Could not reach the workspace server.', tone: 'error' });
+    }
+  };
+
   const handleDriveComingSoon = () => {
-    showSnackbar({
-      message: 'Drive integration is coming soon — it will connect from the separate Drive repository.',
-      tone: 'info',
-    });
+    setFilter('all');
+    setActiveFolderId(null);
+    onNavigate('/');
   };
 
   const handleNavigateApp = (app: 'all' | DocKind) => {
@@ -484,6 +604,11 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         label: doc.starred ? t('unstarFile') : t('starFile'),
         icon: <Star className={`w-4 h-4 ${doc.starred ? 'fill-amber-400 text-amber-500' : ''}`} />,
         onClick: () => toggleStar(doc),
+      },
+      {
+        label: 'Move to folder',
+        icon: <Folder className="w-4 h-4" />,
+        onClick: () => setMoveTargetDoc(doc),
       },
       { label: t('duplicate'), icon: <Copy className="w-4 h-4" />, onClick: () => duplicateDoc(doc) },
       {
@@ -654,6 +779,23 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
         )}
       </div>
 
+      {filter === 'all' && (
+        <button
+          type="button"
+          data-testid="new-folder-btn"
+          onClick={() => {
+            setNewFolderName('');
+            setNewFolderOpen(true);
+          }}
+          aria-label="New folder"
+          title="New folder"
+          className="h-9 px-2.5 rounded-full flex items-center gap-1.5 text-[13px] font-medium text-[#3C4043] hover:bg-[#F1F3F4] transition-colors cursor-pointer"
+        >
+          <FolderPlus className="w-4 h-4 text-[#5F6368]" />
+          <span className="hidden sm:inline">New folder</span>
+        </button>
+      )}
+
       {/* Folder / Import file button */}
       <input
         ref={fileInputRef}
@@ -767,7 +909,8 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
               data-testid="home-search-input"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={t('searchShort')}
+              placeholder="Search files (try owner:, type:doc, is:starred)"
+              title="Supports operators: owner:name, type:doc|sheet|slide|form, is:starred"
               aria-label={t('searchShort')}
               className="w-full h-full bg-transparent pl-12 pr-9 text-[15px] text-[#202124] placeholder:text-[#444746] outline-none rounded-full"
             />
@@ -885,6 +1028,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                   </button>
                   <button
                     type="button"
+                    data-testid="launcher-folders-button"
                     onClick={() => {
                       setLauncherOpen(false);
                       handleDriveComingSoon();
@@ -892,7 +1036,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
                     className="flex flex-col items-center gap-1.5 py-2.5 px-1 rounded-xl hover:bg-[#F0F4F9] cursor-pointer"
                   >
                     <DriveGlyph className="w-8 h-8" />
-                    <span className="text-[12px] text-[#202124]">Drive</span>
+                    <span className="text-[12px] text-[#202124]">Folders</span>
                   </button>
                 </div>
               </div>
@@ -1167,6 +1311,70 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
             </div>
           )}
 
+          {/* Folder breadcrumbs */}
+          {filter === 'all' && !debouncedSearch && (activeFolderId !== null || visibleFolders.length > 0) && (
+            <nav
+              aria-label="Folder breadcrumbs"
+              data-testid="folder-breadcrumbs"
+              className="mb-3 flex items-center gap-1 text-[13px] text-[#444746] overflow-x-auto thin-scrollbar"
+            >
+              <button
+                type="button"
+                onClick={() => setActiveFolderId(null)}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md whitespace-nowrap cursor-pointer ${
+                  activeFolderId === null ? 'font-medium text-[#1F1F1F] bg-[#F1F3F4]' : 'hover:bg-[#F1F3F4]'
+                }`}
+              >
+                <Home className="w-3.5 h-3.5" />
+                Workspace
+              </button>
+              {folderBreadcrumbs.map((crumb) => (
+                <span key={crumb.id} className="inline-flex items-center gap-1 shrink-0">
+                  <ChevronRight className="w-3.5 h-3.5 text-[#5F6368]" />
+                  <button
+                    type="button"
+                    onClick={() => setActiveFolderId(crumb.id)}
+                    className={`px-2 py-1 rounded-md whitespace-nowrap cursor-pointer ${
+                      activeFolderId === crumb.id ? 'font-medium text-[#1F1F1F] bg-[#F1F3F4]' : 'hover:bg-[#F1F3F4]'
+                    }`}
+                  >
+                    {crumb.name}
+                  </button>
+                </span>
+              ))}
+            </nav>
+          )}
+
+          {/* Subfolder grid */}
+          {visibleFolders.length > 0 && (
+            <div className="mb-5 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
+              {visibleFolders.map((folder) => (
+                <div
+                  key={folder.id}
+                  data-testid={`folder-card-${folder.id}`}
+                  className="group flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border border-[#DFE1E5] bg-[#F8F9FA] hover:bg-[#EDF2FA] hover:border-[#C2D7FA] transition-colors"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setActiveFolderId(folder.id)}
+                    className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <Folder className="w-5 h-5 text-[#5F6368] fill-[#5F6368]/15 shrink-0" />
+                    <span className="text-[13.5px] font-medium text-[#202124] truncate">{folder.name}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteFolderTarget(folder)}
+                    aria-label={`Delete folder ${folder.name}`}
+                    className="p-1 rounded-full text-[#5F6368] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-white hover:text-[#C5221F] transition-opacity cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Content States */}
           {loading ? (
             <div className={cardGridClass}>
@@ -1182,7 +1390,7 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
               <p className="text-[15px] text-[#C5221F] font-medium">{error}</p>
               <button
                 type="button"
-                onClick={fetchDocs}
+                onClick={() => void fetchDocs(0, false)}
                 className="px-5 py-2 text-[13.5px] font-medium bg-[#1A73E8] text-white rounded-full hover:bg-[#1765CC] cursor-pointer"
               >
                 Try again
@@ -1196,20 +1404,24 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
               <p className="text-[16px] font-normal text-[#202124]">
                 {search.trim()
                   ? t('noFilesMatch')
-                  : filter === 'slide'
-                    ? t('noPresentationsYet')
-                    : filter === 'form'
-                      ? t('noFormsYet')
-                      : t('noFilesYet')}
+                  : activeFolderId
+                    ? 'This folder is empty.'
+                    : filter === 'slide'
+                      ? t('noPresentationsYet')
+                      : filter === 'form'
+                        ? t('noFormsYet')
+                        : t('noFilesYet')}
               </p>
               <p className="text-[14px] text-[#5F6368]">
                 {filter === 'trash'
                   ? t('emptyTrashHint')
-                  : filter === 'slide'
-                    ? t('noPresentationsHint')
-                    : filter === 'form'
-                      ? t('noFormsHint')
-                      : t('emptyCreateHint')}
+                  : activeFolderId
+                    ? 'Move existing files here or create a new file from a template.'
+                    : filter === 'slide'
+                      ? t('noPresentationsHint')
+                      : filter === 'form'
+                        ? t('noFormsHint')
+                        : t('emptyCreateHint')}
               </p>
             </div>
           ) : viewMode === 'grid' ? (
@@ -1292,6 +1504,20 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
             </div>
           ) : (
             <div className="space-y-0.5">{visibleDocs.map(renderListRow)}</div>
+          )}
+
+          {hasMoreDocs && (
+            <div className="mt-6 flex justify-center">
+              <button
+                type="button"
+                data-testid="load-more-docs"
+                disabled={loadingMore}
+                onClick={() => void fetchDocs(docs.length, true)}
+                className="px-5 py-2 rounded-full border border-[#DADCE0] bg-white text-[13.5px] font-medium text-[#1A73E8] hover:bg-[#F8F9FA] disabled:opacity-50 cursor-pointer"
+              >
+                {loadingMore ? 'Loading…' : `Load more (${docs.length} of ${totalDocs})`}
+              </button>
+            </div>
           )}
         </div>
       </main>
@@ -1432,6 +1658,112 @@ export function HomeHub({ initialSection, onNavigate }: HomeHubProps) {
       <HomeHelpModal open={helpOpen} onClose={() => setHelpOpen(false)} />
       <HomeLegalModal kind={legalKind} onClose={() => setLegalKind(null)} />
       <AndroidAppsModal open={androidModalOpen} onClose={() => setAndroidModalOpen(false)} />
+
+      {moveTargetDoc && (
+        <MoveToFolderDialog
+          open={Boolean(moveTargetDoc)}
+          doc={moveTargetDoc}
+          onClose={() => setMoveTargetDoc(null)}
+          onMoved={(updated) => {
+            setDocs((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+            void fetchFolders();
+            showSnackbar({ message: `Moved “${updated.title}”.`, tone: 'success' });
+          }}
+        />
+      )}
+
+      {newFolderOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="new-folder-title"
+          data-testid="create-folder-dialog"
+          className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/40 backdrop-blur-[2px] p-4"
+          onClick={() => setNewFolderOpen(false)}
+        >
+          <form
+            onSubmit={(e) => void handleCreateFolder(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm bg-white rounded-[24px] border border-[#E0E0E0] shadow-[0_16px_48px_rgba(15,23,42,0.2)] overflow-hidden"
+          >
+            <div className="px-6 pt-5 pb-3 border-b border-[#E8EAED]">
+              <h2 id="new-folder-title" className="font-display text-lg font-medium text-[#202124]">
+                New folder
+              </h2>
+            </div>
+            <div className="p-6">
+              <label htmlFor="home-new-folder-input" className="block text-xs font-medium text-[#3C4043] mb-1.5">
+                Folder name
+              </label>
+              <input
+                id="home-new-folder-input"
+                autoFocus
+                type="text"
+                data-testid="new-folder-name-input"
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                placeholder="Untitled folder"
+                className="w-full text-sm px-3.5 py-2 border border-[#DADCE0] rounded-lg focus:border-[#1A73E8] outline-none"
+              />
+            </div>
+            <div className="px-6 py-4 bg-[#F8F9FA] border-t border-[#E8EAED] flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setNewFolderOpen(false)}
+                className="px-4 py-2 text-sm text-[#3C4043] hover:bg-[#E8EAED] rounded-full cursor-pointer"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="submit"
+                data-testid="confirm-create-folder-btn"
+                disabled={creatingFolder || !newFolderName.trim()}
+                className="px-5 py-2 text-sm font-medium bg-[#1A73E8] text-white rounded-full hover:bg-[#1765CC] disabled:opacity-40 cursor-pointer"
+              >
+                Create
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {deleteFolderTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/40 backdrop-blur-[2px] p-4"
+          onClick={() => setDeleteFolderTarget(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm bg-white rounded-[24px] border border-[#E0E0E0] shadow-[0_16px_48px_rgba(15,23,42,0.2)] p-6 space-y-4"
+          >
+            <h2 className="font-display text-base font-medium text-[#202124]">
+              Delete folder “{deleteFolderTarget.name}”?
+            </h2>
+            <p className="text-sm text-[#5F6368]">
+              Files and subfolders inside will be moved up one level so nothing is lost.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteFolderTarget(null)}
+                className="px-4 py-2 text-sm text-[#3C4043] hover:bg-[#E8EAED] rounded-full cursor-pointer"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-delete-folder-btn"
+                onClick={() => void handleConfirmDeleteFolder()}
+                className="px-5 py-2 text-sm font-medium bg-[#C5221F] text-white rounded-full hover:bg-[#A50E0E] cursor-pointer"
+              >
+                Delete folder
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

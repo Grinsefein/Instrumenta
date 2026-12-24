@@ -11,6 +11,10 @@ import {
   WifiOff,
   Lock,
   Folder,
+  Search,
+  ChevronRight,
+  Check,
+  Loader2,
 } from 'lucide-react';
 import type { AwarenessUser, DocKind, DocMeta, DocRole, SyncStatus, UserProfile } from '../lib/types';
 import { KindGlyph, formatRelativeTime } from './AppIcons';
@@ -18,8 +22,8 @@ import { getInitials } from '../lib/userProfile';
 import { LanguageSwitcher, useI18n } from '../lib/i18n';
 import { CompanionRail, type CompanionTool } from './CompanionRail';
 import { OfflineCacheSheet } from './expressive/OfflineCacheSheet';
-
-import { ChevronRight, Check } from 'lucide-react';
+import { MoveToFolderDialog } from './MoveToFolderDialog';
+import { CommandPalette, type CommandEntry } from './CommandPalette';
 
 export interface MenuItem {
   label: string;
@@ -90,6 +94,11 @@ interface EditorShellProps {
   onOpenHistory: () => void;
   onOpenShare: () => void;
   onToggleOffline: () => void;
+  onUpdateMeta?: (updated: DocMeta) => void;
+  moveOpen?: boolean;
+  onOpenMove?: () => void;
+  onCloseMove?: () => void;
+  onRestoreEditorFocus?: () => void;
   children: ReactNode;
 }
 
@@ -112,6 +121,11 @@ export function EditorShell({
   onOpenHistory,
   onOpenShare,
   onToggleOffline,
+  onUpdateMeta,
+  moveOpen,
+  onOpenMove,
+  onCloseMove,
+  onRestoreEditorFocus,
   children,
 }: EditorShellProps) {
   const { t } = useI18n();
@@ -122,7 +136,22 @@ export function EditorShell({
   const [openSubPath, setOpenSubPath] = useState<string | null>(null);
   const [localCompanion, setLocalCompanion] = useState<CompanionTool | null>(null);
   const [offlineSheetOpen, setOfflineSheetOpen] = useState(false);
+  const [localMoveOpen, setLocalMoveOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [activeMenuItemIdx, setActiveMenuItemIdx] = useState<number>(-1);
+  const [activeSubItemIdx, setActiveSubItemIdx] = useState<number>(-1);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const subHoverTimerRef = useRef<number | null>(null);
+
+  const isMoveOpen = moveOpen !== undefined ? moveOpen : localMoveOpen;
+  const openMoveDialog = () => {
+    if (onOpenMove) onOpenMove();
+    else setLocalMoveOpen(true);
+  };
+  const closeMoveDialog = () => {
+    if (onCloseMove) onCloseMove();
+    else setLocalMoveOpen(false);
+  };
 
   const activeCompanion = companionTool !== undefined ? companionTool : localCompanion;
   const setCompanion = (next: CompanionTool | null) => {
@@ -130,30 +159,174 @@ export function EditorShell({
     else setLocalCompanion(next);
   };
 
+  const clearSubHoverTimer = () => {
+    if (subHoverTimerRef.current !== null) {
+      window.clearTimeout(subHoverTimerRef.current);
+      subHoverTimerRef.current = null;
+    }
+  };
+
+  const closeMenus = () => {
+    clearSubHoverTimer();
+    setOpenMenuIdx(null);
+    setOpenSubPath(null);
+    setActiveMenuItemIdx(-1);
+    setActiveSubItemIdx(-1);
+  };
+
   useEffect(() => {
     setTitleDraft(meta.title);
   }, [meta.title]);
 
   useEffect(() => {
+    return () => clearSubHoverTimer();
+  }, []);
+
+  useEffect(() => {
     const onOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setOpenMenuIdx(null);
-        setOpenSubPath(null);
+        closeMenus();
       }
     };
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setOpenMenuIdx(null);
-        setOpenSubPath(null);
+    const onGlobalKey = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      // Universal Command Palette (Ctrl+K / Alt+/)
+      if ((e.altKey && e.key === '/') || (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k')) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenus();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      if (e.key === 'Escape' && openMenuIdx !== null) {
+        e.preventDefault();
+        closeMenus();
       }
     };
     window.addEventListener('mousedown', onOutside);
-    window.addEventListener('keydown', onEsc);
+    window.addEventListener('keydown', onGlobalKey, true);
     return () => {
       window.removeEventListener('mousedown', onOutside);
-      window.removeEventListener('keydown', onEsc);
+      window.removeEventListener('keydown', onGlobalKey, true);
     };
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openMenuIdx]);
+
+  const handleMenuBarKeyDown = (e: React.KeyboardEvent, idx: number) => {
+    const menu = menus[idx];
+    if (!menu) return;
+    const isOpen = openMenuIdx === idx;
+
+    if (!isOpen) {
+      if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        setOpenMenuIdx(idx);
+        setOpenSubPath(null);
+        setActiveMenuItemIdx(0);
+        setActiveSubItemIdx(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        const nextIdx = (idx + 1) % menus.length;
+        const btn = menuRef.current?.querySelectorAll<HTMLButtonElement>('[data-menubar-btn="true"]')[nextIdx];
+        btn?.focus();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const prevIdx = (idx - 1 + menus.length) % menus.length;
+        const btn = menuRef.current?.querySelectorAll<HTMLButtonElement>('[data-menubar-btn="true"]')[prevIdx];
+        btn?.focus();
+      }
+      return;
+    }
+
+    const items = menu.items;
+    const openSubItem = openSubPath?.startsWith(`${idx}:`)
+      ? items[Number(openSubPath.split(':')[1])]
+      : undefined;
+    const subChildren = openSubItem?.children ?? [];
+
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (openSubPath) {
+        setOpenSubPath(null);
+        setActiveSubItemIdx(-1);
+      } else {
+        closeMenus();
+      }
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (openSubPath && subChildren.length > 0) {
+        setActiveSubItemIdx((prev) => (prev + 1) % subChildren.length);
+      } else {
+        setActiveMenuItemIdx((prev) => (prev + 1) % items.length);
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (openSubPath && subChildren.length > 0) {
+        setActiveSubItemIdx((prev) => (prev - 1 + subChildren.length) % subChildren.length);
+      } else {
+        setActiveMenuItemIdx((prev) => (prev - 1 + items.length) % items.length);
+      }
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      const active = items[activeMenuItemIdx];
+      if (!openSubPath && active?.children && active.children.length > 0) {
+        setOpenSubPath(`${idx}:${activeMenuItemIdx}`);
+        setActiveSubItemIdx(0);
+      } else {
+        const nextIdx = (idx + 1) % menus.length;
+        setOpenMenuIdx(nextIdx);
+        setOpenSubPath(null);
+        setActiveMenuItemIdx(0);
+        setActiveSubItemIdx(-1);
+        const btn = menuRef.current?.querySelectorAll<HTMLButtonElement>('[data-menubar-btn="true"]')[nextIdx];
+        btn?.focus();
+      }
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      if (openSubPath) {
+        setOpenSubPath(null);
+        setActiveSubItemIdx(-1);
+      } else {
+        const prevIdx = (idx - 1 + menus.length) % menus.length;
+        setOpenMenuIdx(prevIdx);
+        setOpenSubPath(null);
+        setActiveMenuItemIdx(0);
+        setActiveSubItemIdx(-1);
+        const btn = menuRef.current?.querySelectorAll<HTMLButtonElement>('[data-menubar-btn="true"]')[prevIdx];
+        btn?.focus();
+      }
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      if (openSubPath && activeSubItemIdx >= 0) {
+        const sub = subChildren[activeSubItemIdx];
+        if (sub && !sub.disabled) {
+          e.preventDefault();
+          closeMenus();
+          sub.onClick?.();
+        }
+      } else if (activeMenuItemIdx >= 0) {
+        const item = items[activeMenuItemIdx];
+        if (item && !item.disabled) {
+          e.preventDefault();
+          if (item.children && item.children.length > 0) {
+            setOpenSubPath(`${idx}:${activeMenuItemIdx}`);
+            setActiveSubItemIdx(0);
+          } else {
+            closeMenus();
+            item.onClick?.();
+          }
+        }
+      }
+    }
+  };
+
+  const sharedPaletteActions: CommandEntry[] = [
+    { id: 'shared:share', group: 'Workspace', label: t('share'), run: onOpenShare },
+    { id: 'shared:move', group: 'Workspace', label: 'Move to folder', run: openMoveDialog },
+    { id: 'shared:comments', group: 'Workspace', label: t('comments'), shortcut: 'Ctrl+Alt+M', run: onOpenComments },
+    { id: 'shared:history', group: 'Workspace', label: t('versionHistory'), shortcut: 'Ctrl+Alt+Shift+H', run: onOpenHistory },
+    { id: 'shared:offline', group: 'Workspace', label: 'Offline & sync status', run: () => setOfflineSheetOpen(true) },
+    { id: 'shared:home', group: 'Workspace', label: t('backHome'), run: onBack },
+  ];
 
   const commitTitle = () => {
     setEditingTitle(false);
@@ -237,7 +410,8 @@ export function EditorShell({
 
                 <button
                   type="button"
-                  onClick={onBack}
+                  data-testid="editor-move-folder-btn"
+                  onClick={openMoveDialog}
                   title={t('moveFolder')}
                   aria-label={t('moveFolder')}
                   className="hidden sm:inline-flex p-1.5 rounded-full hover:bg-[#E8EDF5] text-[#444746] transition-colors shrink-0"
@@ -245,38 +419,50 @@ export function EditorShell({
                   <Folder className="w-4 h-4" />
                 </button>
 
-                {/* Real Cloud Sync State */}
+                {/* 4-state Cloud Sync Indicator */}
                 <button
                   type="button"
                   data-testid="open-offline-sheet"
+                  data-sync-state={
+                    syncStatus.offlineMode
+                      ? 'offline'
+                      : !syncStatus.connected
+                        ? 'reconnecting'
+                        : syncStatus.lastSavedAt
+                          ? 'saved'
+                          : 'saving'
+                  }
                   onClick={() => setOfflineSheetOpen(true)}
                   title={
                     syncStatus.offlineMode
                       ? t('offlineBanner')
-                      : syncStatus.connected
-                        ? t('synced')
-                        : t('syncing')
+                      : !syncStatus.connected
+                        ? 'Reconnecting… changes are queued locally.'
+                        : syncStatus.lastSavedAt
+                          ? `${t('saved')} ${formatRelativeTime(syncStatus.lastSavedAt)}`
+                          : 'Saving…'
                   }
                   className="hidden sm:inline-flex items-center gap-1 text-xs text-[#444746] hover:text-[#1F1F1F] px-2 py-1 rounded-full hover:bg-[#E8EDF5] transition-colors whitespace-nowrap shrink-0"
                 >
                   {syncStatus.offlineMode ? (
                     <>
                       <CloudOff className="w-3.5 h-3.5 text-amber-700" />
-                      <span className="text-amber-800 font-medium">{t('offline')}</span>
+                      <span className="text-amber-800 font-medium">Saved offline</span>
                     </>
-                  ) : syncStatus.connected ? (
+                  ) : !syncStatus.connected ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 text-[#5F6368] animate-spin" />
+                      <span>Reconnecting…</span>
+                    </>
+                  ) : syncStatus.lastSavedAt ? (
                     <>
                       <Cloud className="w-3.5 h-3.5 text-[#137333]" />
-                      <span>
-                        {syncStatus.lastSavedAt
-                          ? `${t('saved')} ${formatRelativeTime(syncStatus.lastSavedAt)}`
-                          : t('synced')}
-                      </span>
+                      <span>{`${t('saved')} ${formatRelativeTime(syncStatus.lastSavedAt)}`}</span>
                     </>
                   ) : (
                     <>
                       <Cloud className="w-3.5 h-3.5 text-[#5F6368]" />
-                      <span>{t('syncing')}</span>
+                      <span>Saving…</span>
                     </>
                   )}
                 </button>
@@ -291,25 +477,37 @@ export function EditorShell({
             </div>
           </div>
 
-          {/* Compact Material 3 Menu Bar with Nested Submenus */}
+          {/* Compact Material 3 Menu Bar with Nested Submenus, 150ms hover-intent & keyboard nav */}
           <div
             ref={menuRef}
+            role="menubar"
             className="hidden md:flex items-center gap-0.5 mt-0.5 h-[24px] col-span-2 lg:col-span-1 col-start-1 row-start-2 lg:pl-[76px]"
           >
             {menus.map((menu, idx) => (
                   <div key={`${menu.label}-${idx}`} className="relative">
                     <button
                       type="button"
+                      role="menuitem"
+                      aria-haspopup="menu"
+                      aria-expanded={openMenuIdx === idx}
+                      data-menubar-btn="true"
                       data-testid={`menubar-${menu.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
                       onClick={() => {
+                        clearSubHoverTimer();
                         const next = openMenuIdx === idx ? null : idx;
                         setOpenMenuIdx(next);
                         setOpenSubPath(null);
+                        setActiveMenuItemIdx(next !== null ? 0 : -1);
+                        setActiveSubItemIdx(-1);
                       }}
+                      onKeyDown={(e) => handleMenuBarKeyDown(e, idx)}
                       onMouseEnter={() => {
                         if (openMenuIdx !== null && openMenuIdx !== idx) {
+                          clearSubHoverTimer();
                           setOpenMenuIdx(idx);
                           setOpenSubPath(null);
+                          setActiveMenuItemIdx(-1);
+                          setActiveSubItemIdx(-1);
                         }
                       }}
                       className={`px-1 lg:px-2 py-0.5 text-[11px] lg:text-[13px] rounded-md transition-colors whitespace-nowrap leading-5 ${
@@ -329,11 +527,19 @@ export function EditorShell({
                           const hasChildren = Boolean(item.children && item.children.length > 0);
                           const pathKey = `${idx}:${i}`;
                           const isSubOpen = hasChildren && openSubPath === pathKey;
+                          const isActiveRow = activeMenuItemIdx === i && !openSubPath;
                           return (
                             <div
                               key={i}
                               className="relative"
-                              onMouseEnter={() => setOpenSubPath(hasChildren ? pathKey : null)}
+                              onMouseEnter={() => {
+                                setActiveMenuItemIdx(i);
+                                clearSubHoverTimer();
+                                subHoverTimerRef.current = window.setTimeout(() => {
+                                  setOpenSubPath(hasChildren ? pathKey : null);
+                                  setActiveSubItemIdx(-1);
+                                }, 150);
+                              }}
                             >
                               {item.dividerBefore && <div className="my-1 border-t border-[#E8EAED]" />}
                               <button
@@ -343,16 +549,17 @@ export function EditorShell({
                                 aria-expanded={hasChildren ? isSubOpen : undefined}
                                 disabled={item.disabled}
                                 onClick={() => {
+                                  clearSubHoverTimer();
                                   if (hasChildren) {
                                     setOpenSubPath(isSubOpen ? null : pathKey);
+                                    setActiveSubItemIdx(0);
                                     return;
                                   }
-                                  setOpenMenuIdx(null);
-                                  setOpenSubPath(null);
+                                  closeMenus();
                                   item.onClick?.();
                                 }}
                                 className={`w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left text-[13px] text-[#1F1F1F] disabled:opacity-40 disabled:cursor-not-allowed ${
-                                  isSubOpen ? 'bg-[#EDF2FA]' : 'hover:bg-[#EDF2FA]'
+                                  isSubOpen || isActiveRow ? 'bg-[#EDF2FA]' : 'hover:bg-[#EDF2FA]'
                                 }`}
                               >
                                 <span className="flex items-center gap-2 min-w-0">
@@ -383,12 +590,14 @@ export function EditorShell({
                                         type="button"
                                         role="menuitem"
                                         disabled={sub.disabled}
+                                        onMouseEnter={() => setActiveSubItemIdx(j)}
                                         onClick={() => {
-                                          setOpenMenuIdx(null);
-                                          setOpenSubPath(null);
+                                          closeMenus();
                                           sub.onClick?.();
                                         }}
-                                        className="w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left text-[13px] text-[#1F1F1F] hover:bg-[#EDF2FA] disabled:opacity-40 disabled:cursor-not-allowed"
+                                        className={`w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left text-[13px] text-[#1F1F1F] disabled:opacity-40 disabled:cursor-not-allowed ${
+                                          activeSubItemIdx === j ? 'bg-[#EDF2FA]' : 'hover:bg-[#EDF2FA]'
+                                        }`}
                                       >
                                         <span className="flex items-center gap-2 min-w-0">
                                           <span className="w-3.5 h-3.5 shrink-0 flex items-center justify-center text-[#0B57D0]">
@@ -468,6 +677,20 @@ export function EditorShell({
               ) : (
                 <WifiOff className="w-4 h-4 text-[#5F6368] animate-pulse" />
               )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="open-command-palette"
+              onClick={() => {
+                closeMenus();
+                setPaletteOpen(true);
+              }}
+              aria-label="Search menus (Ctrl+K)"
+              title="Search menus (Ctrl+K / Alt+/)"
+              className="hidden sm:inline-flex p-2 rounded-full text-[#444746] hover:bg-[#E8EDF5] hover:text-[#1F1F1F] transition-colors"
+            >
+              <Search className="w-[18px] h-[18px]" />
             </button>
 
             <button
@@ -564,6 +787,23 @@ export function EditorShell({
         accent={accent.primary}
         accentTint={accent.tint}
         onToggleOffline={onToggleOffline}
+      />
+
+      <MoveToFolderDialog
+        open={isMoveOpen}
+        doc={meta}
+        onClose={closeMoveDialog}
+        onMoved={(updated) => {
+          onUpdateMeta?.(updated);
+        }}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        menus={menus}
+        sharedActions={sharedPaletteActions}
+        onClose={() => setPaletteOpen(false)}
+        onRestoreFocus={onRestoreEditorFocus}
       />
     </div>
   );

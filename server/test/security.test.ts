@@ -364,3 +364,136 @@ test('malformed WebSocket upgrade URL returns 400 without crashing server', asyn
     assert.equal(health.status, 200);
   });
 });
+
+test('folders CRUD, cycle prevention, and safe delete reparenting', async () => {
+  await withServer(async ({ baseUrl }) => {
+    const rootFolder = (
+      await request(baseUrl, 'POST', '/api/folders', null, { name: 'Engineering' })
+    ).json.folder;
+    assert.ok(rootFolder?.id);
+
+    const childFolder = (
+      await request(baseUrl, 'POST', '/api/folders', null, {
+        name: 'Specs',
+        parentId: rootFolder.id,
+      })
+    ).json.folder;
+    assert.equal(childFolder.parentId, rootFolder.id);
+
+    // Cycle check: setting Engineering.parentId = Specs.id must fail with 400
+    const cycleRes = await request(baseUrl, 'PATCH', `/api/folders/${rootFolder.id}`, null, {
+      parentId: childFolder.id,
+    });
+    assert.equal(cycleRes.status, 400);
+
+    // Create a doc inside Specs
+    const docRes = await request(baseUrl, 'POST', '/api/docs', null, {
+      kind: 'doc',
+      title: 'RFC 001',
+      folderId: childFolder.id,
+    });
+    assert.equal(docRes.status, 201);
+    assert.equal(docRes.json.doc.folderId, childFolder.id);
+
+    // Delete Specs -> RFC 001 must reparent to Engineering (not be deleted)
+    const delChild = await request(baseUrl, 'DELETE', `/api/folders/${childFolder.id}`, null);
+    assert.equal(delChild.status, 200);
+
+    const docAfter = await request(baseUrl, 'GET', `/api/docs/${docRes.json.doc.id}`, null);
+    assert.equal(docAfter.status, 200);
+    assert.equal(docAfter.json.doc.folderId, rootFolder.id);
+  });
+});
+
+test('server search operators, pagination, expiring link sharing, and activity log', async () => {
+  await withServer(async ({ baseUrl, instance }) => {
+    const aliceToken = (
+      await request(baseUrl, 'POST', '/api/v1/auth/register', null, {
+        email: 'alice@example.com',
+        password: 'password123',
+        name: 'Alice',
+      })
+    ).json.token;
+
+    const bobToken = (
+      await request(baseUrl, 'POST', '/api/v1/auth/register', null, {
+        email: 'bob@example.com',
+        password: 'password123',
+        name: 'Bob',
+      })
+    ).json.token;
+
+    const d1 = (
+      await request(baseUrl, 'POST', '/api/docs', aliceToken, {
+        kind: 'doc',
+        title: 'Quarterly Roadmap',
+      })
+    ).json.doc;
+    const d2 = (
+      await request(baseUrl, 'POST', '/api/docs', aliceToken, {
+        kind: 'sheet',
+        title: 'Budget 2026',
+      })
+    ).json.doc;
+
+    await request(baseUrl, 'PATCH', `/api/docs/${d1.id}`, aliceToken, { starred: true });
+
+    // Inject unique text inside Yjs body to verify content search
+    const ydoc = instance.store.getYDoc(d1.id);
+    const frag = ydoc.getXmlFragment('default');
+    ydoc.transact(() => {
+      const p = new Y.XmlElement('paragraph');
+      p.insert(0, [new Y.XmlText('zebra-milestone-42')]);
+      frag.insert(frag.length, [p]);
+    });
+
+    const byType = await request(baseUrl, 'GET', '/api/docs?q=type:sheet', aliceToken);
+    assert.equal(byType.status, 200);
+    assert.equal(byType.json.docs.some((d: any) => d.id === d2.id), true);
+    assert.equal(byType.json.docs.some((d: any) => d.id === d1.id), false);
+
+    const byStar = await request(baseUrl, 'GET', '/api/docs?q=is:starred', aliceToken);
+    assert.equal(byStar.json.docs.every((d: any) => d.starred), true);
+    assert.equal(byStar.json.docs.some((d: any) => d.id === d1.id), true);
+    assert.equal(byStar.json.docs.some((d: any) => d.id === d2.id), false);
+
+    const byContent = await request(baseUrl, 'GET', '/api/docs?q=zebra-milestone-42', aliceToken);
+    assert.equal(byContent.json.docs.length, 1);
+    assert.equal(byContent.json.docs[0].id, d1.id);
+
+    const byOwner = await request(baseUrl, 'GET', '/api/docs?q=owner:alice', aliceToken);
+    assert.equal(byOwner.json.docs.length >= 2, true);
+
+    // Pagination
+    const page1 = await request(baseUrl, 'GET', '/api/docs?limit=1&offset=0', aliceToken);
+    assert.equal(page1.json.docs.length, 1);
+    assert.equal(page1.json.hasMore, true);
+    assert.ok(page1.json.total >= 2);
+
+    // Link sharing with active future expiry grants Bob commenter role
+    await request(baseUrl, 'PUT', `/api/docs/${d1.id}/permissions`, aliceToken, {
+      linkAccess: 'anyone',
+      linkRole: 'commenter',
+      linkExpiresAt: Date.now() + 60_000,
+      disableDownloadCopyPrint: true,
+    });
+    const bobActive = await request(baseUrl, 'GET', `/api/docs/${d1.id}`, bobToken);
+    assert.equal(bobActive.json.role, 'commenter');
+    assert.equal(bobActive.json.doc.disableDownloadCopyPrint, true);
+
+    // Expired link falls back to restricted viewer
+    await request(baseUrl, 'PUT', `/api/docs/${d1.id}/permissions`, aliceToken, {
+      linkAccess: 'anyone',
+      linkRole: 'editor',
+      linkExpiresAt: Date.now() - 1000,
+    });
+    const bobExpired = await request(baseUrl, 'GET', `/api/docs/${d1.id}`, bobToken);
+    assert.equal(bobExpired.json.role, 'viewer');
+
+    // Activity log records creation and share updates
+    const actRes = await request(baseUrl, 'GET', `/api/docs/${d1.id}/activity`, aliceToken);
+    assert.equal(actRes.status, 200);
+    assert.ok(actRes.json.activity.length >= 2);
+  });
+});
+

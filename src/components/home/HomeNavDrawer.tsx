@@ -261,11 +261,11 @@ export function HomeNavDrawer({
 
           <div className="my-1 border-t border-[#E0E0E0]" />
 
-          {/* Drive — Coming soon */}
+          {/* Workspace Folders (replaces Drive coming-soon stub) */}
           <div className="px-2 py-2">
             <button
               type="button"
-              data-testid="drawer-drive-coming-soon"
+              data-testid="drawer-workspace-folders"
               onClick={() => {
                 onClose();
                 onOpenDriveComingSoon();
@@ -274,10 +274,7 @@ export function HomeNavDrawer({
             >
               <span className="flex items-center gap-4 min-w-0">
                 <DriveGlyph className="w-5 h-5 shrink-0" />
-                <span className="truncate">Drive</span>
-              </span>
-              <span className="text-[12px] text-[#5F6368] whitespace-nowrap shrink-0">
-                {t('driveComingSoon')}
+                <span className="truncate">Workspace Folders</span>
               </span>
             </button>
           </div>

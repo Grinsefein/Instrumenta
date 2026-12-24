@@ -31,6 +31,7 @@ export interface BuildSlidesMenusInput {
   onCreateNewDeck: () => void;
   onMakeCopy: () => void;
   onOpenShare: () => void;
+  onOpenMove: () => void;
   onOpenHistory: () => void;
   onOpenComments: () => void;
   onOpenDesignTab: (tab: 'theme' | 'background' | 'transition' | 'format') => void;
@@ -75,6 +76,7 @@ const LANG_OPTIONS = [
 export function buildSlidesMenus(ctx: BuildSlidesMenusInput): MenuDefinition[] {
   const { meta, slides, activeSlide, activeSlideIdx, selectedEl, theme, themeId, settings, canEdit, t } = ctx;
   const hasEl = Boolean(selectedEl);
+  const blockExport = !canEdit && Boolean(meta.disableDownloadCopyPrint);
 
   return [
     // 1. FILE
@@ -115,16 +117,17 @@ export function buildSlidesMenus(ctx: BuildSlidesMenusInput): MenuDefinition[] {
         },
         {
           label: 'Download',
+          disabled: blockExport,
           children: [
-            { label: 'Microsoft PowerPoint (.pptx)', onClick: () => void exportSlidesPptx(meta.title, slides, theme) },
-            { label: 'PDF Document (.pdf)', onClick: () => window.print() },
-            { label: 'Plain Text (.txt)', onClick: () => exportSlidesTxt(meta.title, slides) },
-            { label: 'Current slide (.svg)', onClick: () => activeSlide && exportSlideSvg(meta.title, activeSlide, theme, activeSlideIdx) },
-            { label: 'Deck backup (.json)', onClick: () => exportSlidesJson(meta.title, slides, themeId) },
+            { label: 'Microsoft PowerPoint (.pptx)', disabled: blockExport, onClick: () => void exportSlidesPptx(meta.title, slides, theme) },
+            { label: 'PDF Document (.pdf)', disabled: blockExport, onClick: () => window.print() },
+            { label: 'Plain Text (.txt)', disabled: blockExport, onClick: () => exportSlidesTxt(meta.title, slides) },
+            { label: 'Current slide (.svg)', disabled: blockExport, onClick: () => activeSlide && exportSlideSvg(meta.title, activeSlide, theme, activeSlideIdx) },
+            { label: 'Deck backup (.json)', disabled: blockExport, onClick: () => exportSlidesJson(meta.title, slides, themeId) },
           ],
         },
         { label: 'Rename', dividerBefore: true, onClick: ctx.onJumpRename, disabled: !canEdit },
-        { label: 'Move to workspace', onClick: () => ctx.onNavigate('/slides') },
+        { label: 'Move', onClick: ctx.onOpenMove },
         { label: 'Move to trash', onClick: () => ctx.onOpenDialog('confirmDelete'), disabled: !canEdit },
         {
           label: t('versionHistory'),
@@ -142,7 +145,7 @@ export function buildSlidesMenus(ctx: BuildSlidesMenusInput): MenuDefinition[] {
           })),
         },
         { label: 'Page setup', dividerBefore: true, onClick: () => ctx.onOpenDialog('pageSetup') },
-        { label: t('printPdf'), shortcut: 'Ctrl+P', onClick: () => window.print() },
+        { label: t('printPdf'), shortcut: 'Ctrl+P', disabled: blockExport, onClick: () => window.print() },
       ],
     },
 

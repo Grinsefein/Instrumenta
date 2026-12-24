@@ -2,11 +2,34 @@ export type DocKind = 'doc' | 'sheet' | 'slide' | 'form';
 
 export type DocRole = 'owner' | 'editor' | 'commenter' | 'viewer';
 
+export type LinkAccessKind = 'restricted' | 'anyone';
+
 export interface PermissionEntry {
   email: string;
   name: string;
   role: DocRole;
   addedAt: number;
+}
+
+export interface FolderMeta {
+  id: string;
+  name: string;
+  parentId: string | null;
+  ownerEmail: string;
+  ownerName: string;
+  color?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DocActivityEntry {
+  id: string;
+  docId: string;
+  action: 'created' | 'renamed' | 'moved' | 'shared' | 'link_updated' | 'starred' | 'trashed' | 'restored' | 'version_saved' | 'version_restored' | 'commented' | 'duplicated';
+  actorName: string;
+  actorEmail: string;
+  detail: string;
+  ts: number;
 }
 
 export interface DocMeta {
@@ -15,9 +38,14 @@ export interface DocMeta {
   title: string;
   ownerEmail: string;
   ownerName: string;
+  folderId?: string | null;
   starred: boolean;
   trashed: boolean;
   sharedWith: PermissionEntry[];
+  linkAccess?: LinkAccessKind;
+  linkRole?: Exclude<DocRole, 'owner'>;
+  linkExpiresAt?: number | null;
+  disableDownloadCopyPrint?: boolean;
   createdAt: number;
   updatedAt: number;
   latestSnapshotId: number | null;
