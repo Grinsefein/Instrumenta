@@ -264,11 +264,22 @@ export interface SheetMergeRange {
   c2: number;
 }
 
+export interface SheetMergeIdRange {
+  r1Id: string;
+  c1Id: string;
+  r2Id: string;
+  c2Id: string;
+}
+
 export interface ProtectedRange {
   id: string;
   range: string; // e.g. "A1:C5"
   description?: string;
   allowedEmails?: string[];
+  r1Id?: string;
+  c1Id?: string;
+  r2Id?: string;
+  c2Id?: string;
 }
 
 export interface ConditionalRule {
@@ -278,6 +289,26 @@ export interface ConditionalRule {
   value: string;
   bg: string;
   color: string;
+  r1Id?: string;
+  c1Id?: string;
+  r2Id?: string;
+  c2Id?: string;
+}
+
+export interface AlternatingColorBand {
+  id: string;
+  r1Id?: string;
+  c1Id?: string;
+  r2Id?: string;
+  c2Id?: string;
+  range?: string; // fallback A1 range e.g. "A1:F10"
+  headerBg?: string;
+  headerColor?: string;
+  headerBold?: boolean;
+  oddBg?: string;
+  evenBg?: string;
+  footerBg?: string;
+  footerBold?: boolean;
 }
 
 export type ChartType = 'bar' | 'line' | 'area' | 'pie' | 'scatter';
@@ -303,10 +334,14 @@ export interface SheetMeta {
   colWidths: Record<number, number>;
   rowHeights: Record<number, number>;
   mergedCells?: SheetMergeRange[];
+  mergedCellsById?: SheetMergeIdRange[];
   protectedRanges?: ProtectedRange[];
   filterEnabled?: boolean;
   conditionalRules?: ConditionalRule[];
   hidden?: boolean;
+  schemaVersion?: number;
+  defaultStyle?: CellStyle;
+  alternatingBands?: AlternatingColorBand[];
 }
 
 // --- Slides Model ---

@@ -96,10 +96,36 @@ import {
   type SelectionNumericStats,
   type StatusBarMetric,
 } from '../lib/sheets/gridLayout';
+import {
+  createSheetInCRDT,
+  deleteColInCRDT,
+  deleteRowInCRDT,
+  deterministicColId,
+  deterministicRowId,
+  ensureAxisArray,
+  ensureYMap,
+  getSheetCRDTHandles,
+  insertColInCRDT,
+  insertRowInCRDT,
+  migrateWorkbookToStableIds,
+  parseStableCellKey,
+  projectWorkbook,
+  reorderRowsInCRDT,
+  stableCellKey,
+  type ProjectedWorkbook,
+} from '../lib/sheets/crdtModel';
+import { compileFormulaToTokens } from '../lib/sheets/formulaTokens';
+import {
+  mergeStyleLayer,
+  resolveAlternatingBandBounds,
+  resolveCellStyle,
+  stripStyleKeys,
+} from '../lib/sheets/layeredStyles';
 import { parseTsv, serializeTsv } from '../lib/sheets/csv';
 import { exportSheetCsv, extractChartSeries, importSheetFile } from '../lib/export/exporters';
 import { uid } from '../lib/slides/themes';
 import type {
+  AlternatingColorBand,
   AwarenessUser,
   CellData,
   CellRotation,
@@ -113,7 +139,7 @@ import type {
   DocRole,
   ProtectedRange,
   SheetChart,
-  SheetMergeRange,
+  SheetMergeIdRange,
   SheetMeta,
   SyncStatus,
   UserProfile,
@@ -269,7 +295,8 @@ function SheetsEditorInner({
 
   const [sheets, setSheets] = useState<SheetMeta[]>([]);
   const [activeSheetId, setActiveSheetId] = useState<string>('s1');
-  const [cellsSnapshot, setCellsSnapshot] = useState<Record<string, Record<string, CellData>>>({});
+  const [workbookProj, setWorkbookProj] = useState<ProjectedWorkbook | null>(null);
+  const workbookProjRef = useRef<ProjectedWorkbook | null>(null);
   const [charts, setCharts] = useState<SheetChart[]>([]);
 
   const [selected, setSelected] = useState<{ row: number; col: number }>({ row: 0, col: 0 });
@@ -360,40 +387,48 @@ function SheetsEditorInner({
   };
 
   const syncFromYDoc = useCallback(() => {
-    const sheetsArr = ydoc.getArray<SheetMeta>('sheets').toArray();
+    // Auto-migrate legacy "row:col" sheets idempotently on first load (runs outside Undo history)
+    migrateWorkbookToStableIds(ydoc);
+    const proj = projectWorkbook(ydoc);
     const chartsArr = ydoc.getArray<SheetChart>('charts').toArray();
-    const cellsRoot = ydoc.getMap<Y.Map<unknown>>('cells');
-    const nextCells: Record<string, Record<string, CellData>> = {};
 
-    cellsRoot.forEach((sheetMap, sid) => {
-      const obj: Record<string, CellData> = {};
-      if (sheetMap instanceof Y.Map) {
-        sheetMap.forEach((val, key) => {
-          obj[key] = val as CellData;
-        });
-      }
-      nextCells[sid] = obj;
-    });
-
-    setSheets(sheetsArr);
+    workbookProjRef.current = proj;
+    setWorkbookProj(proj);
+    setSheets(proj.sheets);
     setCharts(chartsArr);
-    setCellsSnapshot(nextCells);
-    if (sheetsArr.length > 0 && !sheetsArr.some((s) => s.id === activeSheetId)) {
-      setActiveSheetId(sheetsArr[0].id);
+    if (proj.sheets.length > 0 && !proj.sheets.some((s) => s.id === activeSheetId)) {
+      setActiveSheetId(proj.sheets[0].id);
     }
   }, [ydoc, activeSheetId]);
 
   useEffect(() => {
-    const sheetsArr = ydoc.getArray<SheetMeta>('sheets');
+    const h = getSheetCRDTHandles(ydoc);
     const chartsArr = ydoc.getArray<SheetChart>('charts');
-    const cellsRoot = ydoc.getMap<Y.Map<unknown>>('cells');
 
-    undoManagerRef.current = new Y.UndoManager([cellsRoot, sheetsArr, chartsArr]);
+    undoManagerRef.current = new Y.UndoManager([
+      h.cellsRoot,
+      h.sheetsArr,
+      chartsArr,
+      h.rowOrderRoot,
+      h.colOrderRoot,
+      h.colStylesRoot,
+      h.rowStylesRoot,
+      h.colWidthsRoot,
+      h.rowHeightsRoot,
+      h.sheetStylesRoot,
+    ]);
 
     const onChange = () => syncFromYDoc();
-    sheetsArr.observeDeep(onChange);
+    h.sheetsArr.observeDeep(onChange);
     chartsArr.observeDeep(onChange);
-    cellsRoot.observeDeep(onChange);
+    h.cellsRoot.observeDeep(onChange);
+    h.rowOrderRoot.observeDeep(onChange);
+    h.colOrderRoot.observeDeep(onChange);
+    h.colStylesRoot.observeDeep(onChange);
+    h.rowStylesRoot.observeDeep(onChange);
+    h.colWidthsRoot.observeDeep(onChange);
+    h.rowHeightsRoot.observeDeep(onChange);
+    h.sheetStylesRoot.observeDeep(onChange);
     syncFromYDoc();
 
     // Check for queued Home Hub import
@@ -409,9 +444,16 @@ function SheetsEditorInner({
     }
 
     return () => {
-      sheetsArr.unobserveDeep(onChange);
+      h.sheetsArr.unobserveDeep(onChange);
       chartsArr.unobserveDeep(onChange);
-      cellsRoot.unobserveDeep(onChange);
+      h.cellsRoot.unobserveDeep(onChange);
+      h.rowOrderRoot.unobserveDeep(onChange);
+      h.colOrderRoot.unobserveDeep(onChange);
+      h.colStylesRoot.unobserveDeep(onChange);
+      h.rowStylesRoot.unobserveDeep(onChange);
+      h.colWidthsRoot.unobserveDeep(onChange);
+      h.rowHeightsRoot.unobserveDeep(onChange);
+      h.sheetStylesRoot.unobserveDeep(onChange);
       undoManagerRef.current?.destroy();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -440,34 +482,64 @@ function SheetsEditorInner({
     });
   }, [session, activeSheet.id, activeSheet.name, selected.row, selected.col]);
 
-  // Build formula context keyed by sheet name
-  const rawBySheetName = useMemo(() => {
-    const out: Record<string, Record<string, string>> = {};
-    for (const s of sheets) {
-      const sheetCells = cellsSnapshot[s.id] ?? {};
-      const map: Record<string, string> = {};
-      for (const [k, cell] of Object.entries(sheetCells)) {
-        if (cell?.value !== undefined && cell.value !== '') {
-          map[k] = cell.value;
-        }
-      }
-      out[s.name] = map;
-    }
-    return out;
-  }, [sheets, cellsSnapshot]);
+  const activeProjected = workbookProj?.byId[activeSheet.id];
+  const rawBySheetName = useMemo(
+    () => workbookProj?.rawBySheetName ?? {},
+    [workbookProj]
+  );
 
   const formulaEngine = useMemo(
     () => new FormulaEngine({ sheets: rawBySheetName, defaultSheetName: activeSheet.name }),
     [rawBySheetName, activeSheet.name]
   );
 
-  const activeSheetCells = cellsSnapshot[activeSheet.id] ?? {};
+  const activeSheetCells = activeProjected?.cellsByPos ?? {};
   const activeCellKey = cellKey(selected.row, selected.col);
   const activeCellData = activeSheetCells[activeCellKey];
-  const activeCellStyle = activeCellData?.style ?? {};
+
+  const activeResolvedBands = useMemo(() => {
+    const bands = activeProjected?.alternatingBands ?? [];
+    if (bands.length === 0) return [];
+    return bands
+      .map((b) => resolveAlternatingBandBounds(b, activeProjected?.axis.rowIndexById, activeProjected?.axis.colIndexById))
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [activeProjected]);
+
+  const activeCellStyle = useMemo(
+    () =>
+      resolveCellStyle({
+        row: selected.row,
+        col: selected.col,
+        rowId: activeProjected?.axis.rowIds[selected.row],
+        colId: activeProjected?.axis.colIds[selected.col],
+        defaultStyle: activeProjected?.defaultStyle,
+        resolvedBands: activeResolvedBands,
+        colStyles: activeProjected?.colStyles,
+        rowStyles: activeProjected?.rowStyles,
+        cellStyle: activeCellData?.style,
+      }),
+    [selected.row, selected.col, activeProjected, activeResolvedBands, activeCellData?.style]
+  );
 
   const mergeLookup = useMemo(() => buildMergeLookup(activeSheet.mergedCells), [activeSheet.mergedCells]);
   const protectedRanges = useMemo(() => parseProtectedRanges(activeSheet.protectedRanges), [activeSheet.protectedRanges]);
+
+  // Helper to resolve stable cell key for (row, col) on a sheet, extending axes if needed
+  const resolveStableKey = (sheetId: string, row: number, col: number): { rId: string; cId: string; key: string } => {
+    const h = getSheetCRDTHandles(ydoc);
+    const rArr = ensureAxisArray(h.rowOrderRoot, sheetId, row + 1, deterministicRowId);
+    const cArr = ensureAxisArray(h.colOrderRoot, sheetId, col + 1, deterministicColId);
+    const rId = rArr.get(row);
+    const cId = cArr.get(col);
+    return { rId, cId, key: stableCellKey(rId, cId) };
+  };
+
+  const compileForStorage = (value: string, sheetId = activeSheet.id): string => {
+    if (!value || !value.startsWith('=')) return value;
+    const proj = workbookProjRef.current;
+    if (!proj) return value;
+    return compileFormulaToTokens(value, proj.workbookAxis, sheetId);
+  };
 
   const isPointingMode = useMemo(() => {
     if (!editing || !draftValue.startsWith('=')) return false;
@@ -492,39 +564,39 @@ function SheetsEditorInner({
       showSnackbar({ message: 'Cell is inside a protected range.', tone: 'info' });
       return;
     }
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    const h = getSheetCRDTHandles(ydoc);
     ydoc.transact(() => {
-      let sheetMap = root.get(sheetId);
-      if (!(sheetMap instanceof Y.Map)) {
-        sheetMap = new Y.Map<unknown>();
-        root.set(sheetId, sheetMap);
-      }
-      const key = cellKey(row, col);
+      const sheetMap = ensureYMap<unknown>(h.cellsRoot, sheetId);
+      const { key } = resolveStableKey(sheetId, row, col);
+      const storedValue = compileForStorage(value, sheetId);
       const existing = sheetMap.get(key) as CellData | undefined;
-      if (value === '' && !existing?.style && !existing?.note) {
+      if (storedValue === '' && !existing?.style && !existing?.note) {
         sheetMap.delete(key);
       } else {
-        sheetMap.set(key, { ...existing, value, style: existing?.style });
+        sheetMap.set(key, {
+          value: storedValue,
+          ...(existing?.style ? { style: existing.style } : {}),
+          ...(existing?.note ? { note: existing.note } : {}),
+        });
       }
     });
   };
 
   const setCellNote = (row: number, col: number, note: string) => {
     if (!canEdit) return;
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    const h = getSheetCRDTHandles(ydoc);
     ydoc.transact(() => {
-      let sheetMap = root.get(activeSheet.id);
-      if (!(sheetMap instanceof Y.Map)) {
-        sheetMap = new Y.Map<unknown>();
-        root.set(activeSheet.id, sheetMap);
-      }
-      const key = cellKey(row, col);
+      const sheetMap = ensureYMap<unknown>(h.cellsRoot, activeSheet.id);
+      const { key } = resolveStableKey(activeSheet.id, row, col);
       const existing = (sheetMap.get(key) as CellData | undefined) ?? { value: '' };
       const trimmed = note.trim();
       if (!trimmed && !existing.value && !existing.style) {
         sheetMap.delete(key);
       } else {
-        sheetMap.set(key, { ...existing, note: trimmed || undefined });
+        const next: CellData = { value: existing.value ?? '' };
+        if (existing.style) next.style = existing.style;
+        if (trimmed) next.note = trimmed;
+        sheetMap.set(key, next);
       }
     });
   };
@@ -535,23 +607,105 @@ function SheetsEditorInner({
     const r2 = Math.max(selected.row, rangeEnd.row);
     const c1 = Math.min(selected.col, rangeEnd.col);
     const c2 = Math.max(selected.col, rangeEnd.col);
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    const isFullCol = r1 === 0 && r2 >= activeSheet.rowCount - 1;
+    const isFullRow = !isFullCol && c1 === 0 && c2 >= activeSheet.colCount - 1;
+    const patchKeys = Object.keys(stylePatch) as (keyof CellStyle)[];
+    const h = getSheetCRDTHandles(ydoc);
 
     ydoc.transact(() => {
-      let sheetMap = root.get(activeSheet.id);
-      if (!(sheetMap instanceof Y.Map)) {
-        sheetMap = new Y.Map<unknown>();
-        root.set(activeSheet.id, sheetMap);
-      }
-      for (let r = r1; r <= r2; r++) {
+      const sheetMap = ensureYMap<unknown>(h.cellsRoot, activeSheet.id);
+      const rArr = ensureAxisArray(h.rowOrderRoot, activeSheet.id, Math.max(activeSheet.rowCount, r2 + 1), deterministicRowId);
+      const cArr = ensureAxisArray(h.colOrderRoot, activeSheet.id, Math.max(activeSheet.colCount, c2 + 1), deterministicColId);
+
+      // O(1) Full-column sparse layer styling (creates ZERO cell entries!)
+      if (isFullCol) {
+        const csMap = ensureYMap<CellStyle>(h.colStylesRoot, activeSheet.id);
+        const targetColIds = new Set<string>();
         for (let c = c1; c <= c2; c++) {
-          const key = cellKey(r, c);
-          const existing = (sheetMap.get(key) as CellData | undefined) ?? { value: '' };
-          sheetMap.set(key, {
-            value: existing.value ?? '',
-            note: existing.note,
-            style: { ...existing.style, ...stylePatch },
-          });
+          const cId = cArr.get(c);
+          if (!cId) continue;
+          targetColIds.add(cId);
+          const cur = csMap.get(cId) ?? {};
+          const merged = mergeStyleLayer(cur, stylePatch as CellStyle);
+          for (const pk of patchKeys) {
+            if (stylePatch[pk] === undefined) delete merged[pk];
+          }
+          if (Object.keys(merged).length === 0) csMap.delete(cId);
+          else csMap.set(cId, merged);
+        }
+        // Remove overridden keys only from ALREADY-existing sparse cells in those columns
+        const updates: [string, CellData][] = [];
+        const deletes: string[] = [];
+        sheetMap.forEach((rawVal, key) => {
+          const parsed = parseStableCellKey(key);
+          if (!parsed || !targetColIds.has(parsed.colId)) return;
+          const existing = rawVal as CellData | undefined;
+          if (!existing?.style) return;
+          const stripped = stripStyleKeys(existing.style, patchKeys);
+          if (!stripped && !existing.value && !existing.note) {
+            deletes.push(key);
+          } else {
+            const next: CellData = { value: existing.value ?? '' };
+            if (stripped) next.style = stripped;
+            if (existing.note) next.note = existing.note;
+            updates.push([key, next]);
+          }
+        });
+        for (const k of deletes) sheetMap.delete(k);
+        for (const [k, v] of updates) sheetMap.set(k, v);
+      } else if (isFullRow) {
+        // O(1) Full-row sparse layer styling (creates ZERO cell entries!)
+        const rsMap = ensureYMap<CellStyle>(h.rowStylesRoot, activeSheet.id);
+        const targetRowIds = new Set<string>();
+        for (let r = r1; r <= r2; r++) {
+          const rId = rArr.get(r);
+          if (!rId) continue;
+          targetRowIds.add(rId);
+          const cur = rsMap.get(rId) ?? {};
+          const merged = mergeStyleLayer(cur, stylePatch as CellStyle);
+          for (const pk of patchKeys) {
+            if (stylePatch[pk] === undefined) delete merged[pk];
+          }
+          if (Object.keys(merged).length === 0) rsMap.delete(rId);
+          else rsMap.set(rId, merged);
+        }
+        const updates: [string, CellData][] = [];
+        const deletes: string[] = [];
+        sheetMap.forEach((rawVal, key) => {
+          const parsed = parseStableCellKey(key);
+          if (!parsed || !targetRowIds.has(parsed.rowId)) return;
+          const existing = rawVal as CellData | undefined;
+          if (!existing?.style) return;
+          const stripped = stripStyleKeys(existing.style, patchKeys);
+          if (!stripped && !existing.value && !existing.note) {
+            deletes.push(key);
+          } else {
+            const next: CellData = { value: existing.value ?? '' };
+            if (stripped) next.style = stripped;
+            if (existing.note) next.note = existing.note;
+            updates.push([key, next]);
+          }
+        });
+        for (const k of deletes) sheetMap.delete(k);
+        for (const [k, v] of updates) sheetMap.set(k, v);
+      } else {
+        // Sparse per-cell style override (Layer 5)
+        for (let r = r1; r <= r2; r++) {
+          const rId = rArr.get(r);
+          for (let c = c1; c <= c2; c++) {
+            const cId = cArr.get(c);
+            const key = stableCellKey(rId, cId);
+            const existing = (sheetMap.get(key) as CellData | undefined) ?? { value: '' };
+            const merged = mergeStyleLayer(existing.style ?? {}, stylePatch as CellStyle);
+            for (const pk of patchKeys) {
+              if (stylePatch[pk] === undefined) delete merged[pk];
+            }
+            const next: CellData = { value: existing.value ?? '' };
+            if (Object.keys(merged).length > 0) next.style = merged;
+            if (existing.note) next.note = existing.note;
+            if (!next.value && !next.style && !next.note) sheetMap.delete(key);
+            else sheetMap.set(key, next);
+          }
         }
       }
     });
@@ -562,40 +716,60 @@ function SheetsEditorInner({
 
   const applyImportedSheets = (imported: { name: string; rows: string[][] }[]) => {
     if (imported.length === 0) return;
-    const sheetsArr = ydoc.getArray<SheetMeta>('sheets');
-    const cellsRoot = ydoc.getMap<Y.Map<unknown>>('cells');
+    const h = getSheetCRDTHandles(ydoc);
     ydoc.transact(() => {
-      sheetsArr.delete(0, sheetsArr.length);
-      for (const k of Array.from(cellsRoot.keys())) cellsRoot.delete(k);
+      h.sheetsArr.delete(0, h.sheetsArr.length);
+      for (const map of [h.cellsRoot, h.rowOrderRoot, h.colOrderRoot, h.colStylesRoot, h.rowStylesRoot, h.colWidthsRoot, h.rowHeightsRoot, h.sheetStylesRoot]) {
+        for (const k of Array.from(map.keys())) map.delete(k);
+      }
 
       imported.forEach((imp, idx) => {
         const sid = `s${idx + 1}_${uid('sh')}`;
         const maxCols = Math.max(26, ...imp.rows.map((r) => r.length));
-        sheetsArr.push([
-          {
-            id: sid,
-            name: imp.name.slice(0, 31) || `Sheet${idx + 1}`,
-            rowCount: Math.max(1000, imp.rows.length + 100),
-            colCount: maxCols,
-            frozenRows: 1,
-            frozenCols: 0,
-            colWidths: {},
-            rowHeights: {},
-          },
-        ]);
-        const sm = new Y.Map<unknown>();
+        const rowCount = Math.max(1000, imp.rows.length + 100);
+        createSheetInCRDT(ydoc, {
+          id: sid,
+          name: imp.name.slice(0, 31) || `Sheet${idx + 1}`,
+          rowCount,
+          colCount: maxCols,
+          frozenRows: 1,
+          frozenCols: 0,
+          colWidths: {},
+          rowHeights: {},
+        });
+        const sm = ensureYMap<unknown>(h.cellsRoot, sid);
+        const rArr = h.rowOrderRoot.get(sid)!;
+        const cArr = h.colOrderRoot.get(sid)!;
         imp.rows.forEach((row, r) => {
+          const rId = rArr.get(r);
           row.forEach((val, c) => {
             if (val !== undefined && val !== '') {
-              sm.set(cellKey(r, c), {
+              const cId = cArr.get(c);
+              sm.set(stableCellKey(rId, cId), {
                 value: val,
-                style: r === 0 ? { bold: true, bg: '#EEF2F6' } : undefined,
+                ...(r === 0 ? { style: { bold: true, bg: '#EEF2F6' } } : {}),
               });
             }
           });
         });
-        cellsRoot.set(sid, sm);
       });
+    });
+    // Compile any formulas present in imported sheets
+    const proj = projectWorkbook(ydoc);
+    ydoc.transact(() => {
+      for (const s of proj.sheets) {
+        const sm = h.cellsRoot.get(s.id);
+        if (!(sm instanceof Y.Map)) continue;
+        const updates: [string, CellData][] = [];
+        sm.forEach((rawVal, key) => {
+          const cell = rawVal as CellData | undefined;
+          if (cell && typeof cell.value === 'string' && cell.value.startsWith('=')) {
+            const compiled = compileFormulaToTokens(cell.value, proj.workbookAxis, s.id);
+            if (compiled !== cell.value) updates.push([key, { ...cell, value: compiled }]);
+          }
+        });
+        for (const [k, v] of updates) sm.set(k, v);
+      }
     });
     syncFromYDoc();
   };
@@ -904,25 +1078,38 @@ function SheetsEditorInner({
 
   const sortActiveColumn = (asc: boolean) => {
     if (!canEdit) return;
+    const proj = activeProjected;
+    if (!proj) return;
     const col = selected.col;
-    const populatedRows: number[] = [];
-    for (const key of Object.keys(activeSheetCells)) {
-      const [r] = key.split(':').map(Number);
-      if (r >= (activeSheet.frozenRows || 0)) populatedRows.push(r);
-    }
-    const uniqueRows = Array.from(new Set(populatedRows)).sort((a, b) => a - b);
-    if (uniqueRows.length < 2) return;
-    const minR = uniqueRows[0];
-    const maxR = uniqueRows[uniqueRows.length - 1];
+    const hasMultiRowSel = Math.max(selected.row, rangeEnd.row) > Math.min(selected.row, rangeEnd.row);
+    let minR: number;
+    let maxR: number;
 
-    const records = uniqueRows.map((r) => {
-      const rowData: Record<number, CellData> = {};
-      for (let c = 0; c < activeSheet.colCount; c++) {
-        const cell = activeSheetCells[cellKey(r, c)];
-        if (cell) rowData[c] = cell;
+    if (hasMultiRowSel) {
+      minR = Math.min(selected.row, rangeEnd.row);
+      maxR = Math.max(selected.row, rangeEnd.row);
+    } else {
+      const populatedRows: number[] = [];
+      for (const key of Object.keys(activeSheetCells)) {
+        const [r] = key.split(':').map(Number);
+        if (r >= (activeSheet.frozenRows || 0)) populatedRows.push(r);
       }
+      const uniqueRows = Array.from(new Set(populatedRows)).sort((a, b) => a - b);
+      if (uniqueRows.length < 2) return;
+      minR = uniqueRows[0];
+      maxR = uniqueRows[uniqueRows.length - 1];
+      // Keep trailing summary row ("Total" / SUM formula) pinned below sorted data rows
+      const lastLabel = (activeSheetCells[cellKey(maxR, 0)]?.value ?? '').trim().toLowerCase();
+      if ((lastLabel === 'total' || lastLabel.startsWith('total ')) && maxR - minR >= 2) {
+        maxR -= 1;
+      }
+    }
+
+    const rowIndices = Array.from({ length: maxR - minR + 1 }, (_, i) => minR + i);
+    const records = rowIndices.map((r) => {
+      const rowId = proj.axis.rowIds[r];
       const sortVal = formulaEngine.evaluateCell(activeSheet.name, r, col);
-      return { r, rowData, sortVal };
+      return { r, rowId, sortVal };
     });
 
     records.sort((a, b) => {
@@ -934,45 +1121,22 @@ function SheetsEditorInner({
       return asc ? cmp : -cmp;
     });
 
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
-    ydoc.transact(() => {
-      let sm = root.get(activeSheet.id);
-      if (!(sm instanceof Y.Map)) {
-        sm = new Y.Map<unknown>();
-        root.set(activeSheet.id, sm);
-      }
-      for (let r = minR; r <= maxR; r++) {
-        for (let c = 0; c < activeSheet.colCount; c++) sm.delete(cellKey(r, c));
-      }
-      records.forEach((rec, i) => {
-        const dstR = minR + i;
-        for (const [cStr, cell] of Object.entries(rec.rowData)) {
-          sm.set(cellKey(dstR, Number(cStr)), cell);
-        }
-      });
-    });
+    reorderRowsInCRDT(ydoc, activeSheet.id, minR, records.map((rec) => rec.rowId));
   };
 
   const addSheet = () => {
     if (!canEdit) return;
     const id = `s_${uid('tab')}`;
     const name = `Sheet${sheets.length + 1}`;
-    const arr = ydoc.getArray<SheetMeta>('sheets');
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
-    ydoc.transact(() => {
-      arr.push([
-        {
-          id,
-          name,
-          rowCount: 1000,
-          colCount: 26,
-          frozenRows: 0,
-          frozenCols: 0,
-          colWidths: {},
-          rowHeights: {},
-        },
-      ]);
-      root.set(id, new Y.Map<unknown>());
+    createSheetInCRDT(ydoc, {
+      id,
+      name,
+      rowCount: 1000,
+      colCount: 26,
+      frozenRows: 0,
+      frozenCols: 0,
+      colWidths: {},
+      rowHeights: {},
     });
     setActiveSheetId(id);
   };
@@ -996,25 +1160,40 @@ function SheetsEditorInner({
     if (!canEdit) return;
     const id = `s_${uid('tab')}`;
     const baseName = `${sheet.name} (2)`.slice(0, 31);
-    const arr = ydoc.getArray<SheetMeta>('sheets');
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
-    const idx = arr.toArray().findIndex((s) => s.id === sheet.id);
+    const h = getSheetCRDTHandles(ydoc);
+    const idx = h.sheetsArr.toArray().findIndex((s) => s.id === sheet.id);
     ydoc.transact(() => {
       const clone: SheetMeta = {
         ...sheet,
         id,
         name: baseName,
         hidden: false,
-        colWidths: { ...sheet.colWidths },
-        rowHeights: { ...sheet.rowHeights },
+        colWidths: {},
+        rowHeights: {},
       };
-      arr.insert(idx >= 0 ? idx + 1 : arr.length, [clone]);
-      const srcMap = root.get(sheet.id);
-      const dstMap = new Y.Map<unknown>();
-      if (srcMap instanceof Y.Map) {
-        srcMap.forEach((v, k) => dstMap.set(k, v));
-      }
-      root.set(id, dstMap);
+      h.sheetsArr.insert(idx >= 0 ? idx + 1 : h.sheetsArr.length, [clone]);
+      // Clone CRDT axes, sparse cells, widths, heights, and style layers
+      const srcR = h.rowOrderRoot.get(sheet.id);
+      const srcC = h.colOrderRoot.get(sheet.id);
+      const dstR = new Y.Array<string>();
+      const dstC = new Y.Array<string>();
+      if (srcR instanceof Y.Array) dstR.push(srcR.toArray());
+      if (srcC instanceof Y.Array) dstC.push(srcC.toArray());
+      h.rowOrderRoot.set(id, dstR);
+      h.colOrderRoot.set(id, dstC);
+
+      const copyMap = <T,>(root: Y.Map<Y.Map<T>>) => {
+        const src = root.get(sheet.id);
+        const dst = new Y.Map<T>();
+        if (src instanceof Y.Map) src.forEach((v, k) => dst.set(k, v));
+        root.set(id, dst);
+      };
+      copyMap(h.cellsRoot);
+      copyMap(h.colStylesRoot);
+      copyMap(h.rowStylesRoot);
+      copyMap(h.colWidthsRoot);
+      copyMap(h.rowHeightsRoot);
+      copyMap(h.sheetStylesRoot);
     });
     setActiveSheetId(id);
   };
@@ -1033,13 +1212,19 @@ function SheetsEditorInner({
 
   const deleteSheet = (sheet: SheetMeta) => {
     if (!canEdit || sheets.length <= 1) return;
-    const arr = ydoc.getArray<SheetMeta>('sheets');
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
-    const idx = arr.toArray().findIndex((s) => s.id === sheet.id);
+    const h = getSheetCRDTHandles(ydoc);
+    const idx = h.sheetsArr.toArray().findIndex((s) => s.id === sheet.id);
     if (idx === -1) return;
     ydoc.transact(() => {
-      arr.delete(idx, 1);
-      root.delete(sheet.id);
+      h.sheetsArr.delete(idx, 1);
+      h.cellsRoot.delete(sheet.id);
+      h.rowOrderRoot.delete(sheet.id);
+      h.colOrderRoot.delete(sheet.id);
+      h.colStylesRoot.delete(sheet.id);
+      h.rowStylesRoot.delete(sheet.id);
+      h.colWidthsRoot.delete(sheet.id);
+      h.rowHeightsRoot.delete(sheet.id);
+      h.sheetStylesRoot.delete(sheet.id);
     });
     if (activeSheetId === sheet.id) {
       const remaining = sheets.filter((s) => s.id !== sheet.id);
@@ -1049,43 +1234,69 @@ function SheetsEditorInner({
 
   const resizeColumnsUniform = (cols: number[], width: number) => {
     if (!canEdit || cols.length === 0) return;
-    const nextWidths = { ...activeSheet.colWidths };
-    for (const c of cols) nextWidths[c] = width;
-    updateSheetMeta(activeSheet.id, { colWidths: nextWidths });
+    const h = getSheetCRDTHandles(ydoc);
+    ydoc.transact(() => {
+      const cArr = ensureAxisArray(h.colOrderRoot, activeSheet.id, Math.max(activeSheet.colCount, ...cols.map((c) => c + 1)), deterministicColId);
+      const cwMap = ensureYMap<number>(h.colWidthsRoot, activeSheet.id);
+      for (const c of cols) {
+        const cId = cArr.get(c);
+        if (cId) cwMap.set(cId, width);
+      }
+    });
   };
 
   const resizeRowsUniform = (rows: number[], height: number) => {
     if (!canEdit || rows.length === 0) return;
-    const nextHeights = { ...activeSheet.rowHeights };
-    for (const r of rows) nextHeights[r] = height;
-    updateSheetMeta(activeSheet.id, { rowHeights: nextHeights });
+    const h = getSheetCRDTHandles(ydoc);
+    ydoc.transact(() => {
+      const rArr = ensureAxisArray(h.rowOrderRoot, activeSheet.id, Math.max(activeSheet.rowCount, ...rows.map((r) => r + 1)), deterministicRowId);
+      const rhMap = ensureYMap<number>(h.rowHeightsRoot, activeSheet.id);
+      for (const r of rows) {
+        const rId = rArr.get(r);
+        if (rId) rhMap.set(rId, height);
+      }
+    });
   };
 
   const toggleMergeSelection = () => {
-    if (!canEdit) return;
+    if (!canEdit || !activeProjected) return;
     const existing = activeSheet.mergedCells ?? [];
     const exp = expandSelectionForMerges(selR1, selC1, selR2, selC2, mergeLookup);
+    const toIdMerge = (r1: number, c1: number, r2: number, c2: number): SheetMergeIdRange | null => {
+      const r1Id = activeProjected.axis.rowIds[r1];
+      const r2Id = activeProjected.axis.rowIds[r2];
+      const c1Id = activeProjected.axis.colIds[c1];
+      const c2Id = activeProjected.axis.colIds[c2];
+      if (!r1Id || !r2Id || !c1Id || !c2Id) return null;
+      return { r1Id, c1Id, r2Id, c2Id };
+    };
     const overlapsIdx = existing.findIndex((m) => {
       const nm = normalizeMergeRange(m);
       return !(nm.r2 < exp.r1 || nm.r1 > exp.r2 || nm.c2 < exp.c1 || nm.c1 > exp.c2);
     });
     if (overlapsIdx !== -1 && (selR1 === selR2 && selC1 === selC2 || (existing[overlapsIdx].r1 === exp.r1 && existing[overlapsIdx].r2 === exp.r2 && existing[overlapsIdx].c1 === exp.c1 && existing[overlapsIdx].c2 === exp.c2))) {
-      // Unmerge
-      const next = existing.filter((m) => {
-        const nm = normalizeMergeRange(m);
-        return nm.r2 < exp.r1 || nm.r1 > exp.r2 || nm.c2 < exp.c1 || nm.c1 > exp.c2;
-      });
-      updateSheetMeta(activeSheet.id, { mergedCells: next });
+      const remaining = existing
+        .filter((m) => {
+          const nm = normalizeMergeRange(m);
+          return nm.r2 < exp.r1 || nm.r1 > exp.r2 || nm.c2 < exp.c1 || nm.c1 > exp.c2;
+        })
+        .map((m) => toIdMerge(m.r1, m.c1, m.r2, m.c2))
+        .filter((x): x is SheetMergeIdRange => x !== null);
+      updateSheetMeta(activeSheet.id, { mergedCells: undefined, mergedCellsById: remaining });
       showSnackbar({ message: 'Unmerged cells.', tone: 'info' });
       return;
     }
     if (selR1 === selR2 && selC1 === selC2) return;
-    const nextMerged: SheetMergeRange = { r1: exp.r1, c1: exp.c1, r2: exp.r2, c2: exp.c2 };
-    const filtered = existing.filter((m) => {
-      const nm = normalizeMergeRange(m);
-      return nm.r2 < exp.r1 || nm.r1 > exp.r2 || nm.c2 < exp.c1 || nm.c1 > exp.c2;
-    });
-    updateSheetMeta(activeSheet.id, { mergedCells: [...filtered, nextMerged] });
+    const filtered = existing
+      .filter((m) => {
+        const nm = normalizeMergeRange(m);
+        return nm.r2 < exp.r1 || nm.r1 > exp.r2 || nm.c2 < exp.c1 || nm.c1 > exp.c2;
+      })
+      .map((m) => toIdMerge(m.r1, m.c1, m.r2, m.c2))
+      .filter((x): x is SheetMergeIdRange => x !== null);
+    const nextIdMerge = toIdMerge(exp.r1, exp.c1, exp.r2, exp.c2);
+    if (!nextIdMerge) return;
+    updateSheetMeta(activeSheet.id, { mergedCells: undefined, mergedCellsById: [...filtered, nextIdMerge] });
     setSelected({ row: exp.r1, col: exp.c1 });
     setRangeEnd({ row: exp.r2, col: exp.c2 });
     showSnackbar({ message: 'Merged selected cells.', tone: 'success' });
@@ -1093,7 +1304,7 @@ function SheetsEditorInner({
   };
 
   const toggleProtectSelection = () => {
-    if (!canEdit) return;
+    if (!canEdit || !activeProjected) return;
     const existing = activeSheet.protectedRanges ?? [];
     const overlaps = existing.filter((pr) => {
       const rng = parseRange(pr.range.includes(':') ? pr.range : `${pr.range}:${pr.range}`);
@@ -1112,6 +1323,10 @@ function SheetsEditorInner({
       id: uid('prot'),
       range: selectionAddr,
       description: `Protected ${selectionAddr}`,
+      r1Id: activeProjected.axis.rowIds[selR1],
+      c1Id: activeProjected.axis.colIds[selC1],
+      r2Id: activeProjected.axis.rowIds[selR2],
+      c2Id: activeProjected.axis.colIds[selC2],
     };
     updateSheetMeta(activeSheet.id, { protectedRanges: [...existing, newPr] });
     showSnackbar({ message: `Protected ${selectionAddr}.`, tone: 'success' });
@@ -1120,43 +1335,12 @@ function SheetsEditorInner({
 
   const insertRowAt = (targetRow: number) => {
     if (!canEdit) return;
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
-    ydoc.transact(() => {
-      let sm = root.get(activeSheet.id);
-      if (!(sm instanceof Y.Map)) {
-        sm = new Y.Map<unknown>();
-        root.set(activeSheet.id, sm);
-      }
-      const entries: [number, number, CellData][] = [];
-      sm.forEach((val, key) => {
-        const [r, c] = key.split(':').map(Number);
-        entries.push([r, c, val as CellData]);
-      });
-      sm.clear();
-      for (const [r, c, val] of entries) {
-        const dstR = r >= targetRow ? r + 1 : r;
-        sm.set(cellKey(dstR, c), val);
-      }
-    });
+    insertRowInCRDT(ydoc, activeSheet.id, targetRow);
   };
 
   const deleteRowAt = (targetRow: number) => {
     if (!canEdit) return;
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
-    ydoc.transact(() => {
-      const sm = root.get(activeSheet.id);
-      if (!(sm instanceof Y.Map)) return;
-      const entries: [number, number, CellData][] = [];
-      sm.forEach((val, key) => {
-        const [r, c] = key.split(':').map(Number);
-        if (r === targetRow) return;
-        entries.push([r > targetRow ? r - 1 : r, c, val as CellData]);
-      });
-      sm.clear();
-      for (const [r, c, val] of entries) {
-        sm.set(cellKey(r, c), val);
-      }
-    });
+    deleteRowInCRDT(ydoc, activeSheet.id, targetRow);
   };
 
   const copySelection = () => {
@@ -1181,16 +1365,20 @@ function SheetsEditorInner({
     const r2 = Math.max(selected.row, rangeEnd.row);
     const c1 = Math.min(selected.col, rangeEnd.col);
     const c2 = Math.max(selected.col, rangeEnd.col);
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    const h = getSheetCRDTHandles(ydoc);
     ydoc.transact(() => {
-      const sm = root.get(activeSheet.id);
+      const sm = h.cellsRoot.get(activeSheet.id);
       if (!(sm instanceof Y.Map)) return;
+      const rArr = ensureAxisArray(h.rowOrderRoot, activeSheet.id, r2 + 1, deterministicRowId);
+      const cArr = ensureAxisArray(h.colOrderRoot, activeSheet.id, c2 + 1, deterministicColId);
       for (let r = r1; r <= r2; r++) {
+        const rId = rArr.get(r);
         for (let c = c1; c <= c2; c++) {
-          const key = cellKey(r, c);
+          const key = stableCellKey(rId, cArr.get(c));
           const existing = sm.get(key) as CellData | undefined;
-          if (!existing?.style) sm.delete(key);
-          else sm.set(key, { value: '', style: existing.style });
+          if (!existing) continue;
+          if (!existing.style && !existing.note) sm.delete(key);
+          else sm.set(key, { value: '', ...(existing.style ? { style: existing.style } : {}), ...(existing.note ? { note: existing.note } : {}) });
         }
       }
     });
@@ -1251,22 +1439,24 @@ function SheetsEditorInner({
     const colDelta = targetCol > c2 ? targetCol - c2 : targetCol < c1 ? c1 - targetCol : 0;
     if (rowDelta === 0 && colDelta === 0) return;
 
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    const h = getSheetCRDTHandles(ydoc);
     ydoc.transact(() => {
-      let sm = root.get(activeSheet.id);
-      if (!(sm instanceof Y.Map)) {
-        sm = new Y.Map<unknown>();
-        root.set(activeSheet.id, sm);
-      }
+      const sm = ensureYMap<unknown>(h.cellsRoot, activeSheet.id);
+      const maxR = Math.max(r2, targetRow) + 1;
+      const maxC = Math.max(c2, targetCol) + 1;
+      const rArr = ensureAxisArray(h.rowOrderRoot, activeSheet.id, maxR, deterministicRowId);
+      const cArr = ensureAxisArray(h.colOrderRoot, activeSheet.id, maxC, deterministicColId);
 
       if (rowDelta >= colDelta) {
         const direction = targetRow > r2 ? 'down' : 'up';
         const count = direction === 'down' ? targetRow - r2 : r1 - targetRow;
         for (let c = c1; c <= c2; c++) {
+          const cId = cArr.get(c);
           const src: string[] = [];
           const srcStyles: (CellStyle | undefined)[] = [];
           for (let r = r1; r <= r2; r++) {
-            const cell = sm.get(cellKey(r, c)) as CellData | undefined;
+            // Read projected decompiled A1 formulas so shiftFormulaRefs preserves $ anchors cleanly
+            const cell = activeSheetCells[cellKey(r, c)];
             src.push(cell?.value ?? '');
             srcStyles.push(cell?.style);
           }
@@ -1274,7 +1464,11 @@ function SheetsEditorInner({
           filled.forEach((val, idx) => {
             const dstR = direction === 'down' ? r2 + 1 + idx : r1 - 1 - idx;
             const style = srcStyles[idx % srcStyles.length];
-            sm.set(cellKey(dstR, c), { value: val, style });
+            const dstKey = stableCellKey(rArr.get(dstR), cId);
+            sm.set(dstKey, {
+              value: compileForStorage(val, activeSheet.id),
+              ...(style ? { style } : {}),
+            });
           });
         }
         setRangeEnd({ row: targetRow, col: c2 });
@@ -1282,10 +1476,11 @@ function SheetsEditorInner({
         const direction = targetCol > c2 ? 'right' : 'left';
         const count = direction === 'right' ? targetCol - c2 : c1 - targetCol;
         for (let r = r1; r <= r2; r++) {
+          const rId = rArr.get(r);
           const src: string[] = [];
           const srcStyles: (CellStyle | undefined)[] = [];
           for (let c = c1; c <= c2; c++) {
-            const cell = sm.get(cellKey(r, c)) as CellData | undefined;
+            const cell = activeSheetCells[cellKey(r, c)];
             src.push(cell?.value ?? '');
             srcStyles.push(cell?.style);
           }
@@ -1293,7 +1488,11 @@ function SheetsEditorInner({
           filled.forEach((val, idx) => {
             const dstC = direction === 'right' ? c2 + 1 + idx : c1 - 1 - idx;
             const style = srcStyles[idx % srcStyles.length];
-            sm.set(cellKey(r, dstC), { value: val, style });
+            const dstKey = stableCellKey(rId, cArr.get(dstC));
+            sm.set(dstKey, {
+              value: compileForStorage(val, activeSheet.id),
+              ...(style ? { style } : {}),
+            });
           });
         }
         setRangeEnd({ row: r2, col: targetCol });
@@ -1502,6 +1701,13 @@ function SheetsEditorInner({
     (thread: CommentThread) => {
       const anchor = thread.anchor;
       if (anchor?.kind === 'sheet') {
+        const projSheet = workbookProjRef.current?.byId[anchor.sheetId];
+        const rFromId = projSheet?.axis.rowIndexById.get(anchor.rowId);
+        const cFromId = projSheet?.axis.colIndexById.get(anchor.colId);
+        if (rFromId !== undefined && cFromId !== undefined) {
+          jumpToSheetCell(anchor.sheetId, rFromId, cFromId);
+          return;
+        }
         const rowFromId = anchor.rowId.startsWith('row:') ? Number(anchor.rowId.slice(4)) : NaN;
         const colFromId = anchor.colId.startsWith('col:') ? Number(anchor.colId.slice(4)) : NaN;
         if (Number.isFinite(rowFromId) && Number.isFinite(colFromId)) {
@@ -1534,11 +1740,11 @@ function SheetsEditorInner({
     () => ({
       kind: 'sheet',
       sheetId: activeSheet.id,
-      rowId: `row:${selected.row}`,
-      colId: `col:${selected.col}`,
+      rowId: activeProjected?.axis.rowIds[selected.row] ?? `row:${selected.row}`,
+      colId: activeProjected?.axis.colIds[selected.col] ?? `col:${selected.col}`,
       fallbackCell: addressFromRowCol(selected.row, selected.col),
     }),
-    [activeSheet.id, selected.row, selected.col]
+    [activeSheet.id, activeProjected, selected.row, selected.col]
   );
 
   // Virtualization offsets & windowing are handled in O(log N) by FenwickAxis inside SheetCanvasGrid.
@@ -1557,52 +1763,51 @@ function SheetsEditorInner({
 
   const insertColAt = (targetCol: number) => {
     if (!canEdit) return;
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
-    ydoc.transact(() => {
-      const sm = root.get(activeSheet.id);
-      if (!(sm instanceof Y.Map)) return;
-      const entries: [number, number, CellData][] = [];
-      sm.forEach((val, key) => {
-        const [r, c] = key.split(':').map(Number);
-        entries.push([r, c, val as CellData]);
-      });
-      sm.clear();
-      for (const [r, c, val] of entries) {
-        sm.set(cellKey(r, c >= targetCol ? c + 1 : c), val);
-      }
-    });
+    insertColInCRDT(ydoc, activeSheet.id, targetCol);
   };
 
   const deleteColAt = (targetCol: number) => {
     if (!canEdit) return;
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
-    ydoc.transact(() => {
-      const sm = root.get(activeSheet.id);
-      if (!(sm instanceof Y.Map)) return;
-      const entries: [number, number, CellData][] = [];
-      sm.forEach((val, key) => {
-        const [r, c] = key.split(':').map(Number);
-        if (c === targetCol) return;
-        entries.push([r, c > targetCol ? c - 1 : c, val as CellData]);
-      });
-      sm.clear();
-      for (const [r, c, val] of entries) {
-        sm.set(cellKey(r, c), val);
-      }
-    });
+    deleteColInCRDT(ydoc, activeSheet.id, targetCol);
   };
 
   const clearSelectionFormatting = () => {
     if (!canEdit) return;
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    const isFullCol = selR1 === 0 && selR2 >= activeSheet.rowCount - 1;
+    const isFullRow = !isFullCol && selC1 === 0 && selC2 >= activeSheet.colCount - 1;
+    const h = getSheetCRDTHandles(ydoc);
     ydoc.transact(() => {
-      const sm = root.get(activeSheet.id);
+      const sm = h.cellsRoot.get(activeSheet.id);
+      const rArr = ensureAxisArray(h.rowOrderRoot, activeSheet.id, selR2 + 1, deterministicRowId);
+      const cArr = ensureAxisArray(h.colOrderRoot, activeSheet.id, selC2 + 1, deterministicColId);
+      if (isFullCol) {
+        const csMap = h.colStylesRoot.get(activeSheet.id);
+        for (let c = selC1; c <= selC2; c++) csMap?.delete(cArr.get(c));
+      } else if (isFullRow) {
+        const rsMap = h.rowStylesRoot.get(activeSheet.id);
+        for (let r = selR1; r <= selR2; r++) rsMap?.delete(rArr.get(r));
+      }
       if (!(sm instanceof Y.Map)) return;
-      for (let r = selR1; r <= selR2; r++) {
-        for (let c = selC1; c <= selC2; c++) {
-          const key = cellKey(r, c);
-          const cur = sm.get(key) as CellData | undefined;
-          if (cur) sm.set(key, { value: cur.value });
+      if (isFullCol || isFullRow) {
+        const targets = new Set<string>();
+        if (isFullCol) for (let c = selC1; c <= selC2; c++) targets.add(cArr.get(c));
+        else for (let r = selR1; r <= selR2; r++) targets.add(rArr.get(r));
+        sm.forEach((rawVal, key) => {
+          const parsed = parseStableCellKey(key);
+          if (!parsed) return;
+          if ((isFullCol && targets.has(parsed.colId)) || (isFullRow && targets.has(parsed.rowId))) {
+            const cur = rawVal as CellData | undefined;
+            if (cur?.style) sm.set(key, { value: cur.value, ...(cur.note ? { note: cur.note } : {}) });
+          }
+        });
+      } else {
+        for (let r = selR1; r <= selR2; r++) {
+          const rId = rArr.get(r);
+          for (let c = selC1; c <= selC2; c++) {
+            const key = stableCellKey(rId, cArr.get(c));
+            const cur = sm.get(key) as CellData | undefined;
+            if (cur) sm.set(key, { value: cur.value, ...(cur.note ? { note: cur.note } : {}) });
+          }
         }
       }
     });
@@ -1619,18 +1824,18 @@ function SheetsEditorInner({
       ?.readText()
       .then((txt) => {
         const rows = parseTsv(txt);
-        const root = ydoc.getMap<Y.Map<unknown>>('cells');
+        const h = getSheetCRDTHandles(ydoc);
         ydoc.transact(() => {
-          let sm = root.get(activeSheet.id);
-          if (!(sm instanceof Y.Map)) {
-            sm = new Y.Map<unknown>();
-            root.set(activeSheet.id, sm);
-          }
+          const sm = ensureYMap<unknown>(h.cellsRoot, activeSheet.id);
           rows.forEach((row, dr) => {
             row.forEach((val, dc) => {
-              const key = cellKey(selected.row + dr, selected.col + dc);
-              const existing = sm!.get(key) as CellData | undefined;
-              sm!.set(key, { value: val, style: existing?.style });
+              const { key } = resolveStableKey(activeSheet.id, selected.row + dr, selected.col + dc);
+              const existing = sm.get(key) as CellData | undefined;
+              sm.set(key, {
+                value: compileForStorage(val, activeSheet.id),
+                ...(existing?.style ? { style: existing.style } : {}),
+                ...(existing?.note ? { note: existing.note } : {}),
+              });
             });
           });
         });
@@ -1687,20 +1892,20 @@ function SheetsEditorInner({
       ],
     };
     const rows = data[kind];
+    const h = getSheetCRDTHandles(ydoc);
     ydoc.transact(() => {
+      const sm = ensureYMap<unknown>(h.cellsRoot, activeSheet.id);
       rows.forEach((row, dr) => {
         row.forEach((val, dc) => {
           const r = selected.row + dr;
           const c = selected.col + dc;
-          setCellValue(r, c, val);
-          if (dr === 0) {
-            const root = ydoc.getMap<Y.Map<unknown>>('cells');
-            const sm = root.get(activeSheet.id);
-            if (sm instanceof Y.Map) {
-              const cur = sm.get(cellKey(r, c)) as CellData | undefined;
-              sm.set(cellKey(r, c), { value: cur?.value ?? val, style: { ...cur?.style, bold: true, bg: '#E6F4EA', color: '#0D5524' } });
-            }
-          }
+          const { key } = resolveStableKey(activeSheet.id, r, c);
+          const stored = compileForStorage(val, activeSheet.id);
+          const cur = sm.get(key) as CellData | undefined;
+          sm.set(key, {
+            value: stored,
+            style: dr === 0 ? { ...cur?.style, bold: true, bg: '#E6F4EA', color: '#0D5524' } : cur?.style,
+          });
         });
       });
     });
@@ -1708,52 +1913,47 @@ function SheetsEditorInner({
   };
 
   const removeDuplicateRows = () => {
-    if (!canEdit) return;
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
-    const sm = root.get(activeSheet.id);
-    if (!(sm instanceof Y.Map)) return;
+    if (!canEdit || !activeProjected) return;
     const rowsMap = new Map<number, Map<number, CellData>>();
     let maxCol = 0;
-    sm.forEach((v, k) => {
+    for (const [k, cell] of Object.entries(activeSheetCells)) {
       const [r, c] = k.split(':').map(Number);
       if (!rowsMap.has(r)) rowsMap.set(r, new Map());
-      rowsMap.get(r)!.set(c, v as CellData);
+      rowsMap.get(r)!.set(c, cell);
       if (c > maxCol) maxCol = c;
-    });
+    }
     const seen = new Set<string>();
-    const kept: Map<number, CellData>[] = [];
-    let removed = 0;
+    const dupRowIndices: number[] = [];
     Array.from(rowsMap.keys()).sort((a, b) => a - b).forEach((r) => {
       const cols = rowsMap.get(r)!;
       const sig = Array.from({ length: maxCol + 1 }, (_, c) => (cols.get(c)?.value ?? '').trim()).join('\x1f');
-      if (seen.has(sig)) {
-        removed += 1;
-      } else {
-        seen.add(sig);
-        kept.push(cols);
-      }
+      if (seen.has(sig)) dupRowIndices.push(r);
+      else seen.add(sig);
     });
-    if (removed > 0) {
+    if (dupRowIndices.length > 0) {
+      // Delete bottom-up so indices remain valid
       ydoc.transact(() => {
-        sm.clear();
-        kept.forEach((cols, newR) => {
-          cols.forEach((data, c) => sm.set(cellKey(newR, c), data));
-        });
+        for (let i = dupRowIndices.length - 1; i >= 0; i--) {
+          deleteRowInCRDT(ydoc, activeSheet.id, dupRowIndices[i]);
+        }
       });
     }
-    showSnackbar({ message: removed > 0 ? `Removed ${removed} duplicate row(s).` : 'No duplicate rows found.', tone: 'info' });
+    showSnackbar({
+      message: dupRowIndices.length > 0 ? `Removed ${dupRowIndices.length} duplicate row(s).` : 'No duplicate rows found.',
+      tone: 'info',
+    });
   };
 
   const trimWhitespaceInSheet = () => {
     if (!canEdit) return;
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
-    const sm = root.get(activeSheet.id);
+    const h = getSheetCRDTHandles(ydoc);
+    const sm = h.cellsRoot.get(activeSheet.id);
     if (!(sm instanceof Y.Map)) return;
     let changed = 0;
     ydoc.transact(() => {
       sm.forEach((v, k) => {
         const cur = v as CellData;
-        if (typeof cur?.value === 'string') {
+        if (typeof cur?.value === 'string' && !cur.value.startsWith('=')) {
           const nextVal = cur.value.trim().replace(/\s{2,}/g, ' ');
           if (nextVal !== cur.value) {
             sm.set(k, { ...cur, value: nextVal });
@@ -1780,31 +1980,68 @@ function SheetsEditorInner({
     showSnackbar({ message: 'Split text into columns.', tone: 'success' });
   };
 
+  // O(1) Alternating color bands stored in sheetStyles (creates ZERO cell entries!)
   const toggleAlternatingColors = () => {
-    if (!canEdit) return;
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
+    if (!canEdit || !activeProjected) return;
+    const maxR = selR2 > selR1 ? selR2 : Math.min(activeSheet.rowCount - 1, Math.max(selR1 + 9, 9));
+    const maxC = selC2 > selC1 ? selC2 : Math.min(activeSheet.colCount - 1, Math.max(selC1 + 4, 4));
+    const h = getSheetCRDTHandles(ydoc);
+
     ydoc.transact(() => {
-      let sm = root.get(activeSheet.id);
-      if (!(sm instanceof Y.Map)) {
-        sm = new Y.Map<unknown>();
-        root.set(activeSheet.id, sm);
+      const rArr = ensureAxisArray(h.rowOrderRoot, activeSheet.id, maxR + 1, deterministicRowId);
+      const cArr = ensureAxisArray(h.colOrderRoot, activeSheet.id, maxC + 1, deterministicColId);
+      const ssMap = ensureYMap<unknown>(h.sheetStylesRoot, activeSheet.id);
+      const existing = Array.isArray(ssMap.get('alternatingBands'))
+        ? (ssMap.get('alternatingBands') as AlternatingColorBand[])
+        : [];
+
+      const overlaps = existing.filter((b) => {
+        const bounds = resolveAlternatingBandBounds(b, activeProjected.axis.rowIndexById, activeProjected.axis.colIndexById);
+        if (!bounds) return false;
+        return !(bounds.r2 < selR1 || bounds.r1 > maxR || bounds.c2 < selC1 || bounds.c1 > maxC);
+      });
+
+      if (overlaps.length > 0) {
+        const removeIds = new Set(overlaps.map((o) => o.id));
+        ssMap.set('alternatingBands', existing.filter((b) => !removeIds.has(b.id)));
+        showSnackbar({ message: 'Removed alternating colors.', tone: 'info' });
+        return;
       }
-      const maxR = selR2 > selR1 ? selR2 : Math.max(selR1 + 9, 9);
-      const maxC = selC2 > selC1 ? selC2 : Math.max(selC1 + 4, 4);
-      for (let r = selR1; r <= maxR; r++) {
-        for (let c = selC1; c <= maxC; c++) {
-          const key = cellKey(r, c);
-          const cur = (sm.get(key) as CellData | undefined) ?? { value: '' };
-          const bg = r === selR1 ? '#E6F4EA' : (r - selR1) % 2 === 1 ? '#F8FAFD' : '#FFFFFF';
-          sm.set(key, { ...cur, style: { ...cur.style, bg, bold: r === selR1 ? true : cur.style?.bold } });
-        }
-      }
+
+      const newBand: AlternatingColorBand = {
+        id: uid('band'),
+        r1Id: rArr.get(selR1),
+        c1Id: cArr.get(selC1),
+        r2Id: rArr.get(maxR),
+        c2Id: cArr.get(maxC),
+        headerBg: '#E6F4EA',
+        headerColor: '#0D5524',
+        headerBold: true,
+        oddBg: '#F8FAFD',
+        evenBg: '#FFFFFF',
+      };
+      ssMap.set('alternatingBands', [...existing, newBand]);
+      showSnackbar({ message: 'Applied alternating colors.', tone: 'success' });
     });
+    if (!editing) requestAnimationFrame(() => gridContainerRef.current?.focus());
   };
 
   const handleAddConditionalRule = (rule: Omit<ConditionalRule, 'id'>) => {
-    if (!canEdit) return;
-    const next = [...(activeSheet.conditionalRules ?? []), { ...rule, id: uid('cf') }];
+    if (!canEdit || !activeProjected) return;
+    const rng = parseRange(rule.range.includes(':') ? rule.range : `${rule.range}:${rule.range}`);
+    const newRule: ConditionalRule = {
+      ...rule,
+      id: uid('cf'),
+      ...(rng
+        ? {
+            r1Id: activeProjected.axis.rowIds[rng.r1],
+            c1Id: activeProjected.axis.colIds[rng.c1],
+            r2Id: activeProjected.axis.rowIds[rng.r2],
+            c2Id: activeProjected.axis.colIds[rng.c2],
+          }
+        : {}),
+    };
+    const next = [...(activeSheet.conditionalRules ?? []), newRule];
     updateSheetMeta(activeSheet.id, { conditionalRules: next });
   };
 
@@ -1822,27 +2059,33 @@ function SheetsEditorInner({
 
   const handleFindReplace = (find: string, replace: string, replaceAll: boolean) => {
     const q = find.toLowerCase();
-    const root = ydoc.getMap<Y.Map<unknown>>('cells');
-    const sm = root.get(activeSheet.id);
+    const h = getSheetCRDTHandles(ydoc);
+    const sm = h.cellsRoot.get(activeSheet.id);
     if (!(sm instanceof Y.Map)) return 0;
     let matches = 0;
     let firstMatch: { r: number; c: number } | null = null;
-    const updates: [string, CellData][] = [];
-    sm.forEach((v, k) => {
-      const cur = v as CellData;
+    const updates: [number, number, string][] = [];
+    for (const [k, cur] of Object.entries(activeSheetCells)) {
       if (typeof cur?.value === 'string' && cur.value.toLowerCase().includes(q)) {
         matches += 1;
         const [r, c] = k.split(':').map(Number);
         if (!firstMatch) firstMatch = { r, c };
         if (replaceAll && canEdit) {
           const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          updates.push([k, { ...cur, value: cur.value.replace(new RegExp(escaped, 'gi'), replace) }]);
+          updates.push([r, c, cur.value.replace(new RegExp(escaped, 'gi'), replace)]);
         }
       }
-    });
+    }
     if (updates.length > 0) {
       ydoc.transact(() => {
-        updates.forEach(([k, val]) => sm.set(k, val));
+        updates.forEach(([r, c, val]) => {
+          const { key } = resolveStableKey(activeSheet.id, r, c);
+          const existing = sm.get(key) as CellData | undefined;
+          sm.set(key, {
+            ...existing,
+            value: compileForStorage(val, activeSheet.id),
+          });
+        });
       });
     }
     if (firstMatch) {
@@ -1854,12 +2097,11 @@ function SheetsEditorInner({
 
   const handleRunMacro = (macro: 'header' | 'sample' | 'cleanup') => {
     if (macro === 'header') {
+      const h = getSheetCRDTHandles(ydoc);
       ydoc.transact(() => {
-        const root = ydoc.getMap<Y.Map<unknown>>('cells');
-        const sm = root.get(activeSheet.id);
-        if (!(sm instanceof Y.Map)) return;
+        const sm = ensureYMap<unknown>(h.cellsRoot, activeSheet.id);
         for (let c = 0; c < Math.min(activeSheet.colCount, 12); c++) {
-          const key = cellKey(selected.row, c);
+          const { key } = resolveStableKey(activeSheet.id, selected.row, c);
           const cur = (sm.get(key) as CellData | undefined) ?? { value: '' };
           if (cur.value) sm.set(key, { ...cur, style: { ...cur.style, bold: true, bg: '#E6F4EA', color: '#0D5524' } });
         }
@@ -2325,6 +2567,14 @@ function SheetsEditorInner({
         <SheetCanvasGrid
           sheet={activeSheet}
           cells={activeSheetCells}
+          rowIds={activeProjected?.axis.rowIds}
+          colIds={activeProjected?.axis.colIds}
+          rowIndexById={activeProjected?.axis.rowIndexById}
+          colIndexById={activeProjected?.axis.colIndexById}
+          defaultStyle={activeProjected?.defaultStyle}
+          alternatingBands={activeProjected?.alternatingBands}
+          colStyles={activeProjected?.colStyles}
+          rowStyles={activeProjected?.rowStyles}
           formulaEngine={formulaEngine}
           formulaRefs={formulaRefs}
           selected={selected}

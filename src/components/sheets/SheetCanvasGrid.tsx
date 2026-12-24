@@ -7,8 +7,6 @@ import {
   formatCellValue,
   isError,
   parseCellAddress,
-  parseRange,
-  toNumber,
   type FormulaEngine,
 } from '../../lib/sheets/formulaEngine';
 import type { FormulaRefSpan } from '../../lib/sheets/formulaRefs';
@@ -27,8 +25,15 @@ import {
   wrapTextLines,
   type MergeLookup,
 } from '../../lib/sheets/gridLayout';
+import {
+  getConditionalFormattingStyle,
+  resolveAlternatingBandBounds,
+  resolveCellStyle,
+  resolveConditionalRulesBounds,
+} from '../../lib/sheets/layeredStyles';
 import type { AwarenessStore } from '../../lib/crdt/workspaceDoc';
 import type {
+  AlternatingColorBand,
   CellAlign,
   CellBorderSide,
   CellData,
@@ -60,6 +65,14 @@ const COMMENT_TRIANGLE_COLOR = '#E37400';
 export interface SheetCanvasGridProps {
   sheet: SheetMeta;
   cells: Record<string, CellData>;
+  rowIds?: string[];
+  colIds?: string[];
+  rowIndexById?: Map<string, number>;
+  colIndexById?: Map<string, number>;
+  defaultStyle?: CellStyle;
+  alternatingBands?: AlternatingColorBand[];
+  colStyles?: Record<string, CellStyle>;
+  rowStyles?: Record<string, CellStyle>;
   formulaEngine: FormulaEngine;
   formulaRefs: FormulaRefSpan[];
   selected: { row: number; col: number };
@@ -241,6 +254,14 @@ function drawBorderLine(
 export function SheetCanvasGrid({
   sheet,
   cells,
+  rowIds,
+  colIds,
+  rowIndexById,
+  colIndexById,
+  defaultStyle,
+  alternatingBands,
+  colStyles,
+  rowStyles,
   formulaEngine,
   formulaRefs,
   selected,
@@ -346,7 +367,20 @@ export function SheetCanvasGrid({
     [sheet.protectedRanges]
   );
 
-  // Map open comments anchored to cells on this sheet
+  // Resolve alternating color bands & conditional formatting bounds once per frame
+  const resolvedBands = useMemo(() => {
+    const list = alternatingBands ?? sheet.alternatingBands ?? [];
+    return list
+      .map((b) => resolveAlternatingBandBounds(b, rowIndexById, colIndexById))
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [alternatingBands, sheet.alternatingBands, rowIndexById, colIndexById]);
+
+  const resolvedCondRules = useMemo(
+    () => resolveConditionalRulesBounds(sheet.conditionalRules, rowIndexById, colIndexById),
+    [sheet.conditionalRules, rowIndexById, colIndexById]
+  );
+
+  // Map open comments anchored to cells on this sheet (supports stable rowId/colId + legacy)
   const commentMap = useMemo(() => {
     const map = new Map<string, CellCommentInfo>();
     for (const th of threads) {
@@ -355,16 +389,23 @@ export function SheetCanvasGrid({
       let col = -1;
       if (th.anchor?.kind === 'sheet') {
         if (th.anchor.sheetId !== sheet.id) continue;
-        const rNum = th.anchor.rowId.startsWith('row:') ? Number(th.anchor.rowId.slice(4)) : NaN;
-        const cNum = th.anchor.colId.startsWith('col:') ? Number(th.anchor.colId.slice(4)) : NaN;
-        if (Number.isFinite(rNum) && Number.isFinite(cNum)) {
-          row = rNum;
-          col = cNum;
-        } else if (th.anchor.fallbackCell) {
-          const parsed = parseCellAddress(th.anchor.fallbackCell);
-          if (parsed) {
-            row = parsed.row;
-            col = parsed.col;
+        const rFromMap = rowIndexById?.get(th.anchor.rowId);
+        const cFromMap = colIndexById?.get(th.anchor.colId);
+        if (rFromMap !== undefined && cFromMap !== undefined) {
+          row = rFromMap;
+          col = cFromMap;
+        } else {
+          const rNum = th.anchor.rowId.startsWith('row:') ? Number(th.anchor.rowId.slice(4)) : NaN;
+          const cNum = th.anchor.colId.startsWith('col:') ? Number(th.anchor.colId.slice(4)) : NaN;
+          if (Number.isFinite(rNum) && Number.isFinite(cNum)) {
+            row = rNum;
+            col = cNum;
+          } else if (th.anchor.fallbackCell) {
+            const parsed = parseCellAddress(th.anchor.fallbackCell);
+            if (parsed) {
+              row = parsed.row;
+              col = parsed.col;
+            }
           }
         }
       } else if (th.anchorRef) {
@@ -392,7 +433,7 @@ export function SheetCanvasGrid({
       }
     }
     return map;
-  }, [threads, sheet.id, sheet.name]);
+  }, [threads, sheet.id, sheet.name, rowIndexById, colIndexById]);
 
   // Build column FenwickAxis
   const colAxis = useMemo(
@@ -416,17 +457,27 @@ export function SheetCanvasGrid({
 
     for (const [key, cell] of Object.entries(cells)) {
       if (!cell?.value) continue;
-      const wrapMode = getEffectiveWrapMode(cell);
-      const rotation = cell.style?.rotation ?? 0;
-      const hasNewline = cell.value.includes('\n');
-      if (wrapMode !== 'wrap' && !rotation && !hasNewline) continue;
-
       const [rStr, cStr] = key.split(':');
       const r = Number(rStr);
       const c = Number(cStr);
       if (!Number.isFinite(r) || !Number.isFinite(c) || r < 0 || r >= sheet.rowCount) continue;
 
-      const style = cell.style ?? {};
+      const style = resolveCellStyle({
+        row: r,
+        col: c,
+        rowId: rowIds?.[r],
+        colId: colIds?.[c],
+        defaultStyle,
+        resolvedBands,
+        colStyles,
+        rowStyles,
+        cellStyle: cell.style,
+      });
+      const wrapMode = getEffectiveWrapMode({ value: cell.value, style });
+      const rotation = style.rotation ?? 0;
+      const hasNewline = cell.value.includes('\n');
+      if (wrapMode !== 'wrap' && !rotation && !hasNewline) continue;
+
       const fontSize = style.fontSize ?? 13;
       const evaluated = formulaEngine.evaluateCell(sheet.name, r, c);
       const disp = showFormulas && cell.value.startsWith('=')
@@ -464,7 +515,7 @@ export function SheetCanvasGrid({
       }
     }
     return out;
-  }, [sheet.rowHeights, sheet.rowCount, sheet.name, cells, formulaEngine, showFormulas, colAxis, mergeLookup, getMeasureCtx]);
+  }, [sheet.rowHeights, sheet.rowCount, sheet.name, cells, formulaEngine, showFormulas, colAxis, mergeLookup, getMeasureCtx, rowIds, colIds, defaultStyle, resolvedBands, colStyles, rowStyles]);
 
   const rowAxis = useMemo(
     () => new FenwickAxis(sheet.rowCount, DEFAULT_ROW_HEIGHT, effectiveRowOverrides),
@@ -486,26 +537,13 @@ export function SheetCanvasGrid({
   const selC1 = Math.min(selected.col, rangeEnd.col);
   const selC2 = Math.max(selected.col, rangeEnd.col);
 
-  // Conditional formatting lookup
+  // Conditional formatting lookup using pre-resolved rule bounds
   const getConditionalStyle = useCallback(
-    (r: number, c: number, evaluated: unknown): { bg?: string; color?: string } => {
-      const rules = sheet.conditionalRules ?? [];
-      for (const rule of rules) {
-        const rng = parseRange(rule.range);
-        if (!rng) continue;
-        if (r < rng.r1 || r > rng.r2 || c < rng.c1 || c > rng.c2) continue;
-        const num = typeof evaluated === 'number' ? evaluated : toNumber(String(evaluated ?? ''));
-        const target = Number(rule.value);
-        let matched = false;
-        if (rule.operator === 'lt' && Number.isFinite(num) && num < target) matched = true;
-        if (rule.operator === 'gt' && Number.isFinite(num) && num > target) matched = true;
-        if (rule.operator === 'eq' && String(evaluated ?? '').toLowerCase() === rule.value.toLowerCase()) matched = true;
-        if (rule.operator === 'contains' && String(evaluated ?? '').toLowerCase().includes(rule.value.toLowerCase())) matched = true;
-        if (matched) return { bg: rule.bg, color: rule.color };
-      }
-      return {};
+    (r: number, c: number, evaluated: unknown): { bg?: string; color?: string } | undefined => {
+      if (resolvedCondRules.length === 0) return undefined;
+      return getConditionalFormattingStyle(r, c, evaluated, resolvedCondRules);
     },
-    [sheet.conditionalRules]
+    [resolvedCondRules]
   );
 
   // Subscribe directly to AwarenessStore to repaint remote cursors without re-rendering SheetsEditor
@@ -847,12 +885,11 @@ export function SheetCanvasGrid({
         ctx.stroke();
       }
 
-      // Helper to render a single cell (or merged cell master)
+      // Helper to render a single cell (or merged cell master) using O(1) layered sparse styles
       const renderCell = (r: number, c: number, spanR2: number, spanC2: number, isMerged: boolean) => {
         const key = cellKey(r, c);
         const cell = cells[key];
         const raw = cell?.value ?? '';
-        const style = cell?.style ?? {};
         const x = HEADER_COL_W + colAxis.offsetOf(c) - offsetX;
         const y = HEADER_ROW_H + rowAxis.offsetOf(r) - offsetY;
         const w = colAxis.endOf(spanC2) - colAxis.offsetOf(c);
@@ -864,17 +901,40 @@ export function SheetCanvasGrid({
 
         const evaluated = raw !== '' ? formulaEngine.evaluateCell(sheet.name, r, c) : null;
         const errFlag = isError(evaluated);
-        const condStyle = raw !== '' ? getConditionalStyle(r, c, evaluated) : {};
-        const bg = condStyle.bg ?? style.bg ?? (isFrozenRowQuad ? '#FAFCFF' : '#FFFFFF');
+        const condStyle = raw !== '' ? getConditionalStyle(r, c, evaluated) : undefined;
+        const style = resolveCellStyle({
+          row: r,
+          col: c,
+          rowId: rowIds?.[r],
+          colId: colIds?.[c],
+          defaultStyle,
+          resolvedBands,
+          colStyles,
+          rowStyles,
+          cellStyle: cell?.style,
+          conditionalStyle: condStyle,
+        });
+        const baseBg = isFrozenRowQuad ? '#FAFCFF' : '#FFFFFF';
+        const bg = style.bg ?? baseBg;
 
-        // Clear inner gridlines for merged cells & paint custom background
-        if (isMerged || bg !== (isFrozenRowQuad ? '#FAFCFF' : '#FFFFFF')) {
+        // Clear inner gridlines for merged cells & paint custom/layered background
+        if (isMerged || bg !== baseBg) {
           ctx.fillStyle = bg;
           ctx.fillRect(x, y, w, h);
           if (showGridlines && isMerged) {
             ctx.strokeStyle = GRIDLINE_COLOR;
             ctx.lineWidth = 1;
             ctx.strokeRect(Math.floor(x) + 0.5, Math.floor(y) + 0.5, Math.floor(w), Math.floor(h));
+          } else if (showGridlines && bg !== baseBg) {
+            // Preserve crisp gridlines over alternating stripes / full-column fills
+            ctx.strokeStyle = GRIDLINE_COLOR;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(x, Math.floor(y + h) + 0.5);
+            ctx.lineTo(x + w, Math.floor(y + h) + 0.5);
+            ctx.moveTo(Math.floor(x + w) + 0.5, y);
+            ctx.lineTo(Math.floor(x + w) + 0.5, y + h);
+            ctx.stroke();
           }
         }
 
@@ -897,10 +957,10 @@ export function SheetCanvasGrid({
             : evaluated !== null
               ? formatCellValue(evaluated, style.format)
               : '';
-        const textColor = errFlag ? '#D93025' : (condStyle.color ?? style.color ?? '#1F1F1F');
+        const textColor = errFlag ? '#D93025' : (style.color ?? '#1F1F1F');
         const fontSize = style.fontSize ?? 13;
         const align: CellAlign = style.align ?? (typeof evaluated === 'number' && !errFlag ? 'right' : 'left');
-        const checkbox = isCheckboxCell(cell);
+        const checkbox = isCheckboxCell({ value: raw, style });
         const hasDropdown = Array.isArray(style.validation) && style.validation.length > 0;
 
         if (checkbox) {
@@ -980,7 +1040,7 @@ export function SheetCanvasGrid({
           ctx.fill();
         } else if (displayText !== '') {
           const rotation: CellRotation = style.rotation ?? 0;
-          const wrapMode = getEffectiveWrapMode(cell);
+          const wrapMode = getEffectiveWrapMode({ value: raw, style });
           ctx.font = showFormulas && raw.startsWith('=')
             ? getMonoFontString(style, fontSize)
             : getFontString(style, fontSize);
@@ -1519,6 +1579,12 @@ export function SheetCanvasGrid({
     protectedRanges,
     commentMap,
     getConditionalStyle,
+    rowIds,
+    colIds,
+    defaultStyle,
+    resolvedBands,
+    colStyles,
+    rowStyles,
     awarenessStore,
     currentUserId,
     awarenessTick,
@@ -1550,10 +1616,21 @@ export function SheetCanvasGrid({
         const [rStr, cStr] = k.split(':');
         if (Number(cStr) !== col || !cell?.value) continue;
         const r = Number(rStr);
+        const style = resolveCellStyle({
+          row: r,
+          col,
+          rowId: rowIds?.[r],
+          colId: colIds?.[col],
+          defaultStyle,
+          resolvedBands,
+          colStyles,
+          rowStyles,
+          cellStyle: cell.style,
+        });
         const evaluated = formulaEngine.evaluateCell(sheet.name, r, col);
-        const disp = showFormulas && cell.value.startsWith('=') ? cell.value : formatCellValue(evaluated, cell.style?.format);
-        mctx.font = getFontString(cell.style ?? {}, cell.style?.fontSize ?? 13);
-        const extra = cell.style?.validation?.length ? 30 : 20;
+        const disp = showFormulas && cell.value.startsWith('=') ? cell.value : formatCellValue(evaluated, style.format);
+        mctx.font = getFontString(style, style.fontSize ?? 13);
+        const extra = style.validation?.length ? 30 : 20;
         const w = Math.ceil(mctx.measureText(disp).width + extra);
         if (w > maxW) maxW = w;
       }
@@ -1563,7 +1640,7 @@ export function SheetCanvasGrid({
         : [col];
       onResizeCols(multiCols, clamped);
     },
-    [cells, formulaEngine, sheet.name, showFormulas, getMeasureCtx, selC1, selC2, onResizeCols]
+    [cells, formulaEngine, sheet.name, showFormulas, getMeasureCtx, selC1, selC2, onResizeCols, rowIds, colIds, defaultStyle, resolvedBands, colStyles, rowStyles]
   );
 
   // Auto-fit row height using canvas measureText
@@ -1576,7 +1653,17 @@ export function SheetCanvasGrid({
         const [rStr, cStr] = k.split(':');
         if (Number(rStr) !== row || !cell?.value) continue;
         const c = Number(cStr);
-        const style = cell.style ?? {};
+        const style = resolveCellStyle({
+          row,
+          col: c,
+          rowId: rowIds?.[row],
+          colId: colIds?.[c],
+          defaultStyle,
+          resolvedBands,
+          colStyles,
+          rowStyles,
+          cellStyle: cell.style,
+        });
         const fontSize = style.fontSize ?? 13;
         const evaluated = formulaEngine.evaluateCell(sheet.name, row, c);
         const disp = showFormulas && cell.value.startsWith('=') ? cell.value : formatCellValue(evaluated, style.format);
@@ -1591,7 +1678,7 @@ export function SheetCanvasGrid({
         : [row];
       onResizeRows(multiRows, clamped);
     },
-    [cells, formulaEngine, sheet.name, showFormulas, getMeasureCtx, colAxis, selR1, selR2, onResizeRows]
+    [cells, formulaEngine, sheet.name, showFormulas, getMeasureCtx, colAxis, selR1, selR2, onResizeRows, rowIds, colIds, defaultStyle, resolvedBands, colStyles, rowStyles]
   );
 
   // Global mousemove / mouseup handler for drag operations
@@ -1855,14 +1942,26 @@ export function SheetCanvasGrid({
 
     if (hit.kind === 'cell') {
       const cell = cells[cellKey(hit.row, hit.col)];
+      const effStyle = resolveCellStyle({
+        row: hit.row,
+        col: hit.col,
+        rowId: rowIds?.[hit.row],
+        colId: colIds?.[hit.col],
+        defaultStyle,
+        resolvedBands,
+        colStyles,
+        rowStyles,
+        cellStyle: cell?.style,
+      });
+      const effCell: CellData = { value: cell?.value ?? '', style: effStyle, note: cell?.note };
       const canvasRect = canvasRef.current?.getBoundingClientRect();
 
       // Check checkbox direct click toggle
-      if (canEdit && isCheckboxCell(cell) && canvasRect && !e.shiftKey) {
+      if (canEdit && isCheckboxCell(effCell) && canvasRect && !e.shiftKey) {
         const cellRect = getCellScreenRect(hit.row, hit.col, hit.row, hit.col);
         const relX = e.clientX - canvasRect.left - cellRect.left;
-        const restText = cell?.value?.startsWith('☐') || cell?.value?.startsWith('☑')
-          ? cell.value.slice(1).trim()
+        const restText = effCell.value.startsWith('☐') || effCell.value.startsWith('☑')
+          ? effCell.value.slice(1).trim()
           : '';
         const inBox = restText
           ? relX >= 4 && relX <= 26
@@ -1880,7 +1979,7 @@ export function SheetCanvasGrid({
       }
 
       // Check dropdown chip direct click open
-      if (canEdit && cell?.style?.validation && cell.style.validation.length > 0 && !e.shiftKey) {
+      if (canEdit && effStyle.validation && effStyle.validation.length > 0 && !e.shiftKey) {
         const prot = isCellInProtectedRange(hit.row, hit.col, protectedRanges);
         if (prot) {
           onBlockedProtectedEdit(prot.description);
@@ -1900,9 +1999,9 @@ export function SheetCanvasGrid({
           left: rect.left,
           top: rect.top + rect.height + 2,
           width: Math.max(150, rect.width),
-          options: cell.style.validation,
-          currentValue: cell.value ?? '',
-          customColors: cell.style.chipColors,
+          options: effStyle.validation,
+          currentValue: effCell.value,
+          customColors: effStyle.chipColors,
         });
         return;
       }

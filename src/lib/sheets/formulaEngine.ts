@@ -110,7 +110,7 @@ export function shiftFormulaRefs(formula: string, dRow: number, dCol: number): s
 }
 
 // --- Tokenizer ---
-type TokenType = 'number' | 'string' | 'boolean' | 'ident' | 'ref' | 'op' | 'lparen' | 'rparen' | 'comma' | 'colon' | 'eof';
+type TokenType = 'number' | 'string' | 'boolean' | 'error' | 'ident' | 'ref' | 'op' | 'lparen' | 'rparen' | 'comma' | 'colon' | 'eof';
 
 interface Token {
   type: TokenType;
@@ -238,6 +238,17 @@ function tokenize(expr: string): Token[] {
       continue;
     }
 
+    // Error literal e.g. #REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #CIRC!, #ERROR!
+    if (ch === '#') {
+      const rest = expr.slice(i);
+      const errMatch = /^(#DIV\/0!|#VALUE!|#NAME\?|#REF!|#N\/A|#NUM!|#CIRC!|#ERROR!)/i.exec(rest);
+      if (errMatch) {
+        tokens.push({ type: 'error', value: errMatch[1].toUpperCase() });
+        i += errMatch[1].length;
+        continue;
+      }
+    }
+
     throw new Error(`Unexpected character: ${ch}`);
   }
 
@@ -250,6 +261,7 @@ type AstNode =
   | { kind: 'number'; value: number }
   | { kind: 'string'; value: string }
   | { kind: 'boolean'; value: boolean }
+  | { kind: 'error'; code: CellError['code'] }
   | { kind: 'ref'; raw: string }
   | { kind: 'range'; start: string; end: string }
   | { kind: 'unary'; op: string; arg: AstNode }
@@ -358,11 +370,23 @@ class Parser {
       this.consume();
       return { kind: 'boolean', value: tok.value === 'TRUE' };
     }
+    if (tok.type === 'error') {
+      this.consume();
+      if (this.peek().type === 'colon') {
+        this.consume();
+        const end = this.consume();
+        void end;
+      }
+      return { kind: 'error', code: tok.value as CellError['code'] };
+    }
     if (tok.type === 'ref') {
       this.consume();
       if (this.peek().type === 'colon') {
         this.consume();
         const end = this.consume();
+        if (end.type === 'error') {
+          return { kind: 'error', code: end.value as CellError['code'] };
+        }
         if (end.type !== 'ref') {
           throw new Error('Expected end cell in range');
         }
@@ -661,6 +685,8 @@ export class FormulaEngine {
         return node.value;
       case 'boolean':
         return node.value;
+      case 'error':
+        return makeError(node.code);
       case 'ref': {
         const addr = parseCellAddress(node.raw);
         if (!addr) return makeError('#NAME?', `Unknown reference: ${node.raw}`);
