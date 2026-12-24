@@ -386,6 +386,14 @@ test('Forms hardening: zero-leak public schema, manual release notification, and
     assert.equal(list1.responses.length, 1);
     assert.equal(srv.store.listNotifications('student@demo.local').notifications.length, 0);
 
+    // Unauthenticated POST claiming victim's email without token cannot edit-takeover.
+    const takeoverAttempt = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ respondentEmail: 'student@demo.local', answers: { ...answers, q_quiz_3: 'HACKED' } }),
+    });
+    assert.equal(takeoverAttempt.status, 409);
+
     // Individual grade release notifies the respondent exactly once.
     const releaseRes = await fetch(
       `${srv.baseUrl}/api/forms/${doc.id}/responses/${firstBody.responseId}/release${ownerQs}`,
@@ -402,6 +410,22 @@ test('Forms hardening: zero-leak public schema, manual release notification, and
     );
     assert.equal((await releaseAgain.json()).notified, false);
     assert.equal(srv.store.listNotifications('student@demo.local').notifications.length, 1);
+
+    // Closing the form blocks PATCH edits too (not only POST).
+    await fetch(`${srv.baseUrl}/api/forms/${doc.id}${ownerQs}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...full,
+        settings: { ...savedSettings, acceptingResponses: false },
+      }),
+    });
+    const closedPatch = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses/${firstBody.responseId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Form-Respondent-Token': 'hardened_tok_1' },
+      body: JSON.stringify({ answers }),
+    });
+    assert.equal(closedPatch.status, 403);
   } finally {
     await srv.close();
   }
@@ -482,6 +506,11 @@ test('Forms hardening: private uploads sniff magic bytes, bind to submissions, a
     const exeRes = await upload('upl_tok_1', 'photo.pdf', exe, 'application/pdf');
     assert.equal(exeRes.status, 415);
 
+    // Shell script, HTML document, and fake "7z..." text are rejected.
+    assert.equal((await upload('upl_tok_1', 'run.txt', Buffer.from('#!/bin/sh\necho hi'), 'text/plain')).status, 415);
+    assert.equal((await upload('upl_tok_1', 'page.txt', Buffer.from('<!doctype html><html><body>x</body></html>'), 'text/plain')).status, 415);
+    assert.equal((await upload('upl_tok_1', 'fake.7z', Buffer.from('7zip plain text'), 'application/x-7z-compressed')).status, 415);
+
     // Real PNG bytes declared as PDF: accepted as image/* from the bytes.
     const png = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -516,6 +545,23 @@ test('Forms hardening: private uploads sniff magic bytes, bind to submissions, a
     const list = await (await fetch(`${srv.baseUrl}/api/forms/${doc.id}/responses${ownerQs}`)).json();
     assert.equal(list.responses[0].uploads.q_file.length, 1);
     const fileId = list.responses[0].uploads.q_file[0];
+
+    // Responses endpoint exposes uploadMeta so the editor renders real download links.
+    assert.equal(list.uploadMeta[fileId].name, 'scan.png');
+    assert.equal(list.uploadMeta[fileId].mime, 'image/png');
+
+    // Pending upload deletion: stranger blocked (403), uploader allowed (200).
+    const tempUp = await (await upload('upl_tok_3', 'temp.png', png, 'image/png')).json();
+    const strangerDel = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/files/${tempUp.file.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Form-Respondent-Token': 'upl_tok_other' },
+    });
+    assert.equal(strangerDel.status, 403);
+    const ownerDel = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/files/${tempUp.file.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Form-Respondent-Token': 'upl_tok_3' },
+    });
+    assert.equal(ownerDel.status, 200);
 
     // Anonymous download is forbidden; the editor gets an attachment.
     const anonDl = await fetch(`${srv.baseUrl}/api/forms/${doc.id}/files/${fileId}`);

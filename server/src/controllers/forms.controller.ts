@@ -121,7 +121,7 @@ export function sniffFileType(buf: Buffer): SniffedFileType | null {
   if (hasBytes(buf, 0, [0xff, 0xd8, 0xff])) return { mime: 'image/jpeg', categories: ['image'] };
   if (hasAscii(buf, 0, 'GIF87a') || hasAscii(buf, 0, 'GIF89a')) return { mime: 'image/gif', categories: ['image'] };
   if (hasAscii(buf, 0, 'RIFF') && hasAscii(buf, 8, 'WEBP')) return { mime: 'image/webp', categories: ['image'] };
-  if (hasAscii(buf, 0, 'RIFF')) return { mime: 'audio/wav', categories: ['audio'] };
+  if (hasAscii(buf, 0, 'RIFF') && hasAscii(buf, 8, 'WAVE')) return { mime: 'audio/wav', categories: ['audio'] };
   if (hasAscii(buf, 0, 'BM')) return { mime: 'image/bmp', categories: ['image'] };
   // ZIP family: OOXML docs carry their part names near the front of the file.
   if (hasBytes(buf, 0, [0x50, 0x4b, 0x03, 0x04])) {
@@ -141,13 +141,16 @@ export function sniffFileType(buf: Buffer): SniffedFileType | null {
     return { mime: 'audio/mpeg', categories: ['audio'] };
   }
   if (hasBytes(buf, 0, [0x1a, 0x45, 0xdf, 0xa3])) return { mime: 'video/x-matroska', categories: ['video'] };
-  if (hasBytes(buf, 0, [0x52, 0x61, 0x72, 0x21])) return { mime: 'application/vnd.rar', categories: ['archive'] };
-  if (hasAscii(buf, 0, '7z')) return { mime: 'application/x-7z-compressed', categories: ['archive'] };
+  if (hasBytes(buf, 0, [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07])) return { mime: 'application/vnd.rar', categories: ['archive'] };
+  if (hasBytes(buf, 0, [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c])) return { mime: 'application/x-7z-compressed', categories: ['archive'] };
   if (hasBytes(buf, 0, [0x1f, 0x8b])) return { mime: 'application/gzip', categories: ['archive'] };
-  // SVG is XML text; only accept a narrow, inert-looking prefix.
+  // SVG is XML text; only accept a narrow, inert-looking prefix (served with attachment + nosniff).
   const textProbe = buf.subarray(0, 512).toString('utf8');
-  if (/<svg[\s>]/i.test(textProbe)) return { mime: 'image/svg+xml', categories: ['image'] };
-  // Plain text (txt/csv/md/json): valid UTF-8 without control bytes.
+  if (/<svg[\s>]/i.test(textProbe) && !/<script[\s>]/i.test(textProbe)) return { mime: 'image/svg+xml', categories: ['image'] };
+  // Plain text (txt/csv/md/json): valid UTF-8 without control bytes, scripts, or HTML documents.
+  if (hasAscii(buf, 0, '#!') || /^\s*(<!doctype\s+html|<html[\s>]|<script[\s>])/i.test(textProbe)) {
+    return null;
+  }
   const sample = buf.subarray(0, 4096);
   let isText = true;
   for (const b of sample) {
@@ -566,6 +569,12 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
     return role as DocRole;
   }
 
+  function resolveSafeUploadPath(storedPath: string): string | null {
+    const baseDir = path.resolve(store.getFormUploadsDir());
+    const resolved = path.resolve(baseDir, storedPath);
+    return resolved.startsWith(baseDir + path.sep) ? resolved : null;
+  }
+
   function resolveRespondentHash(req: Request, email?: string): string {
     const identity = resolveIdentity(req, users);
     if (identity.kind === 'authenticated' && identity.user?.email) {
@@ -581,6 +590,15 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       return hashIdentifier(`email:${email}`);
     }
     return '';
+  }
+
+  function hasVerifiedCallerOrToken(req: Request): boolean {
+    const identity = resolveIdentity(req, users);
+    if (identity.kind === 'authenticated' && identity.user?.email) return true;
+    const token = typeof req.headers['x-form-respondent-token'] === 'string'
+      ? req.headers['x-form-respondent-token'].trim()
+      : '';
+    return token.length >= 8 && token.length <= 128;
   }
 
   function notifyGradeReleased(formId: string, response: FormResponse, actorName: string, actorEmail: string): void {
@@ -821,7 +839,9 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
     // Live toggles win over the published snapshot (same pattern as
     // acceptingResponses / closeAt in resolveServingForm).
     const limitOneResponse = liveDef.settings.limitOneResponse;
-    const allowResponseEdit = liveDef.settings.allowResponseEdit;
+    // Only allow in-place edit takeover via POST when the caller proves
+    // identity with a verified session or respondent token (never claimed email alone).
+    const allowResponseEdit = liveDef.settings.allowResponseEdit && hasVerifiedCallerOrToken(req);
     const effectiveMaxResponses =
       liveDef.settings.maxResponses ?? def.settings.maxResponses ?? liveDef.publish?.maxResponses ?? def.publish?.maxResponses ?? null;
     // When edit-after-submit is enabled, a repeat submission from the same
@@ -919,7 +939,11 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       return;
     }
     const def = resolved.servingDef;
-    if (!def.settings.allowResponseEdit) {
+    if (resolved.closedReason) {
+      res.status(403).json({ error: resolved.closedMessage, closedReason: resolved.closedReason });
+      return;
+    }
+    if (!resolved.liveDef.settings.allowResponseEdit) {
       res.status(403).json({ error: 'Editing responses is disabled for this form.' });
       return;
     }
@@ -1016,7 +1040,11 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
     const originalName = sanitizeUploadFilename(rawName);
     const fileId = `upl_${crypto.randomBytes(8).toString('hex')}`;
     const storedPath = `${id}/${fileId}.blob`;
-    const destPath = path.join(store.getFormUploadsDir(), storedPath);
+    const destPath = resolveSafeUploadPath(storedPath);
+    if (!destPath) {
+      res.status(400).json({ error: 'Invalid upload destination.' });
+      return;
+    }
     fs.mkdirSync(path.dirname(destPath), { recursive: true });
 
     const out = fs.createWriteStream(destPath);
@@ -1100,8 +1128,8 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       res.status(403).json({ error: 'You do not have permission to download this file.' });
       return;
     }
-    const filePath = path.join(store.getFormUploadsDir(), record.storedPath);
-    if (!fs.existsSync(filePath)) {
+    const filePath = resolveSafeUploadPath(record.storedPath);
+    if (!filePath || !fs.existsSync(filePath)) {
       res.status(404).json({ error: 'File not found.' });
       return;
     }
@@ -1116,6 +1144,35 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
       else res.destroy();
     });
     stream.pipe(res);
+  });
+
+  app.delete('/api/forms/:id/files/:fileId', (req, res) => {
+    const { id, fileId } = req.params;
+    if (!isValidDocId(id) || !/^upl_[a-f0-9]{8,32}$/.test(fileId)) {
+      res.status(400).json({ error: 'Invalid file reference.' });
+      return;
+    }
+    const record = store.getFormUpload(fileId);
+    if (!record || record.formId !== id) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    const identity = resolveIdentity(req, users);
+    const role = resolveDocRole(store, users, id, identity);
+    const respondentHash = resolveRespondentHash(req);
+    const isEditor = isRoleAtLeast(role, 'editor');
+    const isOwnerPending = Boolean(
+      record.status === 'pending' &&
+      record.respondentTokenHash &&
+      respondentHash &&
+      record.respondentTokenHash === respondentHash,
+    );
+    if (!isEditor && !isOwnerPending) {
+      res.status(403).json({ error: 'You do not have permission to delete this file.' });
+      return;
+    }
+    store.deleteFormUpload(fileId);
+    res.json({ ok: true });
   });
 
   // --- EDITOR ROUTES ---
@@ -1277,9 +1334,16 @@ export function registerFormsRoutes(app: Express, deps: FormsControllerDeps): vo
     if (!requireEditorRole(req, res, id)) return;
     const def = store.getFormDefinition(id)!;
     const responses = store.listFormResponses(id);
+    const uploadMeta: Record<string, { id: string; name: string; size: number; mime: string }> = {};
+    for (const rec of store.listFormUploads(id)) {
+      if (rec.status === 'attached') {
+        uploadMeta[rec.id] = { id: rec.id, name: rec.originalName, size: rec.sizeBytes, mime: rec.mime };
+      }
+    }
     res.json({
       responses,
       summary: computeFormSummary(def, responses),
+      uploadMeta,
     });
   });
 

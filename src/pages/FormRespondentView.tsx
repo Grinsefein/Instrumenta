@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Star,
   ThumbsUp,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -163,6 +164,8 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
   const [uploadingQuestionId, setUploadingQuestionId] = useState<string | null>(null);
 
   const [respondentToken, setRespondentToken] = useState<string>(() => getOrCreateRespondentToken());
+  const respondentTokenRef = useRef(respondentToken);
+  respondentTokenRef.current = respondentToken;
   const resolvedDocId = form?.docId ?? docId ?? '';
   const disableAutosave = Boolean(form?.settings.disableAutosave);
   const draftKey = useMemo(
@@ -177,8 +180,9 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
       const endpoint = shortSlug
         ? `/api/forms/slug/${encodeURIComponent(shortSlug)}/public`
         : `/api/forms/${encodeURIComponent(docId ?? '')}/public`;
+      const tok = respondentTokenRef.current;
       const res = await apiFetch(endpoint, {
-        headers: respondentToken ? { 'X-Form-Respondent-Token': respondentToken } : undefined,
+        headers: tok ? { 'X-Form-Respondent-Token': tok } : undefined,
       });
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
@@ -214,7 +218,7 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
     } finally {
       setLoading(false);
     }
-  }, [docId, shortSlug, respondentToken]);
+  }, [docId, shortSlug]);
 
   useEffect(() => {
     void loadPublicForm();
@@ -299,12 +303,20 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
   );
 
   const setAnswer = (qid: string, val: FormAnswerValue) => {
-    setAnswers((prev) => {
-      const next = { ...prev, [qid]: val };
-      // Prune immediately: if this change re-routes branching, answers from
-      // sections that are no longer on the active path are discarded.
-      return form ? pruneStaleAnswers(form, next) : next;
-    });
+    const baseNext = { ...answers, [qid]: val };
+    const nextPruned = form ? pruneStaleAnswers(form, baseNext) : baseNext;
+    setAnswers(nextPruned);
+    if (form) {
+      setUploadedFiles((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.every((k) => k in nextPruned)) return prev;
+        const filtered: typeof prev = {};
+        for (const k of keys) {
+          if (k in nextPruned) filtered[k] = prev[k];
+        }
+        return filtered;
+      });
+    }
     setFieldErrors((prev) => {
       if (!prev[qid]) return prev;
       const copy = { ...prev };
@@ -479,6 +491,26 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
       showSnackbar({ message: 'Unable to reach server. Upload failed.', tone: 'error' });
     } finally {
       setUploadingQuestionId(null);
+    }
+  };
+
+  const handleRemoveUploadedFile = async (q: PublicFormQuestion, fileId: string) => {
+    const remaining = (uploadedFiles[q.id] ?? []).filter((f) => f.id !== fileId);
+    setUploadedFiles((prev) => ({ ...prev, [q.id]: remaining }));
+    const maxFiles = q.fileUpload?.maxFiles ?? 1;
+    const formatOne = (f: { name: string; size: number }) =>
+      `${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB)`;
+    setAnswer(
+      q.id,
+      remaining.length === 0 ? '' : maxFiles === 1 ? formatOne(remaining[0]) : remaining.map(formatOne),
+    );
+    try {
+      await apiFetch(`/api/forms/${encodeURIComponent(resolvedDocId)}/files/${encodeURIComponent(fileId)}`, {
+        method: 'DELETE',
+        headers: respondentToken ? { 'X-Form-Respondent-Token': respondentToken } : undefined,
+      });
+    } catch {
+      // best-effort cleanup of pending upload
     }
   };
 
@@ -975,8 +1007,16 @@ export default function FormRespondentView({ docId, shortSlug, onNavigate }: For
                   {uploadedFiles[q.id] && uploadedFiles[q.id].length > 0 ? (
                     <div className="space-y-1">
                       {uploadedFiles[q.id].map((f) => (
-                        <div key={f.id} className="text-[12.5px] text-[#202124] bg-[#F8F9FA] rounded-md px-3 py-1.5">
-                          {f.name} ({Math.max(1, Math.round(f.size / 1024))} KB)
+                        <div key={f.id} className="text-[12.5px] text-[#202124] bg-[#F8F9FA] rounded-md px-3 py-1.5 flex items-center justify-between gap-2">
+                          <span className="truncate">{f.name} ({Math.max(1, Math.round(f.size / 1024))} KB)</span>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${f.name}`}
+                            onClick={() => void handleRemoveUploadedFile(q, f.id)}
+                            className="p-0.5 rounded hover:bg-[#E8EAED] text-[#5F6368] hover:text-[#202124] cursor-pointer shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       ))}
                     </div>

@@ -26,16 +26,25 @@ import type { FormDefinition, FormResponse, FormSummary } from '../../lib/forms/
 import { formatAnswerValue, rankFrequentlyMissedQuestions } from '../../lib/forms/engine';
 import { FormSwitch } from './FormBanner';
 
+export interface FormUploadMetaItem {
+  id: string;
+  name: string;
+  size: number;
+  mime: string;
+}
+
 interface FormResponsesPanelProps {
   form: FormDefinition;
   summary: FormSummary | null;
   responses: FormResponse[];
+  uploadMeta?: Record<string, FormUploadMetaItem>;
   loading: boolean;
   primaryColor: string;
   onToggleAccepting: (next: boolean) => void;
   onLinkSheet: () => void;
   onOpenSheet: (sheetId: string) => void;
   onExportCsv: () => void;
+  onDownloadFile?: (fileId: string, filename: string) => void;
   onDeleteResponse: (responseId: string) => void;
   onUpdateGrade: (responseId: string, questionId: string, earnedPoints: number, feedback?: string) => void;
   onReleaseGrades: () => void;
@@ -59,12 +68,14 @@ export function FormResponsesPanel({
   form,
   summary,
   responses,
+  uploadMeta,
   loading,
   primaryColor,
   onToggleAccepting,
   onLinkSheet,
   onOpenSheet,
   onExportCsv,
+  onDownloadFile,
   onDeleteResponse,
   onUpdateGrade,
   onReleaseGrades,
@@ -98,6 +109,31 @@ export function FormResponsesPanel({
       delete next[gradeDraftKey(responseId, questionId)];
       return next;
     });
+  };
+
+  const renderUploadedFiles = (resp: FormResponse, qId: string) => {
+    const fileIds = resp.uploads?.[qId];
+    if (!fileIds || fileIds.length === 0 || !onDownloadFile) return null;
+    return (
+      <div className="flex flex-wrap gap-1.5 pt-1">
+        {fileIds.map((fid) => {
+          const meta = uploadMeta?.[fid];
+          const label = meta ? `${meta.name} (${Math.max(1, Math.round(meta.size / 1024))} KB)` : fid;
+          return (
+            <button
+              key={fid}
+              type="button"
+              onClick={() => onDownloadFile(fid, meta?.name ?? 'download')}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[#DADCE0] bg-white hover:bg-[#F1F3F4] text-[12px] font-medium cursor-pointer"
+              style={{ color: primaryColor }}
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate max-w-[220px]">{label}</span>
+            </button>
+          );
+        })}
+      </div>
+    );
   };
 
   const renderGradeEditor = (responseId: string, questionId: string, earnedPoints: number, maxPoints: number, feedback?: string) => {
@@ -472,6 +508,7 @@ export function FormResponsesPanel({
                   >
                     <div className="space-y-1 min-w-0 flex-1">
                       <div className="text-[14px] text-[#202124] break-words">{formatted}</div>
+                      {renderUploadedFiles(resp, activeQuestion.id)}
                       <div className="text-[12px] text-[#5F6368] tabular-nums">
                         {new Date(resp.submittedAt).toLocaleString()}
                         {resp.respondentEmail ? ` · ${resp.respondentEmail}` : ''}
@@ -567,8 +604,9 @@ export function FormResponsesPanel({
                     <div className="text-[14.5px] font-medium text-[#202124]">{item.title}</div>
                     {form.settings.isQuiz && grade && renderGradeEditor(activeResponse.id, item.id, grade.earnedPoints, grade.maxPoints, grade.feedback)}
                   </div>
-                  <div className="px-3.5 py-2.5 rounded-lg bg-[#F8F9FA] text-[14px] text-[#202124] break-words">
-                    {val}
+                  <div className="px-3.5 py-2.5 rounded-lg bg-[#F8F9FA] text-[14px] text-[#202124] break-words space-y-1">
+                    <div>{val}</div>
+                    {renderUploadedFiles(activeResponse, item.id)}
                   </div>
                 </div>
               );

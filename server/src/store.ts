@@ -1794,6 +1794,11 @@ export class WorkspaceStore {
       if (def?.linkedSheetId) this.rebuildLinkedSheet(def);
       return { ok: true, response: existing, edited: true };
     }
+    const normalizedEmail = response.respondentEmail?.trim().toLowerCase() ?? '';
+    if (opts.limitOneResponse && normalizedEmail) {
+      const emailTaken = list.some((r) => (r.respondentEmail?.trim().toLowerCase() ?? '') === normalizedEmail);
+      if (emailTaken) return { ok: false, reason: 'duplicate' };
+    }
     if (typeof opts.maxResponses === 'number' && opts.maxResponses > 0 && list.length >= opts.maxResponses) {
       return { ok: false, reason: 'max_responses' };
     }
@@ -1817,7 +1822,12 @@ export class WorkspaceStore {
   }
 
   getFormUploadPath(record: FormUploadRecord): string {
-    return path.join(this.getFormUploadsDir(), record.storedPath);
+    const baseDir = path.resolve(this.getFormUploadsDir());
+    const resolved = path.resolve(baseDir, record.storedPath);
+    if (!resolved.startsWith(baseDir + path.sep)) {
+      throw new Error('Invalid upload path.');
+    }
+    return resolved;
   }
 
   addFormUpload(record: FormUploadRecord): FormUploadRecord {
@@ -1858,7 +1868,11 @@ export class WorkspaceStore {
     if (!rec) return false;
     delete this.db.form_upload[fileId];
     try {
-      fs.rmSync(path.join(this.getFormUploadsDir(), rec.storedPath), { force: true });
+      const baseDir = path.resolve(this.getFormUploadsDir());
+      const resolved = path.resolve(baseDir, rec.storedPath);
+      if (resolved.startsWith(baseDir + path.sep)) {
+        fs.rmSync(resolved, { force: true });
+      }
     } catch {
       // best-effort blob cleanup
     }

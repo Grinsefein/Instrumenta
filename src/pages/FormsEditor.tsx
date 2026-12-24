@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as Y from 'yjs';
 import {
+  AlertTriangle,
   CheckCircle2,
   Code2,
   Copy,
@@ -54,7 +55,7 @@ import { ExpressiveSelect } from '../components/expressive/ExpressiveSelect';
 import { FormBanner } from '../components/forms/FormBanner';
 import { FormThemeDrawer } from '../components/forms/FormThemeDrawer';
 import { FormQuestionCard } from '../components/forms/FormQuestionCard';
-import { FormResponsesPanel } from '../components/forms/FormResponsesPanel';
+import { FormResponsesPanel, type FormUploadMetaItem } from '../components/forms/FormResponsesPanel';
 import { FormSettingsPanel } from '../components/forms/FormSettingsPanel';
 import { FormSendDialog } from '../components/forms/FormSendDialog';
 import { FormPublishModal } from '../components/forms/FormPublishModal';
@@ -166,6 +167,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
   // Responses state
   const [responses, setResponses] = useState<FormResponse[]>([]);
   const [summary, setSummary] = useState<FormSummary | null>(null);
+  const [uploadMeta, setUploadMeta] = useState<Record<string, FormUploadMetaItem>>({});
   const [respLoading, setRespLoading] = useState(false);
 
   // Yjs undo/redo availability
@@ -334,9 +336,14 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
     try {
       const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/responses${userQs}`);
       if (res.ok) {
-        const data = (await res.json()) as { responses: FormResponse[]; summary: FormSummary };
+        const data = (await res.json()) as {
+          responses: FormResponse[];
+          summary: FormSummary;
+          uploadMeta?: Record<string, FormUploadMetaItem>;
+        };
         setResponses(data.responses);
         setSummary(data.summary);
+        setUploadMeta(data.uploadMeta ?? {});
         setDoc((prev) =>
           prev
             ? { ...prev, responseCount: data.summary.responseCount, linkedSheetId: data.summary.linkedSheetId }
@@ -822,6 +829,23 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
     showSnackbar({ message: 'Exported responses CSV.', tone: 'success' });
   };
 
+  const handleDownloadUpload = async (fileId: string, filename: string) => {
+    const res = await apiFetch(
+      `/api/forms/${encodeURIComponent(docId)}/files/${encodeURIComponent(fileId)}${userQs}`,
+    );
+    if (!res.ok) {
+      showSnackbar({ message: 'Could not download file.', tone: 'error' });
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleDeleteResponse = async (responseId: string) => {
     const res = await apiFetch(`/api/forms/${encodeURIComponent(docId)}/responses/${encodeURIComponent(responseId)}${userQs}`, {
       method: 'DELETE',
@@ -1217,6 +1241,30 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
                   </div>
                 </div>
 
+                {branchingIssues.length > 0 && !showFlowMap && (
+                  <div
+                    role="status"
+                    data-testid="branching-issues-banner"
+                    className="no-print rounded-[8px] border border-[#F6AEA9] bg-[#FCE8E6] px-4 py-2.5 flex items-center justify-between gap-3 text-[12.5px] text-[#A50E0E]"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span className="truncate">
+                        {branchingIssues.length === 1
+                          ? branchingIssues[0].message
+                          : `${branchingIssues.length} branching issues detected (${branchingIssues[0].message})`}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowFlowMap(true)}
+                      className="font-semibold underline underline-offset-2 shrink-0 cursor-pointer"
+                    >
+                      Inspect flow
+                    </button>
+                  </div>
+                )}
+
                 {showFlowMap && (
                   <FormBranchFlowMap form={form} issues={branchingIssues} primaryColor={primary} />
                 )}
@@ -1507,6 +1555,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
               form={form}
               summary={summary}
               responses={responses}
+              uploadMeta={uploadMeta}
               loading={respLoading}
               primaryColor={primary}
               onToggleAccepting={(next) =>
@@ -1518,6 +1567,7 @@ export default function FormsEditor({ docId, onNavigate }: FormsEditorProps) {
               onLinkSheet={handleLinkSheet}
               onOpenSheet={(sheetId) => onNavigate(`/sheets/${sheetId}`)}
               onExportCsv={handleExportCsv}
+              onDownloadFile={(fileId, filename) => void handleDownloadUpload(fileId, filename)}
               onDeleteResponse={handleDeleteResponse}
               onUpdateGrade={handleUpdateGrade}
               onReleaseGrades={handleReleaseGrades}
