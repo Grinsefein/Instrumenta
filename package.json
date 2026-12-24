@@ -18,7 +18,7 @@
     "test:all": "npm run lint:ci && npm run typecheck && npm test && npm run test:client && npm run build"
   },
   "engines": {
-    "node": ">=24"
+    "node": ">=22"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

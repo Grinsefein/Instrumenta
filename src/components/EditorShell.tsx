@@ -15,6 +15,8 @@ import {
   ChevronRight,
   Check,
   Loader2,
+  Trash2,
+  RotateCcw,
 } from 'lucide-react';
 import type { AwarenessUser, DocKind, DocMeta, DocRole, SyncStatus, UserProfile } from '../lib/types';
 import { KindGlyph, formatRelativeTime } from './AppIcons';
@@ -22,8 +24,10 @@ import { getInitials } from '../lib/userProfile';
 import { LanguageSwitcher, useI18n } from '../lib/i18n';
 import { CompanionRail, type CompanionTool } from './CompanionRail';
 import { OfflineCacheSheet } from './expressive/OfflineCacheSheet';
-import { MoveToFolderDialog } from './MoveToFolderDialog';
+import { MoveToFolderModal } from './MoveToFolderModal';
+import { DetailsActivityModal } from './DetailsActivityModal';
 import { CommandPalette, type CommandEntry } from './CommandPalette';
+import { apiFetch } from '../lib/auth';
 
 export interface MenuItem {
   label: string;
@@ -98,6 +102,9 @@ interface EditorShellProps {
   moveOpen?: boolean;
   onOpenMove?: () => void;
   onCloseMove?: () => void;
+  detailsOpen?: boolean;
+  onOpenDetails?: () => void;
+  onCloseDetails?: () => void;
   onRestoreEditorFocus?: () => void;
   children: ReactNode;
 }
@@ -125,6 +132,9 @@ export function EditorShell({
   moveOpen,
   onOpenMove,
   onCloseMove,
+  detailsOpen,
+  onOpenDetails,
+  onCloseDetails,
   onRestoreEditorFocus,
   children,
 }: EditorShellProps) {
@@ -137,6 +147,8 @@ export function EditorShell({
   const [localCompanion, setLocalCompanion] = useState<CompanionTool | null>(null);
   const [offlineSheetOpen, setOfflineSheetOpen] = useState(false);
   const [localMoveOpen, setLocalMoveOpen] = useState(false);
+  const [localDetailsOpen, setLocalDetailsOpen] = useState(false);
+  const [restoringDoc, setRestoringDoc] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [activeMenuItemIdx, setActiveMenuItemIdx] = useState<number>(-1);
   const [activeSubItemIdx, setActiveSubItemIdx] = useState<number>(-1);
@@ -151,6 +163,32 @@ export function EditorShell({
   const closeMoveDialog = () => {
     if (onCloseMove) onCloseMove();
     else setLocalMoveOpen(false);
+  };
+  const isDetailsOpen = detailsOpen !== undefined ? detailsOpen : localDetailsOpen;
+  const openDetailsDialog = () => {
+    if (onOpenDetails) onOpenDetails();
+    else setLocalDetailsOpen(true);
+  };
+  const closeDetailsDialog = () => {
+    if (onCloseDetails) onCloseDetails();
+    else setLocalDetailsOpen(false);
+  };
+
+  const handleRestoreFromTrash = async () => {
+    setRestoringDoc(true);
+    try {
+      const res = await apiFetch(`/api/docs/${meta.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trashed: false }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { doc: DocMeta };
+        onUpdateMeta?.(data.doc);
+      }
+    } finally {
+      setRestoringDoc(false);
+    }
   };
 
   const activeCompanion = companionTool !== undefined ? companionTool : localCompanion;
@@ -321,7 +359,8 @@ export function EditorShell({
 
   const sharedPaletteActions: CommandEntry[] = [
     { id: 'shared:share', group: 'Workspace', label: t('share'), run: onOpenShare },
-    { id: 'shared:move', group: 'Workspace', label: 'Move to folder', run: openMoveDialog },
+    { id: 'shared:move', group: 'Workspace', label: t('moveFolder'), run: openMoveDialog },
+    { id: 'shared:details', group: 'Workspace', label: t('detailsTitle'), run: openDetailsDialog },
     { id: 'shared:comments', group: 'Workspace', label: t('comments'), shortcut: 'Ctrl+Alt+M', run: onOpenComments },
     { id: 'shared:history', group: 'Workspace', label: t('versionHistory'), shortcut: 'Ctrl+Alt+Shift+H', run: onOpenHistory },
     { id: 'shared:offline', group: 'Workspace', label: 'Offline & sync status', run: () => setOfflineSheetOpen(true) },
@@ -342,7 +381,7 @@ export function EditorShell({
     new Map(awarenessUsers.map((u) => [u.user.id || u.user.email || u.user.name, u.user])).values()
   );
 
-  const canEdit = role === 'owner' || role === 'editor';
+  const canEdit = (role === 'owner' || role === 'editor') && !meta.trashed;
   const fallbackUser: UserProfile = currentUser ?? {
     id: 'local',
     name: meta.ownerName,
@@ -789,14 +828,39 @@ export function EditorShell({
         onToggleOffline={onToggleOffline}
       />
 
-      <MoveToFolderDialog
+      <MoveToFolderModal
         open={isMoveOpen}
-        doc={meta}
+        target={{ itemType: 'doc', item: meta }}
         onClose={closeMoveDialog}
-        onMoved={(updated) => {
-          onUpdateMeta?.(updated);
+        onMoved={(result) => {
+          if (result.itemType === 'doc') onUpdateMeta?.(result.doc);
         }}
       />
+
+      <DetailsActivityModal
+        open={isDetailsOpen}
+        meta={meta}
+        onClose={closeDetailsDialog}
+      />
+
+      {meta.trashed && (
+        <div
+          data-testid="editor-trashed-banner"
+          className="no-print fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-3 px-4 py-2.5 rounded-full bg-[#FCE8E6] border border-[#F6AEA9] shadow-lg text-xs text-[#A50E0E]"
+        >
+          <Trash2 className="w-4 h-4 shrink-0" />
+          <span className="font-medium">{t('trashedBannerText')}</span>
+          <button
+            type="button"
+            disabled={restoringDoc}
+            onClick={() => void handleRestoreFromTrash()}
+            className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-white border border-[#F6AEA9] font-medium hover:bg-[#FDF2F2] disabled:opacity-50 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            {t('restoreFileBtn')}
+          </button>
+        </div>
+      )}
 
       <CommandPalette
         open={paletteOpen}

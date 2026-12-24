@@ -1,5 +1,5 @@
 import type { Express, Request, Response } from 'express';
-import type { DocKind, DocRole, EffectiveDocRole, LinkAccessKind } from '../../../src/lib/types.ts';
+import type { DocKind, DocMeta, DocRole, EffectiveDocRole, FolderMeta, LinkAccessKind } from '../../../src/lib/types.ts';
 import { isRoleAtLeast, isValidDocId } from '../../../src/lib/security/sanitize.ts';
 import type { UserRepository } from '../shared/index.ts';
 import type { WorkspaceStore } from '../store.ts';
@@ -9,6 +9,7 @@ import {
   isRegisteredEmail,
   resolveDocRole,
   resolveIdentity,
+  syntheticUserEmail,
   type Identity,
 } from '../middleware/identity.ts';
 
@@ -75,6 +76,47 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     return access;
   }
 
+  function parseSearchQuery(rawSearch: string) {
+    const tokens = rawSearch.split(/\s+/).filter(Boolean);
+    const ownerFilters: string[] = [];
+    const typeFilters: string[] = [];
+    let requireStarred = false;
+    let requireTrash = false;
+    const freeTerms: string[] = [];
+
+    for (const tok of tokens) {
+      const lower = tok.toLowerCase();
+      if (lower.startsWith('owner:')) {
+        const val = lower.slice(6).trim();
+        if (val) ownerFilters.push(val);
+      } else if (lower.startsWith('type:')) {
+        const val = lower.slice(5).trim();
+        if (val) typeFilters.push(val);
+      } else if (lower === 'is:starred') {
+        requireStarred = true;
+      } else if (lower === 'in:trash' || lower === 'is:trashed') {
+        requireTrash = true;
+      } else {
+        freeTerms.push(lower);
+      }
+    }
+    return { ownerFilters, typeFilters, requireStarred, requireTrash, freeTerms };
+  }
+
+  function normalizeTypeMatch(kind: DocKind | 'folder', filterToken: string): boolean {
+    const t = filterToken.toLowerCase();
+    if (kind === 'folder') return t === 'folder' || t === 'folders';
+    return kind === t || `${kind}s` === t;
+  }
+
+  function canAccessFolder(folder: FolderMeta, identity: Identity): boolean {
+    if (isRegisteredEmail(folder.ownerEmail, users)) {
+      return identity.kind === 'authenticated' && folder.ownerEmail.toLowerCase() === identity.email.toLowerCase();
+    }
+    if (!identity.email) return false;
+    return folder.ownerEmail.toLowerCase() === identity.email.toLowerCase();
+  }
+
   app.get('/api/docs', (req, res) => {
     const kind = typeof req.query.kind === 'string' ? req.query.kind : undefined;
     const rawSearch = typeof req.query.q === 'string' ? req.query.q.trim() : '';
@@ -84,8 +126,13 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     const offsetParam = req.query.offset !== undefined ? Number(req.query.offset) : 0;
 
     const identity = resolveIdentity(req, users);
-    let docs = store.listDocs().filter((d) => canViewDocInList(store, users, d.id, identity));
-    if (!includeTrashed) docs = docs.filter((d) => !d.trashed);
+    const parsed = rawSearch ? parseSearchQuery(rawSearch) : null;
+    const showTrash = includeTrashed || Boolean(parsed?.requireTrash);
+
+    let docs = store.listDocs(identity.email).filter((d) => canViewDocInList(store, users, d.id, identity));
+    if (!showTrash) docs = docs.filter((d) => !d.trashed);
+    else if (parsed?.requireTrash && !includeTrashed) docs = docs.filter((d) => d.trashed);
+
     if (kind && ['doc', 'sheet', 'slide', 'form'].includes(kind)) {
       docs = docs.filter((d) => d.kind === kind);
     }
@@ -94,45 +141,23 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       docs = docs.filter((d) => (d.folderId ?? null) === targetFolder);
     }
 
-    // Parse Google Drive-style search operators: owner:, type:, is:starred
-    if (rawSearch) {
-      const tokens = rawSearch.split(/\s+/).filter(Boolean);
-      const ownerFilters: string[] = [];
-      const typeFilters: string[] = [];
-      let requireStarred = false;
-      const freeTerms: string[] = [];
-
-      for (const tok of tokens) {
-        const lower = tok.toLowerCase();
-        if (lower.startsWith('owner:')) {
-          const val = lower.slice(6).trim();
-          if (val) ownerFilters.push(val);
-        } else if (lower.startsWith('type:')) {
-          const val = lower.slice(5).trim();
-          if (val) typeFilters.push(val);
-        } else if (lower === 'is:starred') {
-          requireStarred = true;
-        } else {
-          freeTerms.push(lower);
-        }
-      }
-
+    if (parsed) {
       docs = docs.filter((d) => {
-        if (requireStarred && !d.starred) return false;
-        if (typeFilters.length > 0 && !typeFilters.some((t) => d.kind === t || `${d.kind}s` === t)) {
+        if (parsed.requireStarred && !d.starred) return false;
+        if (parsed.typeFilters.length > 0 && !parsed.typeFilters.some((t) => normalizeTypeMatch(d.kind, t))) {
           return false;
         }
-        if (ownerFilters.length > 0) {
+        if (parsed.ownerFilters.length > 0) {
           const ownerBlob = `${d.ownerName} ${d.ownerEmail}`.toLowerCase();
           const myEmail = identity.email.toLowerCase();
-          const matchesOwner = ownerFilters.some((o) =>
+          const matchesOwner = parsed.ownerFilters.some((o) =>
             o === 'me' ? d.ownerEmail.toLowerCase() === myEmail : ownerBlob.includes(o),
           );
           if (!matchesOwner) return false;
         }
-        if (freeTerms.length > 0) {
+        if (parsed.freeTerms.length > 0) {
           const haystack = store.getSearchableText(d.id);
-          if (!freeTerms.every((term) => haystack.includes(term))) return false;
+          if (!parsed.freeTerms.every((term) => haystack.includes(term))) return false;
         }
         return true;
       });
@@ -155,16 +180,160 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     });
   });
 
+  // --- Combined Virtual File System listing with cursor pagination & search ---
+  app.get('/api/workspace/items', (req, res) => {
+    const filter = typeof req.query.filter === 'string' ? req.query.filter.trim().toLowerCase() : 'all';
+    const owner = typeof req.query.owner === 'string' ? req.query.owner.trim().toLowerCase() : 'anyone';
+    const sort = typeof req.query.sort === 'string' ? req.query.sort.trim().toLowerCase() : 'modified';
+    const folderIdParam = typeof req.query.folderId === 'string' ? req.query.folderId.trim() : 'root';
+    const rawSearch = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : 40;
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 200) : 40;
+    const cursorRaw = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : '';
+
+    let startIndex = 0;
+    if (cursorRaw) {
+      try {
+        const decoded = Number(Buffer.from(cursorRaw, 'base64url').toString('utf8'));
+        if (Number.isInteger(decoded) && decoded >= 0) startIndex = decoded;
+      } catch {
+        startIndex = 0;
+      }
+    }
+
+    const identity = resolveIdentity(req, users);
+    const myEmail = identity.email.toLowerCase();
+    const parsed = parseSearchQuery(rawSearch);
+    const isTrashView = filter === 'trash' || parsed.requireTrash;
+    const isStarredView = filter === 'starred' || parsed.requireStarred;
+    const isSharedView = filter === 'shared';
+    const isKindTab = ['doc', 'sheet', 'slide', 'form'].includes(filter);
+    const isWildcardFolder = folderIdParam === '*' || Boolean(rawSearch) || isTrashView || isStarredView || isSharedView || isKindTab;
+    const targetFolderId =
+      folderIdParam === '' || folderIdParam === 'root' || folderIdParam === '*' ? null : folderIdParam;
+
+    // Folders
+    let folders: FolderMeta[] = [];
+    if (!isKindTab && !isStarredView && !isSharedView) {
+      folders = store.listFolders().filter((f) => {
+        if (!canAccessFolder(f, identity)) return false;
+        const fTrashed = f.trashedAt != null;
+        if (isTrashView) {
+          if (!fTrashed) return false;
+        } else {
+          if (fTrashed) return false;
+        }
+        if (!isWildcardFolder && (f.parentId ?? null) !== targetFolderId) return false;
+        if (owner === 'me' && f.ownerEmail.toLowerCase() !== myEmail) return false;
+        if (owner === 'not_me' && f.ownerEmail.toLowerCase() === myEmail) return false;
+        if (parsed.typeFilters.length > 0 && !parsed.typeFilters.some((t) => normalizeTypeMatch('folder', t))) {
+          return false;
+        }
+        if (parsed.ownerFilters.length > 0) {
+          const blob = `${f.ownerName} ${f.ownerEmail}`.toLowerCase();
+          if (!parsed.ownerFilters.some((o) => (o === 'me' ? f.ownerEmail.toLowerCase() === myEmail : blob.includes(o)))) {
+            return false;
+          }
+        }
+        if (parsed.freeTerms.length > 0) {
+          const hay = f.name.toLowerCase();
+          if (!parsed.freeTerms.every((term) => hay.includes(term))) return false;
+        }
+        return true;
+      });
+    }
+
+    // Documents
+    let docs: DocMeta[] = store
+      .listDocs(identity.email)
+      .filter((d) => canViewDocInList(store, users, d.id, identity))
+      .filter((d) => {
+        if (isTrashView) {
+          if (!d.trashed) return false;
+        } else {
+          if (d.trashed) return false;
+        }
+        if (isStarredView && !d.starred) return false;
+        if (isSharedView) {
+          const isOwner = myEmail && d.ownerEmail.toLowerCase() === myEmail;
+          if (isOwner && d.sharedWith.length === 0) return false;
+        }
+        if (isKindTab && d.kind !== filter) return false;
+        if (!isWildcardFolder && (d.folderId ?? null) !== targetFolderId) return false;
+        if (owner === 'me' && (!myEmail || d.ownerEmail.toLowerCase() !== myEmail)) return false;
+        if (owner === 'not_me' && myEmail && d.ownerEmail.toLowerCase() === myEmail) return false;
+        if (parsed.typeFilters.length > 0 && !parsed.typeFilters.some((t) => normalizeTypeMatch(d.kind, t))) {
+          return false;
+        }
+        if (parsed.ownerFilters.length > 0) {
+          const blob = `${d.ownerName} ${d.ownerEmail}`.toLowerCase();
+          if (!parsed.ownerFilters.some((o) => (o === 'me' ? d.ownerEmail.toLowerCase() === myEmail : blob.includes(o)))) {
+            return false;
+          }
+        }
+        if (parsed.freeTerms.length > 0) {
+          const hay = store.getSearchableText(d.id);
+          if (!parsed.freeTerms.every((term) => hay.includes(term))) return false;
+        }
+        return true;
+      });
+
+    const compareBySort = <T extends { updatedAt: number; createdAt: number }>(
+      a: T,
+      b: T,
+      nameA: string,
+      nameB: string,
+    ) => {
+      if (sort === 'title') return nameA.localeCompare(nameB);
+      if (sort === 'created') return b.createdAt - a.createdAt;
+      return b.updatedAt - a.updatedAt;
+    };
+
+    folders.sort((a, b) => compareBySort(a, b, a.name, b.name));
+    docs.sort((a, b) => compareBySort(a, b, a.title, b.title));
+
+    type Combined =
+      | { kind: 'folder'; item: FolderMeta }
+      | { kind: 'doc'; item: DocMeta };
+    const combined: Combined[] = [
+      ...folders.map((item) => ({ kind: 'folder' as const, item })),
+      ...docs.map((item) => ({ kind: 'doc' as const, item })),
+    ];
+    const total = combined.length;
+    const slice = combined.slice(startIndex, startIndex + limit);
+    const nextIdx = startIndex + slice.length;
+    const hasMore = nextIdx < total;
+    const nextCursor = hasMore ? Buffer.from(String(nextIdx), 'utf8').toString('base64url') : null;
+
+    const pagedFolders: FolderMeta[] = [];
+    const pagedDocs: DocMeta[] = [];
+    for (const entry of slice) {
+      if (entry.kind === 'folder') pagedFolders.push(entry.item);
+      else pagedDocs.push(entry.item);
+    }
+
+    const breadcrumbs =
+      targetFolderId && !isTrashView && !isStarredView && !isSharedView
+        ? store.getFolderBreadcrumbs(targetFolderId).filter((f) => canAccessFolder(f, identity))
+        : [];
+
+    res.json({
+      folders: pagedFolders,
+      docs: pagedDocs,
+      breadcrumbs,
+      total,
+      nextCursor,
+      hasMore,
+    });
+  });
+
   // --- Native Folders CRUD ---
   app.get('/api/folders', (req, res) => {
     const identity = resolveIdentity(req, users);
-    const folders = store.listFolders().filter((f) => {
-      if (isRegisteredEmail(f.ownerEmail, users)) {
-        return identity.kind === 'authenticated' && f.ownerEmail.toLowerCase() === identity.email.toLowerCase();
-      }
-      if (!identity.email) return false;
-      return f.ownerEmail.toLowerCase() === identity.email.toLowerCase();
-    });
+    const includeTrashed = req.query.trashed === '1';
+    const folders = store
+      .listFolders()
+      .filter((f) => canAccessFolder(f, identity) && (includeTrashed || f.trashedAt == null));
     res.json({ folders });
   });
 
@@ -175,14 +344,55 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       return;
     }
     const identity = resolveIdentity(req, users);
+    const cleanParent = typeof parentId === 'string' && parentId.trim() ? parentId.trim() : null;
+    if (cleanParent) {
+      const parent = store.getFolder(cleanParent);
+      if (!parent || !canAccessFolder(parent, identity)) {
+        res.status(404).json({ error: 'Parent folder not found' });
+        return;
+      }
+      if (parent.trashedAt != null) {
+        res.status(400).json({ error: 'Cannot create a subfolder inside a trashed folder' });
+        return;
+      }
+    }
     const folder = store.createFolder({
       name: name.trim().slice(0, 100),
-      parentId: typeof parentId === 'string' && parentId.trim() ? parentId.trim() : null,
+      parentId: cleanParent,
       ownerEmail: identity.email || 'anonymous@workdesk.local',
       ownerName: identity.name || 'Anonymous',
       color: typeof color === 'string' ? color.slice(0, 24) : undefined,
     });
     res.status(201).json({ folder });
+  });
+
+  app.post('/api/folders/:folderId/move', (req, res) => {
+    const { folderId } = req.params;
+    const existing = store.getFolder(folderId);
+    if (!existing) {
+      res.status(404).json({ error: 'Folder not found' });
+      return;
+    }
+    const identity = resolveIdentity(req, users);
+    if (!canAccessFolder(existing, identity)) {
+      res.status(403).json({ error: 'Only the folder owner can move this folder' });
+      return;
+    }
+    const { parentId } = req.body ?? {};
+    const destId = parentId === null || parentId === '' || parentId === 'root' ? null : typeof parentId === 'string' ? parentId.trim() : null;
+    if (destId) {
+      const dest = store.getFolder(destId);
+      if (!dest || !canAccessFolder(dest, identity)) {
+        res.status(404).json({ error: 'Destination folder not found' });
+        return;
+      }
+    }
+    const result = store.moveFolder(folderId, destId);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ folder: result.folder });
   });
 
   app.patch('/api/folders/:folderId', (req, res) => {
@@ -193,20 +403,16 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       return;
     }
     const identity = resolveIdentity(req, users);
-    if (isRegisteredEmail(existing.ownerEmail, users)) {
-      if (identity.kind !== 'authenticated' || identity.email.toLowerCase() !== existing.ownerEmail.toLowerCase()) {
-        res.status(403).json({ error: 'Only the folder owner can modify this folder' });
-        return;
-      }
-    } else if (!identity.email || identity.email.toLowerCase() !== existing.ownerEmail.toLowerCase()) {
+    if (!canAccessFolder(existing, identity)) {
       res.status(403).json({ error: 'Only the folder owner can modify this folder' });
       return;
     }
-    const { name, parentId, color } = req.body ?? {};
+    const { name, parentId, color, trashed } = req.body ?? {};
     const result = store.updateFolder(folderId, {
       name: typeof name === 'string' ? name : undefined,
       parentId: parentId === null || typeof parentId === 'string' ? parentId : undefined,
       color: typeof color === 'string' ? color.slice(0, 24) : undefined,
+      trashed: typeof trashed === 'boolean' ? trashed : undefined,
     });
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
@@ -223,17 +429,14 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       return;
     }
     const identity = resolveIdentity(req, users);
-    if (isRegisteredEmail(existing.ownerEmail, users)) {
-      if (identity.kind !== 'authenticated' || identity.email.toLowerCase() !== existing.ownerEmail.toLowerCase()) {
-        res.status(403).json({ error: 'Only the folder owner can delete this folder' });
-        return;
-      }
-    } else if (!identity.email || identity.email.toLowerCase() !== existing.ownerEmail.toLowerCase()) {
+    if (!canAccessFolder(existing, identity)) {
       res.status(403).json({ error: 'Only the folder owner can delete this folder' });
       return;
     }
-    store.deleteFolder(folderId);
-    res.json({ ok: true });
+    const cascade = req.query.cascade === '1' || req.query.cascade === 'true';
+    const { deletedDocIds } = store.deleteFolder(folderId, cascade);
+    for (const docId of deletedDocIds) closeRoom(docId);
+    res.json({ ok: true, deletedDocs: deletedDocIds.length });
   });
 
   app.post('/api/docs', (req, res) => {
@@ -252,18 +455,55 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
       templateId: typeof templateId === 'string' ? templateId : undefined,
       folderId: typeof folderId === 'string' && folderId.trim() ? folderId.trim() : null,
     });
-    res.status(201).json({ doc: meta });
+    res.status(201).json({ doc: store.projectDocForUser(meta, identity.email) });
   });
 
   app.get('/api/docs/:id', (req, res) => {
     const { id } = req.params;
     const access = requireRole(req, res, id, 'viewer');
     if (!access) return;
-    const doc = store.getDocMeta(id)!;
+    const rawDoc = store.getDocMeta(id)!;
+    const doc = store.projectDocForUser(rawDoc, access.identity.email);
     const sanitizedDoc = !isRoleAtLeast(access.role, 'editor')
       ? { ...doc, sharedWith: [] }
       : doc;
     res.json({ doc: sanitizedDoc, role: access.role });
+  });
+
+  app.post('/api/docs/:id/move', (req, res) => {
+    const { id } = req.params;
+    const access = requireRole(req, res, id, 'editor');
+    if (!access) return;
+    const prev = store.getDocMeta(id)!;
+    if (prev.trashed) {
+      res.status(409).json({ error: 'Cannot move a trashed document. Restore it first.' });
+      return;
+    }
+    const { folderId } = req.body ?? {};
+    const targetId =
+      folderId === null || folderId === '' || folderId === 'root'
+        ? null
+        : typeof folderId === 'string'
+          ? folderId.trim()
+          : null;
+    if (targetId) {
+      const dest = store.getFolder(targetId);
+      if (!dest || !canAccessFolder(dest, access.identity)) {
+        res.status(404).json({ error: 'Destination folder not found' });
+        return;
+      }
+    }
+    const result = store.moveDoc(id, targetId);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    const targetName = result.doc.folderId ? store.getFolder(result.doc.folderId)?.name ?? 'folder' : 'Workspace root';
+    store.recordActivity(id, 'moved', access.identity.name, access.identity.email, `Moved to ${targetName}`, {
+      actorId: access.identity.user?.id,
+      details: { folderId: result.doc.folderId ?? null, folderName: targetName },
+    });
+    res.json({ doc: store.projectDocForUser(result.doc, access.identity.email) });
   });
 
   app.patch('/api/docs/:id', (req, res) => {
@@ -271,29 +511,48 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     const access = requireRole(req, res, id, 'editor');
     if (!access) return;
     const { title, starred, trashed, folderId } = req.body ?? {};
-    const prev = store.getDocMeta(id);
-    const updated = store.updateDocMeta(id, {
-      title: typeof title === 'string' ? title.slice(0, 140) : undefined,
-      starred: typeof starred === 'boolean' ? starred : undefined,
-      trashed: typeof trashed === 'boolean' ? trashed : undefined,
-      folderId: folderId === null ? null : typeof folderId === 'string' ? folderId.trim() || null : undefined,
-    });
+    const prev = store.getDocMeta(id)!;
+    const isRestoring = trashed === false;
+    if (prev.trashed && !isRestoring && (typeof title === 'string' || folderId !== undefined)) {
+      res.status(409).json({ error: 'This document is in Trash. Restore it before editing.' });
+      return;
+    }
+
+    let updated: DocMeta | null = prev;
+    if (typeof starred === 'boolean') {
+      updated = store.setDocStarred(id, access.identity.email, starred);
+    }
+    if (typeof title === 'string' || typeof trashed === 'boolean' || folderId !== undefined) {
+      updated = store.updateDocMeta(id, {
+        title: typeof title === 'string' ? title.slice(0, 140) : undefined,
+        trashed: typeof trashed === 'boolean' ? trashed : undefined,
+        folderId: folderId === null ? null : typeof folderId === 'string' ? folderId.trim() || null : undefined,
+      });
+    }
     if (!updated) {
       res.status(404).json({ error: 'Document not found' });
       return;
     }
     const { identity } = access;
-    if (typeof title === 'string' && prev && updated.title !== prev.title) {
-      store.recordActivity(id, 'renamed', identity.name, identity.email, `Renamed to "${updated.title}"`);
+    if (typeof title === 'string' && updated.title !== prev.title) {
+      store.recordActivity(id, 'renamed', identity.name, identity.email, `Renamed to "${updated.title}"`, {
+        actorId: identity.user?.id,
+        details: { from: prev.title, to: updated.title },
+      });
     }
-    if (folderId !== undefined && prev && (updated.folderId ?? null) !== (prev.folderId ?? null)) {
+    if (folderId !== undefined && (updated.folderId ?? null) !== (prev.folderId ?? null)) {
       const targetName = updated.folderId ? store.getFolder(updated.folderId)?.name ?? 'folder' : 'Workspace root';
-      store.recordActivity(id, 'moved', identity.name, identity.email, `Moved to ${targetName}`);
+      store.recordActivity(id, 'moved', identity.name, identity.email, `Moved to ${targetName}`, {
+        actorId: identity.user?.id,
+        details: { folderId: updated.folderId ?? null, folderName: targetName },
+      });
     }
-    if (typeof trashed === 'boolean' && prev && updated.trashed !== prev.trashed) {
-      store.recordActivity(id, trashed ? 'trashed' : 'restored', identity.name, identity.email, trashed ? 'Moved to Trash' : 'Restored from Trash');
+    if (typeof trashed === 'boolean' && updated.trashed !== prev.trashed) {
+      store.recordActivity(id, trashed ? 'trashed' : 'restored', identity.name, identity.email, trashed ? 'Moved to Trash' : 'Restored from Trash', {
+        actorId: identity.user?.id,
+      });
     }
-    res.json({ doc: updated });
+    res.json({ doc: store.projectDocForUser(updated, identity.email) });
   });
 
   app.delete('/api/docs/:id', (req, res) => {
@@ -366,6 +625,23 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     );
   });
 
+  app.get('/api/docs/:id/permissions', (req, res) => {
+    const { id } = req.params;
+    const access = requireRole(req, res, id, 'viewer');
+    if (!access) return;
+    const raw = store.getDocMeta(id)!;
+    const doc = store.projectDocForUser(raw, access.identity.email);
+    const canSeePeople = isRoleAtLeast(access.role, 'editor');
+    const pendingInvites = isRoleAtLeast(access.role, 'owner') ? store.listPendingInvites(id) : [];
+    res.json({
+      doc: canSeePeople ? doc : { ...doc, sharedWith: [] },
+      sharedWith: canSeePeople ? doc.sharedWith : [],
+      pendingInvites,
+      linkAccess: store.buildLinkAccessConfig(raw),
+      role: access.role,
+    });
+  });
+
   app.put('/api/docs/:id/permissions', (req, res) => {
     const { id } = req.params;
     const access = requireRole(req, res, id, 'editor');
@@ -406,6 +682,19 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     }
     if (linkAccess === 'restricted' || linkAccess === 'anyone') {
       patch.linkAccess = linkAccess as LinkAccessKind;
+    } else if (linkAccess && typeof linkAccess === 'object') {
+      const cfg = linkAccess as { scope?: unknown; role?: unknown; expiresAt?: unknown };
+      if (cfg.scope === 'restricted' || cfg.scope === 'anyone_with_link') {
+        patch.linkAccess = cfg.scope === 'anyone_with_link' ? 'anyone' : 'restricted';
+      }
+      if (cfg.role === 'editor' || cfg.role === 'commenter' || cfg.role === 'viewer') {
+        patch.linkRole = cfg.role;
+      }
+      if (cfg.expiresAt === null) {
+        patch.linkExpiresAt = null;
+      } else if (typeof cfg.expiresAt === 'number' && Number.isFinite(cfg.expiresAt)) {
+        patch.linkExpiresAt = cfg.expiresAt > 0 ? cfg.expiresAt : null;
+      }
     }
     if (linkRole === 'editor' || linkRole === 'commenter' || linkRole === 'viewer') {
       patch.linkRole = linkRole;
@@ -437,17 +726,151 @@ export function registerDocsRoutes(app: Express, deps: DocsControllerDeps): void
     const { identity } = access;
     store.recordActivity(
       id,
-      patch.linkAccess !== undefined || patch.linkRole !== undefined ? 'link_updated' : 'shared',
+      patch.linkAccess !== undefined || patch.linkRole !== undefined
+        ? 'link_updated'
+        : patch.sharedWith !== undefined
+          ? 'shared'
+          : 'security_updated',
       identity.name,
       identity.email,
-      patch.linkAccess !== undefined
+      patch.linkAccess !== undefined || patch.linkRole !== undefined
         ? `Link access set to ${updated.linkAccess} (${updated.linkRole ?? 'viewer'})`
         : patch.sharedWith !== undefined
           ? `Updated collaborator access (${updated.sharedWith.length} people)`
           : `Updated security restrictions (disable viewer download/print/copy: ${Boolean(updated.securityRestrictions?.disableViewerDownloadPrintCopy)})`,
+      {
+        actorId: identity.user?.id,
+        details: {
+          linkAccess: updated.linkAccessConfig,
+          collaboratorCount: updated.sharedWith.length,
+          disableViewerDownloadPrintCopy: Boolean(updated.securityRestrictions?.disableViewerDownloadPrintCopy),
+        },
+      },
     );
     closeRoom(id);
-    res.json({ doc: updated });
+    res.json({
+      doc: store.projectDocForUser(updated, identity.email),
+      pendingInvites: store.listPendingInvites(id),
+    });
+  });
+
+  app.post('/api/docs/:id/invites', (req, res) => {
+    const { id } = req.params;
+    const access = requireRole(req, res, id, 'owner');
+    if (!access) return;
+    const { email, role } = req.body ?? {};
+    const normalized = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (!normalized || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+      res.status(400).json({ error: 'A valid email address is required' });
+      return;
+    }
+    const safeRole: Exclude<DocRole, 'owner'> =
+      role === 'editor' || role === 'commenter' || role === 'viewer' ? role : 'viewer';
+    const meta = store.getDocMeta(id)!;
+    if (meta.ownerEmail.toLowerCase() === normalized) {
+      res.status(400).json({ error: 'That user already owns this file' });
+      return;
+    }
+
+    const existingUser = users.getRecordByEmail(normalized);
+    if (existingUser) {
+      const displayName = existingUser.name || existingUser.username || normalized.split('@')[0];
+      const userEmail = syntheticUserEmail(existingUser);
+      const nextShared = meta.sharedWith.filter((p) => p.email.toLowerCase() !== normalized);
+      nextShared.push({
+        email: userEmail,
+        name: displayName,
+        role: safeRole,
+        addedAt: Date.now(),
+      });
+      const updated = store.updateDocMeta(id, { sharedWith: nextShared })!;
+      store.recordActivity(
+        id,
+        'shared',
+        access.identity.name,
+        access.identity.email,
+        `Added ${displayName} (${userEmail}) as ${safeRole}`,
+        { actorId: access.identity.user?.id, details: { email: userEmail, role: safeRole } },
+      );
+      closeRoom(id);
+      res.status(200).json({
+        status: 'added',
+        doc: store.projectDocForUser(updated, access.identity.email),
+        pendingInvites: store.listPendingInvites(id),
+      });
+      return;
+    }
+
+    const invite = store.createPendingInvite({
+      docId: id,
+      email: normalized,
+      role: safeRole,
+      invitedBy: access.identity.user?.id || access.identity.email,
+      invitedByName: access.identity.name,
+    });
+    store.recordActivity(
+      id,
+      'invited',
+      access.identity.name,
+      access.identity.email,
+      `Invited ${normalized} as ${safeRole}`,
+      { actorId: access.identity.user?.id, details: { email: normalized, role: safeRole, inviteId: invite?.id } },
+    );
+    res.status(201).json({
+      status: 'invited',
+      invite,
+      pendingInvites: store.listPendingInvites(id),
+    });
+  });
+
+  app.delete('/api/docs/:id/invites/:inviteId', (req, res) => {
+    const { id, inviteId } = req.params;
+    const access = requireRole(req, res, id, 'owner');
+    if (!access) return;
+    const removed = store.revokePendingInvite(id, inviteId);
+    if (!removed) {
+      res.status(404).json({ error: 'Invite not found' });
+      return;
+    }
+    store.recordActivity(
+      id,
+      'invite_revoked',
+      access.identity.name,
+      access.identity.email,
+      `Revoked invite for ${removed.email}`,
+      { actorId: access.identity.user?.id, details: { email: removed.email } },
+    );
+    res.json({ ok: true, pendingInvites: store.listPendingInvites(id) });
+  });
+
+  app.post('/api/docs/:id/transfer-ownership', (req, res) => {
+    const { id } = req.params;
+    const access = requireRole(req, res, id, 'owner');
+    if (!access) return;
+    const { targetEmail, targetName } = req.body ?? {};
+    const normalized = typeof targetEmail === 'string' ? targetEmail.trim().toLowerCase() : '';
+    if (!normalized || !normalized.includes('@')) {
+      res.status(400).json({ error: 'Valid targetEmail is required' });
+      return;
+    }
+    const result = store.transferOwnership(
+      id,
+      normalized,
+      typeof targetName === 'string' ? targetName : '',
+      access.identity.name,
+      access.identity.email,
+      access.identity.user?.id,
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    closeRoom(id);
+    const nextRole = resolveDocRole(store, users, id, access.identity);
+    res.json({
+      doc: store.projectDocForUser(result.doc, access.identity.email),
+      role: nextRole,
+    });
   });
 
   app.get('/api/docs/:id/activity', (req, res) => {

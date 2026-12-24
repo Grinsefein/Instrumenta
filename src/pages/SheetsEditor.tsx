@@ -39,6 +39,7 @@ import { EditorShell, type MenuDefinition } from '../components/EditorShell';
 import { CommentsPanel } from '../components/CommentsPanel';
 import { VersionHistoryPanel } from '../components/VersionHistoryPanel';
 import { ShareDialog } from '../components/ShareDialog';
+import { DetailsActivityModal } from '../components/DetailsActivityModal';
 import { ChartView } from '../components/ChartView';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
@@ -1990,6 +1991,7 @@ function SheetsEditorInner({
       moveOpen={moveOpen}
       onOpenMove={() => setMoveOpen(true)}
       onCloseMove={() => setMoveOpen(false)}
+      onOpenDetails={() => setActiveDialog('details')}
       onRestoreEditorFocus={() => gridContainerRef.current?.focus()}
     >
       <input ref={fileInputRef} type="file" accept=".csv,.xlsx" onChange={handleImportFile} className="hidden" />
@@ -2598,6 +2600,7 @@ function SheetsEditorInner({
           onClose={() => setShareOpen(false)}
           onSavePermissions={onSavePermissions}
           onSaveShareSettings={onSaveShareSettings}
+          onUpdateMeta={onUpdateMeta}
           onSwitchPreviewRole={setRole}
         />
       )}
@@ -2664,8 +2667,14 @@ function SheetsEditorInner({
         </div>
       )}
 
+      <DetailsActivityModal
+        open={activeDialog === 'details'}
+        meta={meta}
+        onClose={() => setActiveDialog(null)}
+      />
+
       <SheetsMenuDialogs
-        active={activeDialog}
+        active={activeDialog === 'details' ? null : activeDialog}
         onClose={() => setActiveDialog(null)}
         meta={meta}
         role={role}

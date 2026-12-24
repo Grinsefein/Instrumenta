@@ -128,14 +128,48 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const rateLimitWindowMs = options.authRateLimitWindowMs ?? 60_000;
 
   const authMiddleware = createAuthMiddleware({ service: authService });
+  const claimInvitesOnAuthResponse: express.RequestHandler = (req, res, next) => {
+    if (req.method === 'POST' && (req.path === '/register' || req.path === '/login')) {
+      const originalJson = res.json.bind(res);
+      res.json = ((body: unknown) => {
+        if (
+          res.statusCode >= 200 &&
+          res.statusCode < 300 &&
+          body &&
+          typeof body === 'object' &&
+          'user' in body
+        ) {
+          const userObj = (body as { user?: { id?: string; email?: string | null; username?: string | null; name?: string } }).user;
+          if (userObj) {
+            const claimEmail = userObj.email || (userObj.username ? `${userObj.username}@users.lateinlabs.local` : '');
+            if (claimEmail) {
+              store.claimPendingInvitesForUser(claimEmail, userObj.name || userObj.username || claimEmail, userObj.id);
+            }
+          }
+        }
+        return originalJson(body);
+      }) as typeof res.json;
+    }
+    next();
+  };
+
   app.use(
     '/api/v1/auth',
     createAuthRateLimiter(rateLimitMax, rateLimitWindowMs),
+    claimInvitesOnAuthResponse,
     createAuthRouter({ service: authService, requireAuth: authMiddleware.requireAuth }),
   );
 
   // Auth endpoints stay usable even with a stale bearer token; every other /api route gets optionalAuth.
-  app.use('/api', authMiddleware.optionalAuth);
+  app.use('/api', authMiddleware.optionalAuth, (req, _res, next) => {
+    if (req.user) {
+      const claimEmail = req.user.email || (req.user.username ? `${req.user.username}@users.lateinlabs.local` : '');
+      if (claimEmail) {
+        store.claimPendingInvitesForUser(claimEmail, req.user.name || req.user.username || claimEmail, req.user.id);
+      }
+    }
+    next();
+  });
 
   registerAndroidBundleRoutes(app);
 

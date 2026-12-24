@@ -56,6 +56,7 @@ import { EditorShell, type MenuDefinition } from '../components/EditorShell';
 import { CommentsPanel } from '../components/CommentsPanel';
 import { VersionHistoryPanel } from '../components/VersionHistoryPanel';
 import { ShareDialog } from '../components/ShareDialog';
+import { DetailsActivityModal } from '../components/DetailsActivityModal';
 import { DocsRuler, type DocsRulerState } from '../components/DocsRuler';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
@@ -1394,6 +1395,7 @@ function DocsEditorInner({
       moveOpen={moveOpen}
       onOpenMove={() => setMoveOpen(true)}
       onCloseMove={() => setMoveOpen(false)}
+      onOpenDetails={() => setActiveDialog('details')}
       onRestoreEditorFocus={() => editor?.commands.focus()}
     >
       <input ref={fileInputRef} type="file" accept=".docx,.md,.markdown,.html,.htm,.txt" onChange={handleImportDoc} className="hidden" />
@@ -1789,6 +1791,7 @@ function DocsEditorInner({
           onClose={() => setShareOpen(false)}
           onSavePermissions={onSavePermissions}
           onSaveShareSettings={onSaveShareSettings}
+          onUpdateMeta={onUpdateMeta}
           onSwitchPreviewRole={setRole}
         />
       )}
@@ -1883,8 +1886,14 @@ function DocsEditorInner({
         accent="#0B57D0"
       />
 
+      <DetailsActivityModal
+        open={activeDialog === 'details'}
+        meta={meta}
+        onClose={() => setActiveDialog(null)}
+      />
+
       <DocsMenuDialogs
-        active={activeDialog}
+        active={activeDialog === 'details' ? null : activeDialog}
         onClose={() => setActiveDialog(null)}
         editor={editor}
         meta={meta}

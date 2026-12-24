@@ -35,6 +35,7 @@ import { EditorShell, type MenuDefinition } from '../components/EditorShell';
 import { CommentsPanel } from '../components/CommentsPanel';
 import { VersionHistoryPanel } from '../components/VersionHistoryPanel';
 import { ShareDialog } from '../components/ShareDialog';
+import { DetailsActivityModal } from '../components/DetailsActivityModal';
 import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
 import type { CompanionTool } from '../components/CompanionRail';
 import { useI18n } from '../lib/i18n';
@@ -1679,6 +1680,7 @@ function SlidesEditorInner({
       moveOpen={moveOpen}
       onOpenMove={() => setMoveOpen(true)}
       onCloseMove={() => setMoveOpen(false)}
+      onOpenDetails={() => setActiveDialog('details')}
       rightActions={
         <div ref={presentMenuRef} className="relative flex items-center shrink-0">
           <div className="inline-flex items-center rounded-full border border-[#DDD4C7] bg-white overflow-hidden">
@@ -2444,6 +2446,7 @@ function SlidesEditorInner({
           onClose={() => setShareOpen(false)}
           onSavePermissions={onSavePermissions}
           onSaveShareSettings={onSaveShareSettings}
+          onUpdateMeta={onUpdateMeta}
           onSwitchPreviewRole={setRole}
         />
       )}
@@ -2464,8 +2467,14 @@ function SlidesEditorInner({
           onClick: () => onNavigate(`/present/${encodeURIComponent(docId)}`),
         }}
       />
+      <DetailsActivityModal
+        open={activeDialog === 'details'}
+        meta={meta}
+        onClose={() => setActiveDialog(null)}
+      />
+
       <SlidesMenuDialogs
-        active={activeDialog}
+        active={activeDialog === 'details' ? null : activeDialog}
         onClose={() => setActiveDialog(null)}
         meta={meta}
         role={role}

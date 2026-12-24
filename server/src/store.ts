@@ -13,7 +13,9 @@ import type {
   DocSnapshot,
   EffectiveDocRole,
   FolderMeta,
+  LinkAccessConfig,
   LinkAccessKind,
+  PendingInvite,
   PermissionEntry,
   SheetChart,
   SheetMeta,
@@ -71,6 +73,7 @@ interface PersistedDatabase {
   form_response: Record<string, FormResponse[]>;
   folders: Record<string, FolderMeta>;
   activity_log: Record<string, DocActivityEntry[]>;
+  pending_invites: Record<string, PendingInvite>;
   seededVersion: number;
 }
 
@@ -86,6 +89,7 @@ const DEFAULT_DB: PersistedDatabase = {
   form_response: {},
   folders: {},
   activity_log: {},
+  pending_invites: {},
   seededVersion: 0,
 };
 
@@ -127,7 +131,7 @@ function validateAndNormalizeDatabase(raw: unknown): PersistedDatabase {
   if (raw.doc_snapshot !== undefined && !Array.isArray(raw.doc_snapshot)) {
     throw new Error('Invalid "doc_snapshot": expected an array.');
   }
-  for (const key of ['comment_thread', 'form_definition', 'form_response', 'folders', 'activity_log'] as const) {
+  for (const key of ['comment_thread', 'form_definition', 'form_response', 'folders', 'activity_log', 'pending_invites'] as const) {
     if (raw[key] !== undefined && !isPlainObject(raw[key])) {
       throw new Error(`Invalid "${key}": expected an object.`);
     }
@@ -166,6 +170,7 @@ function validateAndNormalizeDatabase(raw: unknown): PersistedDatabase {
     form_response: parsed.form_response ?? {},
     folders: parsed.folders ?? {},
     activity_log: parsed.activity_log ?? {},
+    pending_invites: parsed.pending_invites ?? {},
     seededVersion,
   };
 }
@@ -283,9 +288,44 @@ export class WorkspaceStore {
     });
   }
 
-  listDocs(): DocMeta[] {
+  buildLinkAccessConfig(meta: Pick<DocMeta, 'linkAccess' | 'linkRole' | 'linkExpiresAt'>): LinkAccessConfig {
+    return {
+      scope: meta.linkAccess === 'anyone' ? 'anyone_with_link' : 'restricted',
+      role: (meta.linkRole ?? 'viewer') as Exclude<DocRole, 'owner'>,
+      expiresAt: meta.linkExpiresAt ?? null,
+    };
+  }
+
+  isDocStarredBy(meta: DocMeta, email: string): boolean {
+    const normalized = email.trim().toLowerCase();
+    if (Array.isArray(meta.starredBy)) {
+      if (!normalized) return false;
+      return meta.starredBy.some((e) => e.toLowerCase() === normalized);
+    }
+    return Boolean(meta.starred);
+  }
+
+  projectDocForUser(meta: DocMeta, email: string): DocMeta {
+    const base: DocMeta =
+      meta.kind === 'form'
+        ? {
+            ...meta,
+            responseCount: (this.db.form_response[meta.id] ?? []).length,
+            linkedSheetId: this.db.form_definition[meta.id]?.linkedSheetId ?? null,
+          }
+        : { ...meta };
+    return {
+      ...base,
+      starred: this.isDocStarredBy(meta, email),
+      trashedAt: meta.trashedAt ?? (meta.trashed ? meta.updatedAt : null),
+      linkAccessConfig: this.buildLinkAccessConfig(meta),
+    };
+  }
+
+  listDocs(userEmail?: string): DocMeta[] {
     return Object.values(this.db.doc_meta)
       .map((meta) => {
+        if (userEmail !== undefined) return this.projectDocForUser(meta, userEmail);
         if (meta.kind === 'form') {
           const def = this.db.form_definition[meta.id];
           const responses = this.db.form_response[meta.id] ?? [];
@@ -293,9 +333,13 @@ export class WorkspaceStore {
             ...meta,
             responseCount: responses.length,
             linkedSheetId: def?.linkedSheetId ?? null,
+            linkAccessConfig: this.buildLinkAccessConfig(meta),
           };
         }
-        return meta;
+        return {
+          ...meta,
+          linkAccessConfig: this.buildLinkAccessConfig(meta),
+        };
       })
       .sort((a, b) => b.updatedAt - a.updatedAt);
   }
@@ -354,19 +398,29 @@ export class WorkspaceStore {
     const disableRestrictions = Boolean(
       input.securityRestrictions?.disableViewerDownloadPrintCopy ?? input.disableDownloadCopyPrint,
     );
+    const ownerEmail = input.ownerEmail || 'anonymous@workdesk.local';
+    const initialStarredBy = input.starred ? [ownerEmail.toLowerCase()] : [];
     const meta: DocMeta = {
       id,
       kind: input.kind,
       title: input.title.trim() || `Untitled ${input.kind}`,
-      ownerEmail: input.ownerEmail || 'anonymous@workdesk.local',
+      ownerEmail,
       ownerName: input.ownerName || 'Anonymous',
       folderId: input.folderId && this.db.folders[input.folderId] ? input.folderId : null,
       starred: Boolean(input.starred),
+      starredBy: initialStarredBy,
       trashed: false,
+      trashedAt: null,
+      plainTextPreview: '',
       sharedWith: input.sharedWith ?? [],
       linkAccess: input.linkAccess ?? 'restricted',
       linkRole: input.linkRole ?? 'viewer',
       linkExpiresAt: input.linkExpiresAt ?? null,
+      linkAccessConfig: {
+        scope: (input.linkAccess ?? 'restricted') === 'anyone' ? 'anyone_with_link' : 'restricted',
+        role: input.linkRole ?? 'viewer',
+        expiresAt: input.linkExpiresAt ?? null,
+      },
       disableDownloadCopyPrint: disableRestrictions,
       securityRestrictions: { disableViewerDownloadPrintCopy: disableRestrictions },
       createdAt: now,
@@ -403,6 +457,24 @@ export class WorkspaceStore {
     return meta;
   }
 
+  setDocStarred(id: string, userEmail: string, starred: boolean): DocMeta | null {
+    const meta = this.getDocMeta(id);
+    if (!meta) return null;
+    const normalized = userEmail.trim().toLowerCase();
+    const list = new Set((meta.starredBy ?? (meta.starred ? [meta.ownerEmail.toLowerCase()] : [])).map((e) => e.toLowerCase()));
+    if (normalized) {
+      if (starred) list.add(normalized);
+      else list.delete(normalized);
+      meta.starredBy = Array.from(list);
+      meta.starred = meta.starredBy.length > 0;
+    } else {
+      meta.starred = starred;
+    }
+    meta.updatedAt = Date.now();
+    this.schedulePersist();
+    return this.projectDocForUser(meta, userEmail);
+  }
+
   updateDocMeta(
     id: string,
     patch: Partial<
@@ -410,7 +482,9 @@ export class WorkspaceStore {
         DocMeta,
         | 'title'
         | 'starred'
+        | 'starredBy'
         | 'trashed'
+        | 'trashedAt'
         | 'sharedWith'
         | 'folderId'
         | 'linkAccess'
@@ -424,8 +498,19 @@ export class WorkspaceStore {
     const meta = this.getDocMeta(id);
     if (!meta) return null;
     if (patch.title !== undefined) meta.title = patch.title.trim() || meta.title;
-    if (patch.starred !== undefined) meta.starred = Boolean(patch.starred);
-    if (patch.trashed !== undefined) meta.trashed = Boolean(patch.trashed);
+    if (patch.starredBy !== undefined) {
+      meta.starredBy = Array.from(new Set(patch.starredBy.map((e) => e.trim().toLowerCase()).filter(Boolean)));
+      meta.starred = meta.starredBy.length > 0;
+    } else if (patch.starred !== undefined) {
+      meta.starred = Boolean(patch.starred);
+    }
+    if (patch.trashed !== undefined) {
+      meta.trashed = Boolean(patch.trashed);
+      meta.trashedAt = meta.trashed ? (patch.trashedAt ?? meta.trashedAt ?? Date.now()) : null;
+    } else if (patch.trashedAt !== undefined) {
+      meta.trashedAt = patch.trashedAt;
+      meta.trashed = patch.trashedAt !== null;
+    }
     if (patch.sharedWith !== undefined) meta.sharedWith = patch.sharedWith;
     if (patch.folderId !== undefined) {
       meta.folderId = patch.folderId && this.db.folders[patch.folderId] ? patch.folderId : null;
@@ -433,6 +518,7 @@ export class WorkspaceStore {
     if (patch.linkAccess !== undefined) meta.linkAccess = patch.linkAccess;
     if (patch.linkRole !== undefined) meta.linkRole = patch.linkRole;
     if (patch.linkExpiresAt !== undefined) meta.linkExpiresAt = patch.linkExpiresAt;
+    meta.linkAccessConfig = this.buildLinkAccessConfig(meta);
     if (patch.securityRestrictions !== undefined || patch.disableDownloadCopyPrint !== undefined) {
       const restricted = Boolean(
         patch.securityRestrictions?.disableViewerDownloadPrintCopy ??
@@ -448,13 +534,46 @@ export class WorkspaceStore {
     return meta;
   }
 
-  // --- Folders (native workspace hierarchy with cycle prevention) ---
+  // --- Folders (native workspace hierarchy with atomic cycle prevention & trash) ---
   listFolders(): FolderMeta[] {
-    return Object.values(this.db.folders).sort((a, b) => a.name.localeCompare(b.name));
+    return Object.values(this.db.folders)
+      .map((f) => ({ ...f, trashedAt: f.trashedAt ?? null }))
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   getFolder(id: string): FolderMeta | null {
-    return this.db.folders[id] ?? null;
+    const f = this.db.folders[id];
+    return f ? { ...f, trashedAt: f.trashedAt ?? null } : null;
+  }
+
+  getFolderBreadcrumbs(folderId: string | null | undefined): FolderMeta[] {
+    const trail: FolderMeta[] = [];
+    let curr: string | null = folderId ?? null;
+    const seen = new Set<string>();
+    while (curr && this.db.folders[curr] && !seen.has(curr)) {
+      seen.add(curr);
+      const item = this.db.folders[curr];
+      trail.unshift({ ...item, trashedAt: item.trashedAt ?? null });
+      curr = item.parentId ?? null;
+    }
+    return trail;
+  }
+
+  getFolderDescendantIds(rootId: string): string[] {
+    const result: string[] = [];
+    const queue = [rootId];
+    const visited = new Set<string>([rootId]);
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      for (const f of Object.values(this.db.folders)) {
+        if (f.parentId === curr && !visited.has(f.id)) {
+          visited.add(f.id);
+          result.push(f.id);
+          queue.push(f.id);
+        }
+      }
+    }
+    return result;
   }
 
   createFolder(input: {
@@ -466,7 +585,10 @@ export class WorkspaceStore {
   }): FolderMeta {
     const id = `fld-${crypto.randomBytes(5).toString('hex')}`;
     const now = Date.now();
-    const parentId = input.parentId && this.db.folders[input.parentId] ? input.parentId : null;
+    const parentId =
+      input.parentId && this.db.folders[input.parentId] && this.db.folders[input.parentId].trashedAt == null
+        ? input.parentId
+        : null;
     const folder: FolderMeta = {
       id,
       name: input.name.trim().slice(0, 100) || 'Untitled folder',
@@ -474,6 +596,7 @@ export class WorkspaceStore {
       ownerEmail: input.ownerEmail || 'anonymous@workdesk.local',
       ownerName: input.ownerName || 'Anonymous',
       color: input.color,
+      trashedAt: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -493,22 +616,60 @@ export class WorkspaceStore {
     return false;
   }
 
+  moveFolder(
+    id: string,
+    targetParentId: string | null,
+  ): { ok: true; folder: FolderMeta } | { ok: false; error: string; status: number } {
+    const folder = this.db.folders[id];
+    if (!folder) return { ok: false, error: 'Folder not found', status: 404 };
+    if (targetParentId === null || targetParentId === '' || targetParentId === 'root') {
+      folder.parentId = null;
+    } else {
+      const dest = this.db.folders[targetParentId];
+      if (!dest) return { ok: false, error: 'Destination folder not found', status: 404 };
+      if (dest.trashedAt != null) {
+        return { ok: false, error: 'Cannot move a folder into a trashed folder', status: 400 };
+      }
+      if (this.isFolderDescendant(targetParentId, id)) {
+        return { ok: false, error: 'Cannot move a folder into itself or a subfolder', status: 400 };
+      }
+      folder.parentId = targetParentId;
+    }
+    folder.updatedAt = Date.now();
+    this.schedulePersist();
+    return { ok: true, folder: { ...folder, trashedAt: folder.trashedAt ?? null } };
+  }
+
+  moveDoc(
+    docId: string,
+    targetFolderId: string | null,
+  ): { ok: true; doc: DocMeta } | { ok: false; error: string; status: number } {
+    const meta = this.getDocMeta(docId);
+    if (!meta) return { ok: false, error: 'Document not found', status: 404 };
+    if (targetFolderId === null || targetFolderId === '' || targetFolderId === 'root') {
+      meta.folderId = null;
+    } else {
+      const dest = this.db.folders[targetFolderId];
+      if (!dest) return { ok: false, error: 'Destination folder not found', status: 404 };
+      if (dest.trashedAt != null) {
+        return { ok: false, error: 'Cannot move a file into a trashed folder', status: 400 };
+      }
+      meta.folderId = targetFolderId;
+    }
+    meta.updatedAt = Date.now();
+    this.schedulePersist();
+    return { ok: true, doc: meta };
+  }
+
   updateFolder(
     id: string,
-    patch: { name?: string; parentId?: string | null; color?: string },
+    patch: { name?: string; parentId?: string | null; color?: string; trashed?: boolean },
   ): { ok: true; folder: FolderMeta } | { ok: false; error: string; status: number } {
     const folder = this.db.folders[id];
     if (!folder) return { ok: false, error: 'Folder not found', status: 404 };
     if (patch.parentId !== undefined) {
-      if (patch.parentId === null || patch.parentId === '') {
-        folder.parentId = null;
-      } else if (!this.db.folders[patch.parentId]) {
-        return { ok: false, error: 'Destination folder not found', status: 404 };
-      } else if (this.isFolderDescendant(patch.parentId, id)) {
-        return { ok: false, error: 'Cannot move a folder into itself or a subfolder', status: 400 };
-      } else {
-        folder.parentId = patch.parentId;
-      }
+      const moveRes = this.moveFolder(id, patch.parentId);
+      if (!moveRes.ok) return moveRes;
     }
     if (patch.name !== undefined) {
       const trimmed = patch.name.trim().slice(0, 100);
@@ -517,25 +678,201 @@ export class WorkspaceStore {
     if (patch.color !== undefined) {
       folder.color = patch.color;
     }
+    if (patch.trashed !== undefined) {
+      folder.trashedAt = patch.trashed ? (folder.trashedAt ?? Date.now()) : null;
+      if (!patch.trashed && folder.parentId) {
+        const parent = this.db.folders[folder.parentId];
+        if (!parent || parent.trashedAt != null) {
+          folder.parentId = null;
+        }
+      }
+    }
     folder.updatedAt = Date.now();
     this.schedulePersist();
-    return { ok: true, folder };
+    return { ok: true, folder: { ...folder, trashedAt: folder.trashedAt ?? null } };
   }
 
-  deleteFolder(id: string): boolean {
+  deleteFolder(id: string, cascade = false): { deleted: boolean; deletedDocIds: string[] } {
     const folder = this.db.folders[id];
-    if (!folder) return false;
-    const parentId = folder.parentId ?? null;
-    // Reparent children and contained documents cleanly so nothing is lost
-    for (const child of Object.values(this.db.folders)) {
-      if (child.parentId === id) child.parentId = parentId;
+    if (!folder) return { deleted: false, deletedDocIds: [] };
+    const deletedDocIds: string[] = [];
+
+    if (cascade) {
+      const descendantIds = [id, ...this.getFolderDescendantIds(id)];
+      const idSet = new Set(descendantIds);
+      for (const doc of Object.values(this.db.doc_meta)) {
+        if (doc.folderId && idSet.has(doc.folderId)) {
+          deletedDocIds.push(doc.id);
+        }
+      }
+      for (const docId of deletedDocIds) {
+        this.deleteDocPermanent(docId);
+      }
+      for (const fid of descendantIds) {
+        delete this.db.folders[fid];
+      }
+    } else {
+      const parentId = folder.parentId ?? null;
+      for (const child of Object.values(this.db.folders)) {
+        if (child.parentId === id) child.parentId = parentId;
+      }
+      for (const doc of Object.values(this.db.doc_meta)) {
+        if (doc.folderId === id) doc.folderId = parentId;
+      }
+      delete this.db.folders[id];
     }
-    for (const doc of Object.values(this.db.doc_meta)) {
-      if (doc.folderId === id) doc.folderId = parentId;
-    }
-    delete this.db.folders[id];
+
     this.schedulePersist();
-    return true;
+    return { deleted: true, deletedDocIds };
+  }
+
+  // --- Pending Invites ---
+  listPendingInvites(docId: string): PendingInvite[] {
+    return Object.values(this.db.pending_invites)
+      .filter((inv) => inv.docId === docId)
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  createPendingInvite(input: {
+    docId: string;
+    email: string;
+    role: Exclude<DocRole, 'owner'>;
+    invitedBy: string;
+    invitedByName?: string;
+  }): PendingInvite | null {
+    if (!this.getDocMeta(input.docId)) return null;
+    const normalized = input.email.trim().toLowerCase();
+    const existing = Object.values(this.db.pending_invites).find(
+      (inv) => inv.docId === input.docId && inv.email.toLowerCase() === normalized,
+    );
+    if (existing) {
+      existing.role = input.role;
+      existing.invitedBy = input.invitedBy;
+      existing.invitedByName = input.invitedByName;
+      existing.createdAt = Date.now();
+      this.schedulePersist();
+      return existing;
+    }
+    const id = `inv_${crypto.randomBytes(6).toString('hex')}`;
+    const invite: PendingInvite = {
+      id,
+      docId: input.docId,
+      email: normalized,
+      role: input.role,
+      invitedBy: input.invitedBy,
+      invitedByName: input.invitedByName,
+      createdAt: Date.now(),
+    };
+    this.db.pending_invites[id] = invite;
+    this.schedulePersist();
+    return invite;
+  }
+
+  revokePendingInvite(docId: string, inviteId: string): PendingInvite | null {
+    const invite = this.db.pending_invites[inviteId];
+    if (!invite || invite.docId !== docId) return null;
+    delete this.db.pending_invites[inviteId];
+    this.schedulePersist();
+    return invite;
+  }
+
+  claimPendingInvitesForUser(email: string, name: string, actorId?: string): number {
+    const normalized = email.trim().toLowerCase();
+    if (!normalized) return 0;
+    const matches = Object.values(this.db.pending_invites).filter(
+      (inv) => inv.email.toLowerCase() === normalized,
+    );
+    let claimed = 0;
+    for (const inv of matches) {
+      const meta = this.getDocMeta(inv.docId);
+      if (meta) {
+        const alreadyShared = meta.sharedWith.some((p) => p.email.toLowerCase() === normalized);
+        if (!alreadyShared && meta.ownerEmail.toLowerCase() !== normalized) {
+          meta.sharedWith.push({
+            email: normalized,
+            name: name.trim() || normalized.split('@')[0],
+            role: inv.role,
+            addedAt: Date.now(),
+          });
+          meta.updatedAt = Date.now();
+          this.recordActivity(
+            meta.id,
+            'invite_claimed',
+            name || normalized,
+            normalized,
+            `${name || normalized} accepted invite as ${inv.role}`,
+            { actorId, details: { email: normalized, role: inv.role } },
+          );
+          claimed += 1;
+        }
+      }
+      delete this.db.pending_invites[inv.id];
+    }
+    if (matches.length > 0) this.schedulePersist();
+    return claimed;
+  }
+
+  transferOwnership(
+    docId: string,
+    targetEmail: string,
+    targetName: string,
+    actorName: string,
+    actorEmail: string,
+    actorId?: string,
+  ): { ok: true; doc: DocMeta } | { ok: false; error: string; status: number } {
+    const meta = this.getDocMeta(docId);
+    if (!meta) return { ok: false, error: 'Document not found', status: 404 };
+    const normalizedTarget = targetEmail.trim().toLowerCase();
+    if (!normalizedTarget || !normalizedTarget.includes('@')) {
+      return { ok: false, error: 'Valid target email is required', status: 400 };
+    }
+    const prevOwnerEmail = meta.ownerEmail;
+    const prevOwnerName = meta.ownerName;
+    if (prevOwnerEmail.toLowerCase() === normalizedTarget) {
+      return { ok: false, error: 'Target user is already the owner', status: 400 };
+    }
+    const collab = meta.sharedWith.find((p) => p.email.toLowerCase() === normalizedTarget);
+    const nextOwnerName = targetName.trim() || collab?.name || normalizedTarget.split('@')[0];
+
+    // Remove target from sharedWith and add previous owner as editor
+    const nextShared = meta.sharedWith.filter(
+      (p) => p.email.toLowerCase() !== normalizedTarget && p.email.toLowerCase() !== prevOwnerEmail.toLowerCase(),
+    );
+    nextShared.push({
+      email: prevOwnerEmail,
+      name: prevOwnerName,
+      role: 'editor',
+      addedAt: Date.now(),
+    });
+    meta.ownerEmail = normalizedTarget;
+    meta.ownerName = nextOwnerName;
+    meta.sharedWith = nextShared;
+    meta.updatedAt = Date.now();
+
+    // Remove any pending invite for the new owner
+    for (const [invId, inv] of Object.entries(this.db.pending_invites)) {
+      if (inv.docId === docId && inv.email.toLowerCase() === normalizedTarget) {
+        delete this.db.pending_invites[invId];
+      }
+    }
+
+    this.recordActivity(
+      docId,
+      'ownership_transferred',
+      actorName,
+      actorEmail,
+      `Transferred ownership to ${nextOwnerName} (${normalizedTarget})`,
+      {
+        actorId,
+        details: {
+          fromEmail: prevOwnerEmail,
+          toEmail: normalizedTarget,
+          toName: nextOwnerName,
+        },
+      },
+    );
+    this.schedulePersist();
+    return { ok: true, doc: meta };
   }
 
   // --- Activity / audit trail ---
@@ -545,14 +882,17 @@ export class WorkspaceStore {
     actorName: string,
     actorEmail: string,
     detail: string,
+    extra?: { actorId?: string; details?: Record<string, unknown> },
   ): DocActivityEntry {
     const entry: DocActivityEntry = {
       id: `act-${crypto.randomBytes(5).toString('hex')}`,
       docId,
       action,
+      ...(extra?.actorId ? { actorId: extra.actorId } : {}),
       actorName: actorName || 'Anonymous',
       actorEmail: actorEmail || '',
       detail: detail.slice(0, 240),
+      ...(extra?.details ? { details: extra.details } : {}),
       ts: Date.now(),
     };
     const list = this.db.activity_log[docId] ?? [];
@@ -567,19 +907,22 @@ export class WorkspaceStore {
     return (this.db.activity_log[docId] ?? []).slice(0, 50);
   }
 
-  // Lightweight plain-text extraction for server-side content search
-  getSearchableText(docId: string): string {
+  // Plain-text extraction indexed during snapshot compaction for fast server-side search
+  extractPlainTextPreview(docId: string, ydoc?: Y.Doc): string {
     const meta = this.getDocMeta(docId);
     if (!meta) return '';
-    const chunks: string[] = [meta.title, meta.ownerName, meta.ownerEmail];
+    const chunks: string[] = [];
     try {
-      const ydoc = this.liveDocs.get(docId);
-      if (ydoc) {
+      const targetDoc = ydoc ?? this.liveDocs.get(docId);
+      if (targetDoc) {
         if (meta.kind === 'doc') {
-          const text = ydoc.getXmlFragment('default').toString().replace(/<[^>]+>/g, ' ');
-          chunks.push(text.slice(0, 4000));
+          let raw = targetDoc.getXmlFragment('default').toString().replace(/<[^>]+>/g, ' ');
+          if (!raw.trim()) {
+            raw = String(targetDoc.getMap('meta').get('seedHtml') ?? '').replace(/<[^>]+>/g, ' ');
+          }
+          chunks.push(raw.replace(/\s+/g, ' ').trim());
         } else if (meta.kind === 'slide') {
-          const slidesArr = ydoc.getArray<SlidePage>('slides');
+          const slidesArr = targetDoc.getArray<SlidePage>('slides');
           slidesArr.forEach((s) => {
             if (s.notes) chunks.push(s.notes);
             for (const el of s.elements ?? []) {
@@ -587,26 +930,45 @@ export class WorkspaceStore {
             }
           });
         } else if (meta.kind === 'sheet') {
-          const cellsRoot = ydoc.getMap<Y.Map<{ value?: unknown }>>('cells');
+          const cellsRoot = targetDoc.getMap<Y.Map<{ value?: unknown }>>('cells');
           let count = 0;
           cellsRoot.forEach((tab) => {
             tab.forEach((cell) => {
-              if (count < 200 && cell?.value) {
+              if (count < 250 && cell?.value) {
                 chunks.push(String(cell.value));
                 count += 1;
               }
             });
           });
         }
-      } else if (meta.kind === 'form') {
+      }
+      if (meta.kind === 'form') {
         const def = this.db.form_definition[docId];
         if (def) {
-          chunks.push(def.description ?? '');
-          for (const q of def.questions ?? []) chunks.push(q.title);
+          if (def.description) chunks.push(def.description);
+          for (const q of def.questions ?? []) {
+            if (q.title) chunks.push(q.title);
+            if (q.description) chunks.push(q.description);
+          }
         }
       }
     } catch {
-      // Ignore search indexing errors for individual docs
+      // Ignore extraction errors for individual docs
+    }
+    return chunks.join(' ').replace(/\s+/g, ' ').trim().slice(0, 4000);
+  }
+
+  getSearchableText(docId: string): string {
+    const meta = this.getDocMeta(docId);
+    if (!meta) return '';
+    const chunks: string[] = [meta.title, meta.ownerName, meta.ownerEmail];
+    if (meta.plainTextPreview) {
+      chunks.push(meta.plainTextPreview);
+    }
+    const live = this.liveDocs.get(docId);
+    if (live || !meta.plainTextPreview) {
+      const fresh = this.extractPlainTextPreview(docId, live);
+      if (fresh) chunks.push(fresh);
     }
     return chunks.join(' ').toLowerCase();
   }
@@ -617,6 +979,9 @@ export class WorkspaceStore {
     delete this.db.form_definition[id];
     delete this.db.form_response[id];
     delete this.db.activity_log[id];
+    for (const [invId, inv] of Object.entries(this.db.pending_invites)) {
+      if (inv.docId === id) delete this.db.pending_invites[invId];
+    }
     this.db.doc_update = this.db.doc_update.filter((u) => u.docId !== id);
     this.db.doc_snapshot = this.db.doc_snapshot.filter((s) => s.docId !== id);
     for (const [tid, thread] of Object.entries(this.db.comment_thread)) {
@@ -767,6 +1132,8 @@ export class WorkspaceStore {
     this.db.doc_snapshot.push(snap);
     meta.latestSnapshotId = snapId;
     meta.updatedAt = Date.now();
+    // Refresh indexed plain-text preview on every snapshot compaction
+    meta.plainTextPreview = this.extractPlainTextPreview(docId, ydoc);
 
     // Keep all named versions; trim oldest unnamed snapshots past limit
     const unnamed = this.db.doc_snapshot

@@ -1,6 +1,10 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   FolderOpen,
+  Folder,
+  FolderPlus,
+  ChevronRight,
+  ChevronDown,
   Star,
   Users,
   Trash2,
@@ -8,8 +12,8 @@ import {
   HelpCircle,
   Smartphone,
 } from 'lucide-react';
-import type { DocKind } from '../../lib/types';
-import { DriveGlyph, KindGlyph, WorkdeskMark } from '../AppIcons';
+import type { DocKind, FolderMeta } from '../../lib/types';
+import { KindGlyph, WorkdeskMark } from '../AppIcons';
 import { useI18n } from '../../lib/i18n';
 
 export type HomeFilter = 'all' | 'doc' | 'sheet' | 'slide' | 'form' | 'starred' | 'shared' | 'trash';
@@ -18,13 +22,17 @@ interface HomeNavDrawerProps {
   open: boolean;
   activeApp: 'all' | DocKind;
   activeFilter: HomeFilter;
+  folders?: FolderMeta[];
+  activeFolderId?: string | null;
   onClose: () => void;
   onNavigateApp: (app: 'all' | DocKind) => void;
   onSelectFilter: (filter: HomeFilter) => void;
+  onSelectFolder?: (folderId: string | null) => void;
+  onCreateFolder?: (parentId: string | null) => void;
   onOpenSettings: () => void;
   onOpenAndroidApps: () => void;
   onOpenHelp: () => void;
-  onOpenDriveComingSoon: () => void;
+  onOpenDriveComingSoon?: () => void;
   onOpenLegal: (kind: 'privacy' | 'terms') => void;
 }
 
@@ -32,9 +40,13 @@ export function HomeNavDrawer({
   open,
   activeApp,
   activeFilter,
+  folders = [],
+  activeFolderId = null,
   onClose,
   onNavigateApp,
   onSelectFilter,
+  onSelectFolder,
+  onCreateFolder,
   onOpenSettings,
   onOpenAndroidApps,
   onOpenHelp,
@@ -42,6 +54,7 @@ export function HomeNavDrawer({
   onOpenLegal,
 }: HomeNavDrawerProps) {
   const { t } = useI18n();
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     if (!open) return;
@@ -55,6 +68,93 @@ export function HomeNavDrawer({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
+  const activeFolders = useMemo(() => folders.filter((f) => f.trashedAt == null), [folders]);
+
+  const childrenByParent = useMemo(() => {
+    const map = new Map<string | null, FolderMeta[]>();
+    for (const f of activeFolders) {
+      const key = f.parentId && activeFolders.some((x) => x.id === f.parentId) ? f.parentId : null;
+      const list = map.get(key) ?? [];
+      list.push(f);
+      map.set(key, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.name.localeCompare(b.name));
+    }
+    return map;
+  }, [activeFolders]);
+
+  const toggleExpand = (folderId: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderId)) next.delete(folderId);
+      else next.add(folderId);
+      return next;
+    });
+  };
+
+  const renderFolderTree = (parentId: string | null, depth: number): React.ReactNode => {
+    const nodes = childrenByParent.get(parentId) ?? [];
+    if (nodes.length === 0) return null;
+    return nodes.map((folder) => {
+      const children = childrenByParent.get(folder.id) ?? [];
+      const hasChildren = children.length > 0;
+      const isExpanded = expanded.has(folder.id);
+      const isActive = activeFilter === 'all' && activeFolderId === folder.id;
+      return (
+        <div key={folder.id}>
+          <div
+            style={{ paddingLeft: `${8 + depth * 14}px` }}
+            className={`group flex items-center gap-1 pr-2 min-h-[34px] rounded-full text-[13px] transition-colors ${
+              isActive
+                ? 'bg-[#E8F0FE] text-[#1967D2] font-medium'
+                : 'text-[#202124] hover:bg-[#F1F3F4]'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => hasChildren && toggleExpand(folder.id)}
+              aria-label={isExpanded ? 'Collapse folder' : 'Expand folder'}
+              className={`w-5 h-5 flex items-center justify-center rounded-full shrink-0 ${
+                hasChildren ? 'text-[#5F6368] hover:bg-black/5 cursor-pointer' : 'opacity-0 pointer-events-none'
+              }`}
+            >
+              {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              type="button"
+              data-testid={`drawer-folder-${folder.id}`}
+              onClick={() => {
+                onSelectFolder?.(folder.id);
+                onClose();
+              }}
+              className="flex-1 flex items-center gap-2 min-w-0 py-1 text-left cursor-pointer"
+            >
+              <Folder className="w-4 h-4 shrink-0 text-[#5F6368] fill-[#5F6368]/15" />
+              <span className="truncate">{folder.name}</span>
+            </button>
+            {onCreateFolder && (
+              <button
+                type="button"
+                title={t('moveNewFolderBtn')}
+                aria-label={t('moveNewFolderBtn')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onClose();
+                  onCreateFolder(folder.id);
+                }}
+                className="opacity-0 group-hover:opacity-100 p-1 rounded-full hover:bg-black/10 text-[#5F6368] cursor-pointer"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+          {hasChildren && isExpanded && renderFolderTree(folder.id, depth + 1)}
+        </div>
+      );
+    });
+  };
+
   const headerTitle =
     activeApp === 'doc'
       ? t('navDocs')
@@ -67,7 +167,9 @@ export function HomeNavDrawer({
             : t('navAll');
 
   const appActiveClass = (app: 'all' | DocKind) => {
-    if (activeFilter !== app) return 'text-[#202124] hover:bg-[#F1F3F4]';
+    if (activeFilter !== app || (app === 'all' && activeFolderId !== null)) {
+      return 'text-[#202124] hover:bg-[#F1F3F4]';
+    }
     if (app === 'doc') return 'bg-[#E8F0FE] text-[#1967D2] font-medium';
     if (app === 'sheet') return 'bg-[#E6F4EA] text-[#137333] font-medium';
     if (app === 'slide') return 'bg-[#FEF7E0] text-[#B06000] font-medium';
@@ -82,13 +184,11 @@ export function HomeNavDrawer({
       }`}
       aria-hidden={!open}
     >
-      {/* Backdrop */}
       <div
         onClick={onClose}
         className="absolute inset-0 bg-black/25 transition-opacity duration-200"
       />
 
-      {/* Drawer Panel */}
       <aside
         role="dialog"
         aria-modal="true"
@@ -98,7 +198,6 @@ export function HomeNavDrawer({
           open ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        {/* Top app brand header matching reference drawer */}
         <div className="h-16 px-5 flex items-center gap-2.5 border-b border-[#E0E0E0] shrink-0">
           {activeApp === 'all' ? (
             <WorkdeskMark className="w-7 h-7 shrink-0" />
@@ -110,7 +209,6 @@ export function HomeNavDrawer({
           </span>
         </div>
 
-        {/* Navigation links */}
         <nav aria-label="Workspace navigation" className="flex-1 overflow-y-auto thin-scrollbar py-2">
           {/* App switchers */}
           <div className="px-2 space-y-0.5 pb-2">
@@ -118,10 +216,11 @@ export function HomeNavDrawer({
               type="button"
               data-testid="drawer-link-all"
               onClick={() => {
+                onSelectFolder?.(null);
                 onNavigateApp('all');
                 onClose();
               }}
-              className={`w-full min-h-[40px] flex items-center gap-4 px-3 rounded-r-full rounded-l-full text-[14px] transition-colors cursor-pointer ${appActiveClass('all')}`}
+              className={`w-full min-h-[40px] flex items-center gap-4 px-3 rounded-full text-[14px] transition-colors cursor-pointer ${appActiveClass('all')}`}
             >
               <FolderOpen className="w-5 h-5 shrink-0 text-[#5F6368]" />
               <span className="truncate">{t('navAll')}</span>
@@ -134,7 +233,7 @@ export function HomeNavDrawer({
                 onNavigateApp('doc');
                 onClose();
               }}
-              className={`w-full min-h-[40px] flex items-center gap-4 px-3 rounded-r-full rounded-l-full text-[14px] transition-colors cursor-pointer ${appActiveClass('doc')}`}
+              className={`w-full min-h-[40px] flex items-center gap-4 px-3 rounded-full text-[14px] transition-colors cursor-pointer ${appActiveClass('doc')}`}
             >
               <KindGlyph kind="doc" className="w-5 h-5 shrink-0" />
               <span className="truncate">{t('navDocs')}</span>
@@ -147,7 +246,7 @@ export function HomeNavDrawer({
                 onNavigateApp('sheet');
                 onClose();
               }}
-              className={`w-full min-h-[40px] flex items-center gap-4 px-3 rounded-r-full rounded-l-full text-[14px] transition-colors cursor-pointer ${appActiveClass('sheet')}`}
+              className={`w-full min-h-[40px] flex items-center gap-4 px-3 rounded-full text-[14px] transition-colors cursor-pointer ${appActiveClass('sheet')}`}
             >
               <KindGlyph kind="sheet" className="w-5 h-5 shrink-0" />
               <span className="truncate">{t('navSheets')}</span>
@@ -160,7 +259,7 @@ export function HomeNavDrawer({
                 onNavigateApp('slide');
                 onClose();
               }}
-              className={`w-full min-h-[40px] flex items-center gap-4 px-3 rounded-r-full rounded-l-full text-[14px] transition-colors cursor-pointer ${appActiveClass('slide')}`}
+              className={`w-full min-h-[40px] flex items-center gap-4 px-3 rounded-full text-[14px] transition-colors cursor-pointer ${appActiveClass('slide')}`}
             >
               <KindGlyph kind="slide" className="w-5 h-5 shrink-0" />
               <span className="truncate">{t('navSlides')}</span>
@@ -173,7 +272,7 @@ export function HomeNavDrawer({
                 onNavigateApp('form');
                 onClose();
               }}
-              className={`w-full min-h-[40px] flex items-center gap-4 px-3 rounded-r-full rounded-l-full text-[14px] transition-colors cursor-pointer ${appActiveClass('form')}`}
+              className={`w-full min-h-[40px] flex items-center gap-4 px-3 rounded-full text-[14px] transition-colors cursor-pointer ${appActiveClass('form')}`}
             >
               <KindGlyph kind="form" className="w-5 h-5 shrink-0" />
               <span className="truncate">{t('navForms')}</span>
@@ -213,6 +312,48 @@ export function HomeNavDrawer({
                 </button>
               );
             })}
+          </div>
+
+          <div className="my-1 border-t border-[#E0E0E0]" />
+
+          {/* Real Workspace Folder Tree */}
+          <div className="px-2 py-2" data-testid="drawer-workspace-folders">
+            <div className="px-3 pb-1.5 flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#5F6368]">
+                {t('foldersHeading')}
+              </span>
+              {onCreateFolder && (
+                <button
+                  type="button"
+                  data-testid="drawer-new-folder-btn"
+                  onClick={() => {
+                    onClose();
+                    onCreateFolder(null);
+                  }}
+                  aria-label={t('moveNewFolderBtn')}
+                  title={t('moveNewFolderBtn')}
+                  className="p-1 rounded-full hover:bg-[#F1F3F4] text-[#5F6368] cursor-pointer"
+                >
+                  <FolderPlus className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+            {activeFolders.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  if (onCreateFolder) onCreateFolder(null);
+                  else onOpenDriveComingSoon?.();
+                }}
+                className="w-full px-3 py-2 rounded-full text-left text-[13px] text-[#5F6368] hover:bg-[#F1F3F4] flex items-center gap-2.5 cursor-pointer"
+              >
+                <FolderPlus className="w-4 h-4 shrink-0" />
+                <span className="truncate">{t('moveNewFolderBtn')}</span>
+              </button>
+            ) : (
+              <div className="space-y-0.5">{renderFolderTree(null, 0)}</div>
+            )}
           </div>
 
           <div className="my-1 border-t border-[#E0E0E0]" />
@@ -258,29 +399,8 @@ export function HomeNavDrawer({
               <span className="truncate">{t('helpFeedback')}</span>
             </button>
           </div>
-
-          <div className="my-1 border-t border-[#E0E0E0]" />
-
-          {/* Workspace Folders (replaces Drive coming-soon stub) */}
-          <div className="px-2 py-2">
-            <button
-              type="button"
-              data-testid="drawer-workspace-folders"
-              onClick={() => {
-                onClose();
-                onOpenDriveComingSoon();
-              }}
-              className="w-full min-h-[40px] flex items-center justify-between gap-2 px-3 rounded-full text-[14px] text-[#202124] hover:bg-[#F1F3F4] transition-colors cursor-pointer"
-            >
-              <span className="flex items-center gap-4 min-w-0">
-                <DriveGlyph className="w-5 h-5 shrink-0" />
-                <span className="truncate">Workspace Folders</span>
-              </span>
-            </button>
-          </div>
         </nav>
 
-        {/* Bottom quiet legal links matching reference */}
         <div className="px-5 py-3.5 text-[12px] text-[#5F6368] flex items-center gap-1.5 shrink-0 border-t border-[#F1F3F4]">
           <button
             type="button"

@@ -10,6 +10,22 @@ export interface DocSecurityRestrictions {
 
 export type LinkAccessKind = 'restricted' | 'anyone';
 
+export interface LinkAccessConfig {
+  scope: 'restricted' | 'anyone_with_link';
+  role: Exclude<DocRole, 'owner'>;
+  expiresAt?: number | null;
+}
+
+export interface PendingInvite {
+  id: string;
+  docId: string;
+  email: string;
+  role: Exclude<DocRole, 'owner'>;
+  invitedBy: string;
+  invitedByName?: string;
+  createdAt: number;
+}
+
 export interface PermissionEntry {
   email: string;
   name: string;
@@ -24,6 +40,7 @@ export interface FolderMeta {
   ownerEmail: string;
   ownerName: string;
   color?: string;
+  trashedAt?: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -31,10 +48,29 @@ export interface FolderMeta {
 export interface DocActivityEntry {
   id: string;
   docId: string;
-  action: 'created' | 'renamed' | 'moved' | 'shared' | 'link_updated' | 'starred' | 'trashed' | 'restored' | 'version_saved' | 'version_restored' | 'commented' | 'duplicated';
+  action:
+    | 'created'
+    | 'renamed'
+    | 'moved'
+    | 'shared'
+    | 'link_updated'
+    | 'security_updated'
+    | 'starred'
+    | 'trashed'
+    | 'restored'
+    | 'version_saved'
+    | 'version_restored'
+    | 'commented'
+    | 'duplicated'
+    | 'invited'
+    | 'invite_revoked'
+    | 'invite_claimed'
+    | 'ownership_transferred';
+  actorId?: string;
   actorName: string;
   actorEmail: string;
   detail: string;
+  details?: Record<string, unknown>;
   ts: number;
 }
 
@@ -46,9 +82,13 @@ export interface DocMeta {
   ownerName: string;
   folderId?: string | null;
   starred: boolean;
+  starredBy?: string[];
   trashed: boolean;
+  trashedAt?: number | null;
+  plainTextPreview?: string;
   sharedWith: PermissionEntry[];
   linkAccess?: LinkAccessKind;
+  linkAccessConfig?: LinkAccessConfig;
   linkRole?: Exclude<DocRole, 'owner'>;
   linkExpiresAt?: number | null;
   disableDownloadCopyPrint?: boolean;
